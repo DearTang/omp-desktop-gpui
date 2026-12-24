@@ -1,0 +1,717 @@
+{
+  "schemaVersion": 1,
+  "files": {
+    "src/components/AppFeedbackDialog/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs"
+      ],
+      "note": "DialogKind::Feedback 已实现；未影子验收"
+    },
+    "src/components/AppImageViewer.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "对话流图片灯箱已实现；欢迎态附件查看未核对"
+    },
+    "src/components/AppUpdateNotice/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "更新提示卡片未迁移；omp-core app_update 已具备数据"
+    },
+    "src/components/OmpInstallGuideDialog/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "安装引导弹窗未迁移"
+    },
+    "src/components/OmpInstallNotice/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "安装提示条未迁移"
+    },
+    "src/components/RemoteAccessDialog/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/remote_access.rs"
+      ],
+      "note": "远程访问面板读取 relay 配置；未影子验收"
+    },
+    "src/components/runtime/MainWindowRuntime.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "Tauri 运行时桥接/事件转发未迁移，GPUI 使用自有事件循环"
+    },
+    "src/components/TelemetryConsentDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "遥测同意弹窗未迁移"
+    },
+    "src/components/workbench/SearchPalette.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/command_palette.rs"
+      ],
+      "note": "改为 Ctrl+K 四档命令面板，搜索语义部分覆盖"
+    },
+    "src/layouts/components/AppMain/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "主区壳层已有落点；未影子验收"
+    },
+    "src/layouts/components/AppPerfPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "CPU/内存读数面板未迁移；omp-core perf 已有数据"
+    },
+    "src/layouts/components/SidebarLabelSubmenu.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "颜色标注二级菜单已对齐；未影子验收"
+    },
+    "src/layouts/components/SidebarSessionRow.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "会话行第二轮对齐；未影子验收"
+    },
+    "src/layouts/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "工作台壳层（项目栏/欢迎态/会话态）已有落点；未影子验收"
+    },
+    "src/layouts/WorkbenchSidebar.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs",
+        "desktop-gpui/src/sidebar_model.rs",
+        "desktop-gpui/src/sidebar_actions.rs"
+      ],
+      "note": "第二轮对齐侧栏；未影子验收"
+    },
+    "src/views/workbench/components/AbnormalSessionsDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "异常会话弹窗未迁移"
+    },
+    "src/views/workbench/components/AboutDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "关于弹窗未迁移"
+    },
+    "src/views/workbench/components/AgentDetailPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/agent_panels.rs"
+      ],
+      "note": "子智能体面板/详情已有落点；未逐个点开核对"
+    },
+    "src/views/workbench/components/BrowserPreviewPanel.vue": {
+      "status": "degraded",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "侧栏浏览器页签仅本地端口提示/外部打开，按纯 GPUI 降级登记（docs/23 §6）"
+    },
+    "src/views/workbench/components/BtwPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/btw_dialog.rs"
+      ],
+      "note": "BTW 面板已有落点；未影子验收"
+    },
+    "src/views/workbench/components/CapabilityPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "能力面板未迁移"
+    },
+    "src/views/workbench/components/composer-extras.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs"
+      ],
+      "note": "附件/图片状态部分覆盖；按会话草稿快照未核对"
+    },
+    "src/views/workbench/components/composer-more.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/compact_menu.rs"
+      ],
+      "note": "底栏更多菜单项部分覆盖；未核对全部条目"
+    },
+    "src/views/workbench/components/ComposerBar.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs"
+      ],
+      "note": "欢迎态/会话态输入栏共用渲染；未影子验收"
+    },
+    "src/views/workbench/components/ComposerMore.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/compact_menu.rs"
+      ],
+      "note": "更多菜单由紧凑菜单承担；未影子验收"
+    },
+    "src/views/workbench/components/ComposerTextarea.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs"
+      ],
+      "note": "自适应行数、IME 守卫已实现；未影子验收"
+    },
+    "src/views/workbench/components/ContextPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "上下文面板未迁移"
+    },
+    "src/views/workbench/components/DiffCommentDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "Diff 评论弹窗未迁移"
+    },
+    "src/views/workbench/components/ExpertTeamPicker.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "专家团选择器未迁移"
+    },
+    "src/views/workbench/components/ExtensionWidgetCards.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "扩展挂件卡片未迁移"
+    },
+    "src/views/workbench/components/FileMentionMenu.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "补全含文件项；@ 提及菜单 UI 未核对"
+    },
+    "src/views/workbench/components/FileTreePanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/file_tree_panel.rs"
+      ],
+      "note": "文件树/搜索已实现；未影子验收"
+    },
+    "src/views/workbench/components/FileViewPane.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/file_tree_panel.rs"
+      ],
+      "note": "文件预览面板已实现；未影子验收"
+    },
+    "src/views/workbench/components/FlowComposeDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "流程编排弹窗未迁移"
+    },
+    "src/views/workbench/components/FlowLibraryDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/management.rs",
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "流程库数据/列表落点已有；弹窗 UI 未核对"
+    },
+    "src/views/workbench/components/GitBranchPicker.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/project_ops.rs"
+      ],
+      "note": "分支/worktree 操作逻辑已有；选择器 UI 未核对"
+    },
+    "src/views/workbench/components/GitCommitGraph.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "提交图未迁移"
+    },
+    "src/views/workbench/components/GitDiffView.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "Diff 视图未迁移"
+    },
+    "src/views/workbench/components/GitPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "Git 面板未迁移"
+    },
+    "src/views/workbench/components/GoalChip.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/goal_dialog.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "目标 chip/目标设置已有落点；未影子验收"
+    },
+    "src/views/workbench/components/LiveSessionsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/live_sessions.rs"
+      ],
+      "note": "运行中会话面板已有落点；未影子验收"
+    },
+    "src/views/workbench/components/MarkdownCodeBlock.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "代码块复制/高亮已实现；未逐个核对"
+    },
+    "src/views/workbench/components/MessageMarkdown.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "Markdown 渲染已实现；SVG 图表块未覆盖"
+    },
+    "src/views/workbench/components/MessageRow.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "消息行渲染已实现；未影子验收"
+    },
+    "src/views/workbench/components/ModelBreakdownList.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs"
+      ],
+      "note": "使用统计弹窗明细部分覆盖；未核对"
+    },
+    "src/views/workbench/components/ModelPicker.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/model_dialog.rs"
+      ],
+      "note": "模型胶囊/模型管理弹窗已有落点；未影子验收"
+    },
+    "src/views/workbench/components/pending-jump.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "会话内定位跳转部分覆盖；未核对"
+    },
+    "src/views/workbench/components/PersonaChip.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_prompt.rs",
+        "desktop-gpui/src/settings/prompts_view.rs"
+      ],
+      "note": "人格草稿消费/绑定已有；chip UI 未核对"
+    },
+    "src/views/workbench/components/ProjectMenu.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "项目右键菜单已对齐；未影子验收"
+    },
+    "src/views/workbench/components/ProjectTypeBadge.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "项目类型徽标已对齐；未影子验收"
+    },
+    "src/views/workbench/components/prompt-history.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "↑/↓ 提示词召回与搜索选择器未迁移"
+    },
+    "src/views/workbench/components/QuestionHistoryPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/question_history.rs"
+      ],
+      "note": "提问历史面板已实现；未影子验收"
+    },
+    "src/views/workbench/components/QueueConsolidationDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "队列合并弹窗未迁移（队列发送逻辑部分在 session_actor）"
+    },
+    "src/views/workbench/components/QueueEditDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "队列编辑弹窗未迁移（队列发送逻辑部分在 session_actor）"
+    },
+    "src/views/workbench/components/QuickPromptBar.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "快捷提示条未迁移"
+    },
+    "src/views/workbench/components/RecycleBinDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs",
+        "desktop-gpui/src/sidebar_actions.rs"
+      ],
+      "note": "回收站过滤/恢复逻辑已有；弹窗 UI 未核对"
+    },
+    "src/views/workbench/components/RemoteDirPicker.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "远程目录选择器未迁移"
+    },
+    "src/views/workbench/components/RemoteGitPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "远程 Git 面板未迁移"
+    },
+    "src/views/workbench/components/RemoteProjectDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "远程项目登记弹窗未迁移"
+    },
+    "src/views/workbench/components/ScheduleManagerDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/management.rs"
+      ],
+      "note": "定时任务数据/命令已实现；弹窗 UI 未核对"
+    },
+    "src/views/workbench/components/session-branch.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/project_ops.rs"
+      ],
+      "note": "分支/worktree 创建与校验逻辑已有落点；未核对"
+    },
+    "src/views/workbench/components/session-ui-state.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "会话 UI 状态映射未核对"
+    },
+    "src/views/workbench/components/SessionChangesPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "变更面板（changes_list/merge_changes）已实现；未影子验收"
+    },
+    "src/views/workbench/components/SessionChangesPill.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "变更汇总逻辑在侧栏；输入栏药丸未核对"
+    },
+    "src/views/workbench/components/SessionMemoriesPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/memories_panel.rs"
+      ],
+      "note": "记忆面板已实现；未影子验收"
+    },
+    "src/views/workbench/components/SessionNameBar.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_info_bar.rs"
+      ],
+      "note": "会话名药丸/信息栏已有落点；未影子验收"
+    },
+    "src/views/workbench/components/SessionStatsDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_stats.rs"
+      ],
+      "note": "会话统计弹窗已有落点；未影子验收"
+    },
+    "src/views/workbench/components/SessionSyncDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "会话同步弹窗未迁移"
+    },
+    "src/views/workbench/components/SlashCommandMenu.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "斜杠补全列表已有；菜单 UI 未核对"
+    },
+    "src/views/workbench/components/stats-breakdown.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs",
+        "desktop-gpui/src/session_stats.rs"
+      ],
+      "note": "统计明细聚合部分覆盖；未核对"
+    },
+    "src/views/workbench/components/stats-summary.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_stats.rs"
+      ],
+      "note": "统计汇总部分覆盖；未核对"
+    },
+    "src/views/workbench/components/SubagentPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/agent_panels.rs"
+      ],
+      "note": "子智能体列表/消息已实现；未逐个核对"
+    },
+    "src/views/workbench/components/SvgChartBlock.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "SVG 图表块未迁移"
+    },
+    "src/views/workbench/components/task-hud.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/task_hud.rs"
+      ],
+      "note": "HUD 汇总/子智能体解析已实现；未核对"
+    },
+    "src/views/workbench/components/TaskHudPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/task_hud.rs"
+      ],
+      "note": "任务 HUD 浮层已实现；未影子验收"
+    },
+    "src/views/workbench/components/TaskSidePanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "侧栏页签壳层已实现；Git/预览/终端运行页签未全覆盖"
+    },
+    "src/views/workbench/components/temp-prompts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "临时提示词未迁移"
+    },
+    "src/views/workbench/components/TerminalDock.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/terminal_dock.rs"
+      ],
+      "note": "终端坞已实现；未影子验收"
+    },
+    "src/views/workbench/components/TerminalRunPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "会话内命令运行面板未迁移"
+    },
+    "src/views/workbench/components/TerminalView.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/terminal_dock.rs",
+        "desktop-gpui/src/dialogs.rs"
+      ],
+      "note": "终端页签/终端坞已有落点；xterm 细节未核对"
+    },
+    "src/views/workbench/components/TodayUsageWidget.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs"
+      ],
+      "note": "用量卡第二轮对齐；未影子验收"
+    },
+    "src/views/workbench/components/ToolCard.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "工具卡已实现；未影子验收"
+    },
+    "src/views/workbench/components/ToolGroupRow.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_store.rs",
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "工具组行已实现；未影子验收"
+    },
+    "src/views/workbench/components/TranscriptPane.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "第四轮对话流；会话页未取得真实截图走查（docs/19 §5.6）"
+    },
+    "src/views/workbench/components/TranscriptRawOutput.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "工具输出落盘/折叠部分覆盖；未核对"
+    },
+    "src/views/workbench/components/UiRequestDialog.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "扩展 UI 请求协议弹窗未迁移"
+    },
+    "src/views/workbench/components/UsageBreakdownGrid.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs"
+      ],
+      "note": "使用统计明细网格部分覆盖；未核对"
+    },
+    "src/views/workbench/components/UsageSummaryRows.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs"
+      ],
+      "note": "使用统计汇总行部分覆盖；未核对"
+    },
+    "src/views/workbench/components/use-collapsible-row.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_store.rs"
+      ],
+      "note": "展开/折叠记忆部分覆盖；未核对"
+    },
+    "src/views/workbench/components/use-dictation.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "系统语音听写按纯 GPUI 降级登记（docs/23 §6）"
+    },
+    "src/views/workbench/components/use-file-mentions.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "文件补全部分覆盖；@ 触发未核对"
+    },
+    "src/views/workbench/components/use-git-status.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/project_ops.rs"
+      ],
+      "note": "Git 分支/状态读取逻辑已实现；未核对"
+    },
+    "src/views/workbench/components/use-slash-commands.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "斜杠命令补全已实现；未核对"
+    },
+    "src/views/workbench/components/use-subagent-transcript.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/agent_panels.rs"
+      ],
+      "note": "子智能体消息流已实现；未核对"
+    },
+    "src/views/workbench/components/use-text-drag.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "文本拖拽选区行为未迁移"
+    },
+    "src/views/workbench/components/use-welcome-dictation.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "欢迎态语音听写按纯 GPUI 降级登记（docs/23 §6）"
+    },
+    "src/views/workbench/components/use-workbench-composer.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/session_prompt.rs"
+      ],
+      "note": "输入态/发送/草稿部分覆盖；未影子验收"
+    },
+    "src/views/workbench/components/use-workbench-drop.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "文件拖入遮罩与处理未迁移"
+    },
+    "src/views/workbench/components/use-workbench-files.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/file_tree_panel.rs"
+      ],
+      "note": "文件树/预览状态部分覆盖；未核对"
+    },
+    "src/views/workbench/components/use-workbench-panels.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "侧栏开合/宽度持久化已部分对齐；未核对"
+    },
+    "src/views/workbench/components/use-workbench-plan.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "计划卡/计划确认已实现；未影子验收"
+    },
+    "src/views/workbench/components/use-workbench-projects.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_model.rs",
+        "desktop-gpui/src/project_ops.rs"
+      ],
+      "note": "项目元数据/操作部分覆盖；未核对"
+    },
+    "src/views/workbench/components/use-workbench-remote.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": "远程项目/远程会话流程未迁移"
+    },
+    "src/views/workbench/components/use-workbench-sessions.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "会话创建/切换/事件处理部分覆盖；未影子验收"
+    },
+    "src/views/workbench/components/use-workbench-welcome.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "欢迎态输入/草稿/发送部分覆盖；未影子验收"
+    },
+    "src/views/workbench/components/welcome-draft.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_state.rs"
+      ],
+      "note": "欢迎草稿键（omp.welcome-draft / omp.welcome-goal）已对齐；未影子验收"
+    },
+    "src/views/workbench/components/WorkflowPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": "工作流面板未迁移"
+    },
+    "src/views/workbench/components/WorktreeListDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/project_ops.rs"
+      ],
+      "note": "worktree 列表/创建/移除逻辑已实现；弹窗 UI 未核对"
+    },
+    "src/views/workbench/composables/use-session-changes.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_side_panel.rs"
+      ],
+      "note": "会话变更聚合部分覆盖；未核对"
+    },
+    "src/views/workbench/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "工作台总装已有落点；未影子验收"
+    }
+  }
+}

@@ -1,0 +1,1117 @@
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use my_gpui_kit::{
+    component::Root, px, size, test::TestQueryExt as _, test::TestWindowExt as _, AnyWindowHandle,
+    AppContext as _, Entity, TestAppContext,
+};
+
+use desktop_gpui::{InstallState, OmpDesktopApp, StatusSnapshot};
+
+static HOST: OnceLock<tempfile::TempDir> = OnceLock::new();
+static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn status(executable: Option<&str>, probe: &str, data: &str, log: &str) -> StatusSnapshot {
+    StatusSnapshot {
+        app_version: "9.8.7-test",
+        omp_version: probe.into(),
+        omp_executable: executable.map(str::to_string),
+        install_state: if executable.is_some() {
+            InstallState::Ready
+        } else {
+            InstallState::Missing
+        },
+        data_dir: PathBuf::from(data),
+        log_dir: PathBuf::from(log),
+        architecture: "x86_64",
+        runtime_arch: "x86_64",
+        runtime_error: executable
+            .is_none()
+            .then(|| "omp 未安装或不在应用可见的 PATH / 已知安装目录中".into()),
+    }
+}
+
+fn walk_jsonl(root: &std::path::Path) -> usize {
+    let Ok(entries) = root.read_dir() else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_jsonl(&path)
+            } else {
+                usize::from(
+                    path.extension()
+                        .is_some_and(|extension| extension == "jsonl"),
+                )
+            }
+        })
+        .sum()
+}
+
+fn host() -> &'static tempfile::TempDir {
+    HOST.get_or_init(|| {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        desktop_gpui::install_runtime(dirs.clone());
+        let _ = omp_core::sidebar_state::ProjectsState::default().save(&dirs);
+        temp
+    })
+}
+
+fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update(|app| my_gpui_kit::init(app));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn open_window(
+    cx: &mut TestAppContext,
+    status: StatusSnapshot,
+    geometry: my_gpui_shell::WindowGeometryStore,
+) -> AnyWindowHandle {
+    host();
+    cx.update(|app| my_gpui_kit::init(app));
+    cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
+        OmpDesktopApp::new(window, cx, status)
+    })
+    .into()
+}
+
+#[my_gpui_kit::test]
+fn home_window_renders_sidebar_and_welcome_with_real_project(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    state.projects.insert(
+        "F:/demo".into(),
+        omp_core::sidebar_state::ProjectMeta {
+            path: "F:/demo".into(),
+            name: Some("GPUI 验证项目".into()),
+            ..Default::default()
+        },
+    );
+    state.save(&dirs).unwrap();
+    let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows.json"));
+    let window = open_window(
+        cx,
+        status(Some("omp.exe"), "1.2.3-test", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let elements = window.elements();
+        assert!(elements.len() > 10, "主页必须渲染真实控件");
+        assert!(window.try_find("sidebar-new").is_some());
+        assert!(window.try_find("sidebar-filters").is_some());
+        assert!(window.try_find("welcome-composer").is_some());
+        assert!(window.try_find("welcome-greeting").is_some());
+        assert!(window.try_find("welcome-prompt-manage").is_some());
+        assert!(window.try_find("usage-kinds").is_some());
+        assert!(window.try_find("usage-models").is_some());
+        assert!(window.try_find("footer-usage").is_some());
+        assert!(window.try_find("today-usage").is_some());
+        assert!(window.try_find("live-sessions-trigger").is_some());
+        assert!(window.try_find("topbar-terminal").is_some());
+        assert!(window.try_find("sidebar-resizer").is_some());
+        let sidebar = window.find("sidebar-shell").bounds();
+        assert_eq!(sidebar.size.width, px(260.0));
+        let greeting = window.find("welcome-greeting").bounds();
+        let prompts = window.find("welcome-quick-prompts").bounds();
+        let composer = window.find("welcome-composer").bounds();
+        assert!(greeting.origin.y < prompts.origin.y);
+        assert!(prompts.origin.y < composer.origin.y);
+        assert_eq!(prompts.origin.x, composer.origin.x);
+        assert_eq!(prompts.size.width, px(680.0));
+        let input = window.find("welcome-input").bounds();
+        assert!(input.size.height >= px(110.0));
+        let send = window.find("welcome-send").bounds();
+        assert_eq!(send.size.height, px(26.0));
+        let running = window.find("live-sessions-trigger").bounds();
+        assert_eq!(running.size.height, px(26.0));
+        let terminal = window.find("topbar-terminal").bounds();
+        assert_eq!(terminal.size.height, px(32.0));
+        assert_eq!(
+            window.find("welcome-prompt-manage").bounds().size.height,
+            px(26.0)
+        );
+        let frame = window.find("workbench-content-frame").bounds();
+        // Tauri 排版：内容宽度 70%，最小 960，居中于主区。
+        let main = (window.viewport_size().width - sidebar.size.width).as_f32();
+        let expected_width = px((main * 0.70).max(960.0).min(main));
+        assert_eq!(frame.size.width, expected_width);
+        assert_eq!(
+            frame.origin.x,
+            sidebar.origin.x + sidebar.size.width + px((main - expected_width.as_f32()) / 2.0)
+        );
+        assert!(frame.origin.x >= sidebar.origin.x + sidebar.size.width);
+        assert!(frame.origin.x + frame.size.width <= window.viewport_size().width);
+        let min = window.find("main-window-min").bounds();
+        let max = window.find("main-window-max").bounds();
+        let close = window.find("main-window-close").bounds();
+        assert_eq!((min.size.width, min.size.height), (px(44.0), px(44.0)));
+        assert_eq!((max.size.width, max.size.height), (px(44.0), px(44.0)));
+        assert_eq!((close.size.width, close.size.height), (px(44.0), px(44.0)));
+        assert!(min.origin.x < max.origin.x && max.origin.x < close.origin.x);
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn window_controls_do_not_cover_the_titlebar_drag_area(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-controls.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let min = window.find("main-window-min").bounds();
+        let max = window.find("main-window-max").bounds();
+        let close = window.find("main-window-close").bounds();
+        assert!(min.origin.x + min.size.width <= max.origin.x);
+        assert!(max.origin.x + max.size.width <= close.origin.x);
+        assert!(close.origin.x + close.size.width <= window.viewport_size().width);
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn missing_omp_diagnostics_open_from_the_footer(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    omp_core::sidebar_state::ProjectsState::default()
+        .save(&dirs)
+        .unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-diagnostics.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("footer-about", cx))
+        .unwrap();
+    render(cx, window);
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("dialog-diagnostics").is_some(),
+            "诊断按钮必须打开包含 omp 缺失错误的对话框"
+        );
+        assert!(window
+            .elements()
+            .iter()
+            .all(|element| element.bounds().size.width >= px(0.0)));
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn settings_state_renders_navigation_and_fields(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let status = status(None, "未找到 omp 可执行文件", "test-data", "test-logs");
+    cx.update(|app| my_gpui_kit::init(app));
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(1100.0), px(760.0)), |window, cx| {
+            let settings =
+                cx.new(|_| desktop_gpui::settings::state::SettingsState::new(dirs, status));
+            Root::new(settings, window, cx)
+        })
+        .into();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let labels: Vec<_> = window
+            .elements()
+            .into_iter()
+            .map(|element| format!("{:?}", element.label()))
+            .collect();
+        assert!(
+            window.try_find("settings-domain-general").is_some(),
+            "设置导航未渲染：{labels:?}"
+        );
+        assert!(window.try_find("setting-appearance.theme.mode").is_some());
+        assert!(window
+            .try_find("setting-control-appearance.theme.mode")
+            .is_some());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-settings.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("sidebar-settings-dialog").is_some());
+        assert!(window.try_find("sidebar-panel").is_none());
+        assert!(window.try_find("settings-domain-general").is_some());
+        assert!(window.try_find("setting-appearance.theme.mode").is_some());
+        assert!(window
+            .try_find("setting-control-appearance.theme.mode")
+            .is_some());
+        assert!(window.try_find("settings-search-input").is_some());
+        window.click("settings-search-input", cx);
+        window.input("代理端口", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window
+            .try_find("settings-result-general.network.port")
+            .is_some());
+        window.click("settings-result-general.network.port", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("sidebar-settings-dialog").is_some());
+        assert!(window.try_find("setting-general.network.port").is_some());
+        assert!(window.try_find("setting-proxy-save").is_some());
+        window.click("setting-proxy-test", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("setting-proxy-test-status").is_some());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn default_settings_render_and_persist(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    )
+    .unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-defaults.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("sidebar-settings", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-domain-model", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-page-model.defaults", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("setting-model.defaults.chatMode").is_some());
+        assert!(window
+            .try_find("setting-model.defaults.smartPlan")
+            .is_some());
+        assert!(window.try_find("setting-model.defaults.fastMode").is_some());
+        window.click("setting-smart-plan", cx);
+        window.click("setting-fast-mode-feature", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    let values = desktop_gpui::settings::store::load(&dirs).unwrap();
+    assert_eq!(values.chat_mode, "edit");
+    assert!(!values.smart_plan_enabled);
+    assert!(values.fast_mode_feature_enabled);
+}
+
+#[my_gpui_kit::test]
+fn desktop_session_setting_opens_from_search_and_persists(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut projects = omp_core::sidebar_state::ProjectsState::default();
+    projects.project_order.push("F:/desktop-filter".into());
+    projects
+        .projects
+        .insert("F:/desktop-filter".into(), Default::default());
+    projects.only_desktop_sessions = true;
+    projects.save(&dirs).unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-desktop-filter.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-search-input", cx);
+        window.input("只显示桌面端会话", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window
+            .try_find("settings-result-general.runtime.desktopOnly")
+            .is_some());
+        window.click("settings-result-general.runtime.desktopOnly", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window
+            .try_find("setting-general.runtime.desktopOnly")
+            .is_some());
+        window.click("setting-desktop-sessions-only", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    let saved = omp_core::sidebar_state::ProjectsState::load(&dirs).unwrap();
+    assert!(!saved.only_desktop_sessions);
+    assert_eq!(saved.project_order, ["F:/desktop-filter"]);
+    assert!(saved.projects.contains_key("F:/desktop-filter"));
+}
+
+fn show_settings_page(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    settings: &Entity<desktop_gpui::settings::state::SettingsState>,
+    page: &str,
+) {
+    settings.update(cx, |settings, cx| {
+        settings.domain = "model".into();
+        settings.page = page.into();
+        cx.notify();
+    });
+    render(cx, window);
+}
+
+#[my_gpui_kit::test]
+fn remaining_settings_pages_render_and_persist(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    )
+    .unwrap();
+    let home = dirs.home_dir().unwrap().to_path_buf();
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(home.join(".omp/agent/AGENTS.md"), "测试上下文正文\n").unwrap();
+    cx.update(|app| my_gpui_kit::init(app));
+    cx.update(|cx| {
+        desktop_gpui::settings::view::apply_kit(
+            &desktop_gpui::settings::store::SettingsValues::default(),
+            cx,
+        )
+    });
+    let settings = cx.update(|cx| {
+        cx.new(|_| {
+            desktop_gpui::settings::state::SettingsState::new(
+                dirs.clone(),
+                status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+            )
+        })
+    });
+    let window = cx
+        .open_window(size(px(1280.0), px(1800.0)), |window, cx| {
+            Root::new(settings.clone(), window, cx)
+        })
+        .into();
+    render(cx, window);
+    settings.update(cx, |settings, cx| {
+        settings.domain = "model".into();
+        settings.page = "model.reliability".into();
+        cx.notify();
+    });
+    render(cx, window);
+
+    show_settings_page(cx, window, &settings, "model.reliability");
+    cx.update_window(window, |_, window, cx| {
+        assert!(window
+            .try_find("setting-model.reliability.retryEnabled")
+            .is_some());
+        assert!(window
+            .try_find("setting-model.reliability.emptyTurn")
+            .is_some());
+        assert!(window
+            .try_find("setting-model.reliability.fallbackEnabled")
+            .is_some());
+        let snapshot = window.find("setting-retryEnabled");
+        assert_eq!(snapshot.checked(), Some(false), "初始开关状态错误");
+    })
+    .unwrap();
+    render(cx, window);
+    let (draft_enabled, snapshot) = cx
+        .update_window(window, |_, window, cx| {
+            (
+                settings.read(cx).reliability_draft.retry_enabled,
+                window.find("setting-retryEnabled"),
+            )
+        })
+        .unwrap();
+    assert!(!draft_enabled, "初始草稿状态错误：{snapshot:?}");
+    settings.update(cx, |settings, cx| {
+        settings.on_event(
+            desktop_gpui::settings::state::SettingsEvent::ReliabilityToggle("retryEnabled", true),
+            cx,
+        );
+        settings.on_event(
+            desktop_gpui::settings::state::SettingsEvent::SaveReliability,
+            cx,
+        );
+    });
+    render(cx, window);
+    let (saved_enabled, error, notice) = cx.update(|cx| {
+        let values = desktop_gpui::settings::store::load(&dirs).unwrap();
+        let settings = settings.read(cx);
+        (
+            values.reliability.retry_enabled,
+            settings.error.clone(),
+            settings.notice.clone(),
+        )
+    });
+    assert!(
+        saved_enabled,
+        "保存后未开启重试：error={error:?}，notice={notice:?}"
+    );
+
+    show_settings_page(cx, window, &settings, "model.context");
+    settings.update(cx, |settings, cx| {
+        settings.set_workspace(project.to_string_lossy().into_owned(), cx)
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("context-files-panel").is_some());
+        assert!(window.try_find("context-kind-agents").is_some());
+        assert!(window.try_find("context-save").is_some());
+        assert!(window.try_find("setting-model.context.files").is_none());
+    })
+    .unwrap();
+
+    show_settings_page(cx, window, &settings, "model.prompts");
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("prompts-panel").is_some());
+        assert!(window.try_find("prompt-settings").is_some());
+        assert!(window.try_find("prompt-add").is_some());
+        assert!(window.try_find("setting-model.prompts.personas").is_none());
+        window.click("prompt-add", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("prompt-save").is_some());
+        window.click("prompt-settings-tabs-tab-1", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("persona-settings").is_some());
+        assert!(window.try_find("persona-save").is_some());
+        window.click("prompt-settings-tabs-tab-2", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("memory-settings").is_some());
+        assert!(window.try_find("memory-save").is_some());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn completion_notice_setting_opens_from_search_and_persists(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-done-notice.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-search-input", cx);
+        window.input("完成提醒", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window
+            .try_find("settings-result-general.notifications.done")
+            .is_some());
+        window.click("settings-result-general.notifications.done", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("setting-done-notice").is_some());
+        window.click("setting-done-notice", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    assert!(
+        desktop_gpui::settings::store::load(&dirs)
+            .unwrap()
+            .done_notice_enabled
+    );
+}
+
+#[my_gpui_kit::test]
+fn clicking_proxy_test_sets_state_and_polls_the_result(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let status = status(None, "未找到 omp 可执行文件", "test-data", "test-logs");
+    cx.update(|app| my_gpui_kit::init(app));
+    let entity_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let entity_build = entity_cell.clone();
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(1100.0), px(760.0)), |window, cx| {
+            let entity =
+                cx.new(|_| desktop_gpui::settings::state::SettingsState::new(dirs, status));
+            *entity_build.borrow_mut() = Some(entity.clone());
+            Root::new(entity, window, cx)
+        })
+        .into();
+    let entity = entity_cell.borrow().clone().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    entity.update(cx, |state, _| {
+        state.proxy = omp_core::proxy::ProxySettings {
+            enabled: true,
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        };
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-domain-general", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-page-general.network", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("setting-proxy-test", cx)
+    })
+    .unwrap();
+    let testing = cx.update(|cx| entity.read(cx).testing_proxy);
+    assert!(testing, "点击测试连接后必须立即进入测试态");
+    cx.run_until_parked();
+    entity.update(cx, |state, cx| state.poll_proxy(cx));
+    let result = cx.update(|cx| {
+        let state = entity.read(cx);
+        (state.testing_proxy, state.proxy_test.clone())
+    });
+    assert!(!result.0, "结果返回后必须退出测试态");
+    assert!(
+        result
+            .1
+            .as_deref()
+            .is_some_and(|message| message.contains("经代理请求失败")),
+        "本地拒绝端口必须显示明确的代理失败原因"
+    );
+}
+
+#[my_gpui_kit::test]
+fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    state.projects.insert(
+        "F:/demo".into(),
+        omp_core::sidebar_state::ProjectMeta {
+            path: "F:/demo".into(),
+            ..Default::default()
+        },
+    );
+    state.project_order.push("F:/demo".into());
+    state.save(&dirs).unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-home-actions.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("footer-usage", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("welcome-composer").is_some());
+        assert!(window.try_find("today-usage").is_none());
+        assert!(window.try_find("sidebar-settings-dialog").is_none());
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| window.click("footer-usage", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("today-usage").is_some());
+        assert!(window.try_find("welcome-composer").is_some());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn new_session_returns_to_welcome_without_starting_a_process(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    state.only_desktop_sessions = false;
+    state.projects.insert(
+        "F:/demo".into(),
+        omp_core::sidebar_state::ProjectMeta {
+            path: "F:/demo".into(),
+            ..Default::default()
+        },
+    );
+    state.project_order.push("F:/demo".into());
+    state.save(&dirs).unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-home-new-session.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    let session_count_before = walk_jsonl(&dirs.omp_dir().unwrap().join("sessions"));
+    cx.update_window(window, |_, window, cx| window.click("sidebar-new", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("welcome-composer").is_some());
+        assert!(window.try_find("session-composer").is_none());
+        assert!(window.try_find("welcome-input").is_some());
+        assert!(window.try_find("live-sessions-trigger").is_some());
+        assert!(window.try_find("topbar-terminal").is_some());
+        assert!(window.try_find("dialog-history").is_none());
+        assert!(window.try_find("dialog-terminal").is_none());
+    })
+    .unwrap();
+    let session_count = walk_jsonl(&dirs.omp_dir().unwrap().join("sessions"));
+    assert_eq!(
+        session_count, session_count_before,
+        "新建会话入口不得启动进程或创建会话文件"
+    );
+}
+
+#[my_gpui_kit::test]
+fn existing_history_does_not_replace_the_welcome_layout(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    state.only_desktop_sessions = false;
+    state.projects.insert(
+        "F:/demo".into(),
+        omp_core::sidebar_state::ProjectMeta {
+            path: "F:/demo".into(),
+            ..Default::default()
+        },
+    );
+    state.project_order.push("F:/demo".into());
+    state.save(&dirs).unwrap();
+    let session_file = dirs
+        .omp_dir()
+        .unwrap()
+        .join("sessions/--f--demo--/2026-12-21T00-00-00-000Z_history-layout.jsonl");
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_file,
+        "{\"type\":\"title\",\"title\":\"历史布局会话\"}\n{\"type\":\"session\",\"id\":\"history-layout\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"cwd\":\"F:/demo\"}\n",
+    )
+    .unwrap();
+    omp_core::desktop_sessions::mark(&dirs, &[session_file.to_string_lossy().into()]).unwrap();
+    let geometry = my_gpui_shell::WindowGeometryStore::new(
+        temp.path().join("windows-home-existing-history.json"),
+    );
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("welcome-composer").is_some());
+        assert!(window.try_find("session-composer").is_none());
+        assert!(window.try_find("dialog-history").is_none());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn welcome_layout_fits_narrow_main_area_and_opens_prompts(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    state.projects.insert(
+        "F:/demo".into(),
+        omp_core::sidebar_state::ProjectMeta {
+            path: "F:/demo".into(),
+            ..Default::default()
+        },
+    );
+    state.project_order.push("F:/demo".into());
+    state.save(&dirs).unwrap();
+    let _geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-home-narrow.json"));
+    host();
+    cx.update(|app| my_gpui_kit::init(app));
+    let window = cx
+        .open_window(size(px(760.0), px(800.0)), |window, cx| {
+            OmpDesktopApp::new(
+                window,
+                cx,
+                status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+            )
+        })
+        .into();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("sidebar-shell").is_none());
+        let frame = window.find("workbench-content-frame").bounds();
+        assert!(frame.origin.x >= px(0.0));
+        assert!(frame.origin.x + frame.size.width <= window.viewport_size().width);
+        let prompts = window.find("welcome-quick-prompts").bounds();
+        let composer = window.find("welcome-composer").bounds();
+        assert_eq!(prompts.origin.x, composer.origin.x);
+        assert_eq!(prompts.size.width, composer.size.width);
+        assert!(composer.origin.x + composer.size.width <= window.viewport_size().width);
+        assert!(window.try_find("welcome-mode-menu-trigger").is_some());
+        assert!(window.try_find("welcome-model-menu-trigger").is_some());
+        assert!(window.try_find("welcome-send").is_some());
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.click("welcome-prompt-manage", cx)
+    })
+    .unwrap();
+    render(cx, window);
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("sidebar-prompt-dialog").is_some(),
+            "提示词管理点击后侧栏设置面板未打开；元素={:?}",
+            window.elements().len()
+        );
+        assert!(
+            window.try_find("settings-domain-model").is_some(),
+            "设置页未切到模型域"
+        );
+        assert!(window.try_find("settings-search-input").is_some());
+        assert!(
+            window.try_find("prompt-settings").is_some(),
+            "设置页未展示提示词页面"
+        );
+        assert!(
+            window.try_find("prompts-panel").is_some(),
+            "提示词面板未渲染"
+        );
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn empty_project_plus_opens_creation_dialog(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    omp_core::app_state::write_data(
+        &dirs,
+        "projects",
+        serde_json::to_value(omp_core::sidebar_state::ProjectsState::default()).unwrap(),
+    )
+    .unwrap();
+    let sessions_dir = dirs.omp_dir().unwrap().join("sessions");
+    if sessions_dir.exists() {
+        std::fs::remove_dir_all(&sessions_dir).unwrap();
+    }
+    let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-2.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| window.click("sidebar-new", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.elements().len() > 10, "主页必须渲染真实控件");
+        assert!(
+            window.try_find("sidebar-input-dialog").is_some(),
+            "新建入口必须打开输入对话框"
+        );
+        assert!(window.try_find("welcome-composer").is_some());
+        assert!(window.try_find("session-composer").is_none());
+        assert!(window.try_find("dialog-terminal").is_none());
+        assert!(window.try_find("dialog-history").is_none());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn recycle_bin_filters_by_query_and_restores_sessions(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let sessions = dirs.omp_dir().unwrap().join("sessions");
+    let alpha_file = sessions.join("--f--alpha--/2026-12-21T00-00-00-000Z_alpha-1.jsonl");
+    let beta_file = sessions.join("--f--beta--/2026-12-21T00-00-01-000Z_beta-2.jsonl");
+    for (file, title, id, cwd) in [
+        (&alpha_file, "修复登录 Bug", "alpha-1", "F:/alpha"),
+        (&beta_file, "写文档", "beta-2", "F:/beta"),
+    ] {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            format!(
+                "{{\"type\":\"title\",\"title\":\"{title}\"}}\n{{\"type\":\"session\",\"id\":\"{id}\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"cwd\":\"{cwd}\"}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    omp_core::desktop_sessions::mark(
+        &dirs,
+        &[
+            alpha_file.to_string_lossy().into(),
+            beta_file.to_string_lossy().into(),
+        ],
+    )
+    .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut state = omp_core::sidebar_state::ProjectsState::default();
+    for (path, name, archived_at) in [
+        ("F:/alpha", "Alpha", None),
+        ("F:/beta", "Beta", None),
+        ("F:/gamma", "Gamma", Some(now)),
+    ] {
+        state.projects.insert(
+            path.into(),
+            omp_core::sidebar_state::ProjectMeta {
+                path: path.into(),
+                name: Some(name.into()),
+                archived_at,
+                ..Default::default()
+            },
+        );
+    }
+    state.archived_sessions = vec![
+        omp_core::sidebar_state::ArchivedSession {
+            id: "alpha-1".into(),
+            title: "修复登录 Bug".into(),
+            cwd: "F:/alpha".into(),
+            file: alpha_file.to_string_lossy().into(),
+            archived_at: now,
+        },
+        omp_core::sidebar_state::ArchivedSession {
+            id: "beta-2".into(),
+            title: "写文档".into(),
+            cwd: "F:/beta".into(),
+            file: beta_file.to_string_lossy().into(),
+            archived_at: now,
+        },
+    ];
+    state.save(&dirs).unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-recycle-bin.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-recycle", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("sidebar-recycle-dialog").is_some());
+        assert!(window.try_find("recycle-search-input").is_some());
+        assert!(window.try_find("recycle-project-trigger").is_some());
+        assert!(window.try_find("expire-archived").is_some());
+        assert!(window.try_find("restore-alpha-1").is_some());
+        assert!(window.try_find("restore-beta-2").is_some());
+        assert!(window.try_find("restore-project-F:/gamma").is_some());
+        let panel = window.find("recycle-panel").bounds();
+        assert!(
+            panel.size.width >= px(600.0) && panel.size.width <= px(720.0),
+            "回收站面板宽度应适配 Lg 对话框：{panel:?}"
+        );
+        assert!(
+            panel.size.height <= px(520.0),
+            "回收站面板高度应受控，不能撑满窗口：{panel:?}"
+        );
+        window.click("recycle-search-input", cx);
+        window.input("登录", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("restore-alpha-1").is_some());
+        assert!(window.try_find("restore-beta-2").is_none());
+        assert!(window.try_find("restore-project-F:/gamma").is_some());
+        window.click("restore-alpha-1", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("restore-alpha-1").is_none());
+    })
+    .unwrap();
+    let saved = omp_core::sidebar_state::ProjectsState::load(&dirs).unwrap();
+    assert_eq!(
+        saved
+            .archived_sessions
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta-2"]
+    );
+    let _ = std::fs::remove_file(&alpha_file);
+    let _ = std::fs::remove_file(&beta_file);
+    let _ = omp_core::sidebar_state::ProjectsState::default().save(&dirs);
+}

@@ -1,0 +1,30 @@
+# OMP Desktop GPUI
+
+omp 编码代理桌面客户端的原生 GPUI 实现，独立于 Tauri 版 `ompDesktop` 项目（同目录、同级仓库、各自独立开发）。
+
+## 结构
+
+- `omp-core/` — 与 UI 无关的会话/进程/文件/计划/统计核心逻辑（库）。
+- `desktop-gpui/` — GPUI 原生桌面壳（二进制 `desktop-gpui`）。
+- `docs/` — 迁移基线与真机测试台账（`docs/manual-qa.json` 为真相，`docs/15-manual-qa.md` 由它生成）。
+- `scripts/` — 测试包打包、真机测试、影子验收脚本。
+
+## 构建与测试
+
+```bash
+cargo build -p desktop-gpui
+cargo test -p omp-core
+cargo test -p desktop-gpui --lib
+cargo test -p desktop-gpui --test status_window
+```
+
+- 版本号唯一来源：`desktop-gpui/Cargo.toml`（`build.rs` 读取并注入 `OMP_APP_VERSION`）。
+- 打包隔离测试包：`pnpm gpui:build:test`（产物在 `artifacts/gpui-test/`，应用标识 `.test`）。
+- 真机测试台账：`pnpm test:manual -- --json`，记录用 `pnpm test:manual -- record ...`，改完 JSON 跑 `pnpm test:manual:sync` 重新生成 Markdown。
+- 脚本单测：`pnpm test:scripts`。
+
+## 与 Tauri 版的关系
+
+- 应用标识保持 `com.argustang.ompdesktop`（测试包 `com.argustang.ompdesktop.test`），与 Tauri 版共享 `~/.omp` 配置与会话数据。
+- 设置字段元数据已内置到 `desktop-gpui/src/settings/settings-fields.json`，此后在本仓维护。
+- 迁移方法见 `docs/23-gpui-migration-method.md`，主题行为基线见 `docs/18-*`、`21-*`、`22-*`。

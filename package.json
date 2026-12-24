@@ -1,0 +1,15 @@
+{
+  "name": "ompdesktop-gpui",
+  "type": "module",
+  "description": "OMP Desktop GPUI — omp 编码代理桌面客户端的原生 GPUI 实现（独立项目）。",
+  "private": true,
+  "engines": {
+    "node": "^22.12.0 || ^24.0.0 || >=26.0.0"
+  },
+  "scripts": {
+    "gpui:build:test": "node scripts/package-gpui-test.mjs",
+    "test:scripts": "node --test scripts/package-gpui-test.test.mjs scripts/manual-qa.test.mjs scripts/gpui-shadow-verify.test.mjs",
+    "test:manual": "node scripts/manual-qa.mjs",
+    "test:manual:sync": "node scripts/manual-qa.mjs render"
+  }
+}

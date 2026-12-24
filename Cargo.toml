@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["omp-core", "desktop-gpui"]
+
+[profile.dev]
+incremental = true
+debug-assertions = false
+
+[profile.test]
+debug-assertions = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = true
+panic = "unwind"
