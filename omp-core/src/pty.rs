@@ -112,6 +112,14 @@ fn attach_job(_child: &(dyn portable_pty::Child + Send + Sync)) -> Option<Sessio
     None
 }
 
+/// 供桌面终端坞复用的 Job 挂接：返回 None 表示宿主无法再挂入 Job，
+/// 调用方应退回“只终止 shell”的旧行为。
+pub fn attach_terminal_job(
+    child: &(dyn portable_pty::Child + Send + Sync),
+) -> Option<SessionJob> {
+    attach_job(child)
+}
+
 /// 终止一个终端会话：先整树终止（Job），再兜底杀 shell，并等待整棵树退出。
 fn terminate_session(session: &PtySession) -> bool {
     terminate_session_before(session, std::time::Instant::now() + Duration::from_secs(5))

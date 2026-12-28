@@ -1,4 +1,5 @@
 {
   "recommendedOmpVersion": "19.8.0",
+  "minimumOmpVersion": "18.12.0",
   "updatedAt": "2026-12-18"
 }

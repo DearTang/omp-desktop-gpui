@@ -105,16 +105,20 @@ impl GitDialog {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.worktrees = match project_ops::list_worktrees(&self.cwd) {
-            Ok(worktrees) => {
-                let sessions = self.workbench.read(cx).sessions.clone();
-                for worktree in &mut self.worktrees {
+            Ok(mut worktrees) => {
+                let wb = self.workbench.read(cx);
+                let sessions = wb.sessions.clone();
+                for worktree in &mut worktrees {
                     let path = normalize_path(&worktree.path);
                     worktree.session_count = Some(
                         sessions
                             .iter()
                             .filter(|session| {
-                                normalize_path(PathBuf::from(&session.cwd).as_path()) == path
-                                    || session.cwd.replace('\\', "/").trim_end_matches('/') == path
+                                wb.is_session_live(&session.id)
+                                    && (normalize_path(PathBuf::from(&session.cwd).as_path())
+                                        == path
+                                        || session.cwd.replace('\\', "/").trim_end_matches('/')
+                                            == path)
                             })
                             .count() as i64,
                     );
@@ -251,17 +255,28 @@ impl GitDialog {
                     self.fail("主检出不能移除".into(), cx);
                     return;
                 }
+                if !info.managed {
+                    self.fail("只有 ~/.omp/wt 下的工作树可以移除；其他路径仅作展示".into(), cx);
+                    return;
+                }
                 let conditions = WorktreeRemovalConditions {
                     dirty: info.dirty,
                     locked: info.locked,
                     has_sessions: info.session_count.unwrap_or(0) > 0,
                 };
-                if conditions.dirty || conditions.locked || conditions.has_sessions {
-                    self.fail("工作树有未提交修改、锁定或关联会话，不能移除".into(), cx);
+                if conditions.locked {
+                    self.fail("工作树已锁定，拒绝删除".into(), cx);
                     return;
                 }
                 match project_ops::remove_worktree(&self.cwd, &path, conditions) {
-                    Ok(()) => self.success("工作树已移除".into(), cx),
+                    Ok(()) => {
+                        self.workbench.update(cx, |wb, cx| {
+                            wb.refresh_git();
+                            cx.notify();
+                        });
+                        self.refresh(cx);
+                        self.success("工作树已移除".into(), cx);
+                    }
                     Err(error) => self.fail(error, cx),
                 }
             }
@@ -292,10 +307,7 @@ impl GitDialog {
     }
 
     fn render_worktree(&self, info: &WorktreeInfo, weak: WeakEntity<Self>) -> impl IntoElement {
-        let path = info.path.clone();
-        let remove_path = path.clone();
-        let switch_branch = info.branch.clone();
-        let switch_weak = weak.clone();
+        let remove_path = info.path.clone();
         let remove_weak = weak;
         div()
             .flex()
@@ -305,7 +317,7 @@ impl GitDialog {
             .border_1()
             .child(info.path.display().to_string())
             .child(format!(
-                "{} · HEAD {} · {}{}{}{}{}{}",
+                "{} · HEAD {} · {}{}{}{}{}{}{}",
                 info.branch.as_deref().unwrap_or("(detached)"),
                 &info.head.chars().take(8).collect::<String>(),
                 if info.is_main {
@@ -316,12 +328,13 @@ impl GitDialog {
                 if info.dirty { " · dirty" } else { "" },
                 if info.locked { " · locked" } else { "" },
                 if info.prunable { " · prunable" } else { "" },
+                if !info.managed { " · 非托管" } else { "" },
                 if info.session_count.unwrap_or(0) > 0 {
                     " · 有会话"
                 } else {
                     ""
                 },
-                if info.dirty || info.locked || info.session_count.unwrap_or(0) > 0 {
+                if info.locked || !info.managed {
                     " · 禁止移除"
                 } else {
                     ""
@@ -334,27 +347,21 @@ impl GitDialog {
                     .child(if info.is_main {
                         div().into_any_element()
                     } else {
-                        MyButton::new(format!("git-switch-{}", path.display()))
-                            .label("切换")
-                            .on_click(move |_, cx| {
-                                emit(
-                                    &switch_weak,
-                                    GitAction::Switch(switch_branch.clone().unwrap_or_default()),
-                                    cx,
-                                );
-                            })
-                            .into_any_element()
-                    })
-                    .child(if info.is_main {
-                        div().into_any_element()
-                    } else {
+                        let confirm_message = match crate::sidebar_actions::worktree_removal_check(
+                            &info,
+                            info.session_count.unwrap_or(0).max(0) as usize,
+                        ) {
+                            crate::sidebar_actions::WorktreeRemovalCheck::Confirm(message) => message,
+                            crate::sidebar_actions::WorktreeRemovalCheck::Blocked(message) => message,
+                        };
                         MyButton::new(format!("git-remove-{}", remove_path.display()))
                             .label("移除工作树")
+                            .disabled(!info.managed || info.locked)
                             .on_click(move |_, cx| {
                                 emit(
                                     &remove_weak,
                                     GitAction::Request(Box::new((
-                                        "确认移除该工作树？".into(),
+                                        confirm_message.clone(),
                                         GitAction::RemoveWorktree(remove_path.clone()),
                                     ))),
                                     cx,
@@ -507,7 +514,7 @@ impl Render for GitDialog {
                             }
                         }
                     })
-                    .on_cancel(move |_, cx| {
+                    .on_close(move |_, cx| {
                         if let Some(entity) = cancel.upgrade() {
                             entity.update(cx, |this, _| {
                                 this.confirm = None;

@@ -13,23 +13,75 @@ pub struct SettingsValues {
     pub theme: String,
     pub accent_hue: f32,
     pub font_size_scale: f32,
+    /// 会话正文（消息流）字号，单位 px；与界面缩放、终端字号互不干扰。
+    pub session_font_size: f32,
     pub motion: bool,
     pub usage_visible: bool,
     pub usage_theme: String,
-    pub split_ratio: f32,
+    /// 主副窗口占比：右侧详情窗口占会话区的百分比（20–60，默认 30）。
+    pub side_window_split: f32,
     pub sidebar_width: f32,
     pub sidebar_collapsed: bool,
-    pub side_panel_width: f32,
     pub terminal_dock_height: f32,
     pub done_notice_enabled: bool,
     pub ask_timeout_enabled: bool,
     pub ask_timeout_minutes: i64,
     pub chat_mode: String,
     pub smart_plan_enabled: bool,
+    /// 点击预置提示词后自动发送（默认开启）；关闭时只写入输入框。
+    pub auto_send_prompt: bool,
     pub fast_mode_feature_enabled: bool,
+    pub default_thinking: String,
+    pub fast_mode: bool,
+    pub expert_library_enabled: bool,
+    pub subagent_model_policy: String,
+    pub subagent_fixed_model: String,
+    pub subagent_follow_main_names: Vec<String>,
+    pub mcp_excluded_from_default: Vec<String>,
+    pub compact_tiers: Vec<Value>,
     #[serde(alias = "defaultModel")]
     pub default_model: String,
     pub reliability: ReliabilitySettings,
+    pub memory_tools_disabled: bool,
+    pub terminal_font_auto: bool,
+    pub terminal_font_family: String,
+    pub terminal_font_size: f32,
+    pub terminal_cursor_style: String,
+    pub terminal_cursor_blink: bool,
+    pub terminal_line_height: f32,
+    pub terminal_letter_spacing: f32,
+    pub terminal_bg_opacity: f32,
+    pub terminal_scrollback: u32,
+    pub terminal_shell: String,
+    pub recycle_prompt_history_limit: u32,
+    // ---- S4 通用 / 外观（扩展面板状态由 omp-core 本地文件承载，不落在 settings.json） ----
+    pub language: String,
+    pub output_language: String,
+    pub autostart: bool,
+    pub startup_picker: bool,
+    pub idle_exit: bool,
+    pub idle_exit_minutes: i64,
+    pub cross_session: bool,
+    pub cross_session_mode: String,
+    pub max_sessions: i64,
+    pub memory_threshold: i64,
+    #[serde(default)]
+    pub shortcuts: std::collections::BTreeMap<String, String>,
+    pub telemetry_enabled: bool,
+    pub log_retention: String,
+    pub gc_scope: String,
+    pub accent: String,
+    pub prose_theme: String,
+    pub opacity: f32,
+    pub popup_opacity: f32,
+    pub info_bar: bool,
+    pub window_material: String,
+    pub frost: f32,
+    pub background_mode: String,
+    pub background_url: String,
+    pub background_intensity: f32,
+    pub floating_ball: bool,
+    pub floating_quota_display: String,
 }
 
 impl Default for SettingsValues {
@@ -38,22 +90,69 @@ impl Default for SettingsValues {
             theme: "dark".into(),
             accent_hue: 180.0,
             font_size_scale: 1.0,
+            session_font_size: 14.0,
             motion: true,
             usage_visible: true,
             usage_theme: "compact".into(),
-            split_ratio: 0.5,
+            side_window_split: 30.0,
             sidebar_width: 260.0,
             sidebar_collapsed: false,
-            side_panel_width: 360.0,
             terminal_dock_height: 240.0,
             done_notice_enabled: false,
             ask_timeout_enabled: false,
             ask_timeout_minutes: 5,
             chat_mode: "edit".into(),
             smart_plan_enabled: true,
+            auto_send_prompt: true,
             fast_mode_feature_enabled: false,
+            default_thinking: "medium".into(),
+            fast_mode: false,
+            expert_library_enabled: false,
+            subagent_model_policy: "custom".into(),
+            subagent_fixed_model: String::new(),
+            subagent_follow_main_names: Vec::new(),
+            mcp_excluded_from_default: Vec::new(),
+            compact_tiers: Vec::new(),
             default_model: String::new(),
             reliability: ReliabilitySettings::default(),
+            memory_tools_disabled: false,
+            terminal_font_auto: true,
+            terminal_font_family: String::new(),
+            terminal_font_size: 13.0,
+            terminal_cursor_style: "block".into(),
+            terminal_cursor_blink: true,
+            terminal_line_height: 1.2,
+            terminal_letter_spacing: 0.0,
+            terminal_bg_opacity: 1.0,
+            terminal_scrollback: 5000,
+            terminal_shell: String::new(),
+            recycle_prompt_history_limit: 50,
+            language: "zh".into(),
+            output_language: "auto".into(),
+            autostart: false,
+            startup_picker: true,
+            idle_exit: false,
+            idle_exit_minutes: 30,
+            cross_session: true,
+            cross_session_mode: "default".into(),
+            max_sessions: 8,
+            memory_threshold: 80,
+            shortcuts: std::collections::BTreeMap::new(),
+            telemetry_enabled: true,
+            log_retention: "7d".into(),
+            gc_scope: "all".into(),
+            accent: "teal".into(),
+            prose_theme: "default".into(),
+            opacity: 1.0,
+            popup_opacity: 1.0,
+            info_bar: true,
+            window_material: "none".into(),
+            frost: 40.0,
+            background_mode: "none".into(),
+            background_url: String::new(),
+            background_intensity: 50.0,
+            floating_ball: false,
+            floating_quota_display: "percent".into(),
         }
     }
 }
@@ -69,17 +168,19 @@ impl SettingsValues {
         if !self.font_size_scale.is_finite() || !(0.5..=2.0).contains(&self.font_size_scale) {
             return Err("界面字号缩放必须在 0.5 到 2.0 之间".into());
         }
+        if !self.session_font_size.is_finite()
+            || !(10.0..=32.0).contains(&self.session_font_size)
+        {
+            return Err("会话字号必须在 10 到 32 之间".into());
+        }
         if !matches!(self.usage_theme.as_str(), "classic" | "compact") {
             return Err("用量主题必须是 classic 或 compact".into());
         }
-        if !self.split_ratio.is_finite() || !(0.25..=0.75).contains(&self.split_ratio) {
-            return Err("主副窗口占比必须在 0.25 到 0.75 之间".into());
+        if !self.side_window_split.is_finite() || !(20.0..=60.0).contains(&self.side_window_split) {
+            return Err("主副窗口占比必须在 20 到 60 之间".into());
         }
         if !self.sidebar_width.is_finite() || !(220.0..=420.0).contains(&self.sidebar_width) {
             return Err("侧栏宽度必须在 220 到 420 之间".into());
-        }
-        if !self.side_panel_width.is_finite() || !(240.0..=720.0).contains(&self.side_panel_width) {
-            return Err("会话侧栏宽度必须在 240 到 720 之间".into());
         }
         if !self.terminal_dock_height.is_finite()
             || !(160.0..=640.0).contains(&self.terminal_dock_height)
@@ -94,6 +195,89 @@ impl SettingsValues {
             "plan" | "confirm" | "edit" | "full"
         ) {
             return Err("对话模式必须是 plan、confirm、edit 或 full".into());
+        }
+        if !self.terminal_font_size.is_finite()
+            || !(10.0..=20.0).contains(&self.terminal_font_size)
+        {
+            return Err("终端字号必须在 10 到 20 之间".into());
+        }
+        if !matches!(
+            self.terminal_cursor_style.as_str(),
+            "block" | "bar" | "underline"
+        ) {
+            return Err("终端光标样式必须是 block、bar 或 underline".into());
+        }
+        if !self.terminal_line_height.is_finite()
+            || !(1.0..=2.0).contains(&self.terminal_line_height)
+        {
+            return Err("终端行高必须在 1.0 到 2.0 之间".into());
+        }
+        if !self.terminal_bg_opacity.is_finite()
+            || !(0.3..=1.0).contains(&self.terminal_bg_opacity)
+        {
+            return Err("终端背景不透明度必须在 0.3 到 1.0 之间".into());
+        }
+        if !(100..=100_000).contains(&self.terminal_scrollback) {
+            return Err("终端回滚行数必须在 100 到 100000 之间".into());
+        }
+        if self.recycle_prompt_history_limit > 200 {
+            return Err("提示历史保留条数必须在 0 到 200 之间".into());
+        }
+        if !matches!(self.language.as_str(), "zh" | "en") {
+            return Err("界面语言必须是 zh 或 en".into());
+        }
+        if !matches!(self.output_language.as_str(), "auto" | "zh" | "en") {
+            return Err("AI 回复语言必须是 auto、zh 或 en".into());
+        }
+        if !(1..=1440).contains(&self.idle_exit_minutes) {
+            return Err("会话空闲退出时长必须在 1 到 1440 分钟之间".into());
+        }
+        if !matches!(self.cross_session_mode.as_str(), "default" | "full") {
+            return Err("跨会话协作权限必须是 default 或 full".into());
+        }
+        if !(1..=64).contains(&self.max_sessions) {
+            return Err("最大并发会话数必须在 1 到 64 之间".into());
+        }
+        if !(10..=100).contains(&self.memory_threshold) {
+            return Err("内存阈值必须在 10 到 100 之间".into());
+        }
+        if !matches!(self.log_retention.as_str(), "3d" | "7d" | "14d" | "30d") {
+            return Err("日志保留时长必须是 3d、7d、14d 或 30d".into());
+        }
+        if !matches!(self.gc_scope.as_str(), "all" | "sessions" | "logs") {
+            return Err("清理范围必须是 all、sessions 或 logs".into());
+        }
+        if !matches!(self.prose_theme.as_str(), "default" | "serif" | "sans" | "mono") {
+            return Err("正文字体风格必须是 default、serif、sans 或 mono".into());
+        }
+        if !self.opacity.is_finite() || !(0.3..=1.0).contains(&self.opacity) {
+            return Err("窗口不透明度必须在 0.3 到 1.0 之间".into());
+        }
+        if !self.popup_opacity.is_finite() || !(0.3..=1.0).contains(&self.popup_opacity) {
+            return Err("弹窗不透明度必须在 0.3 到 1.0 之间".into());
+        }
+        if !matches!(
+            self.window_material.as_str(),
+            "none" | "mica" | "acrylic" | "vibrancy"
+        ) {
+            return Err("窗口材质必须是 none、mica、acrylic 或 vibrancy".into());
+        }
+        if !self.frost.is_finite() || !(0.0..=100.0).contains(&self.frost) {
+            return Err("磨砂强度必须在 0 到 100 之间".into());
+        }
+        if !matches!(
+            self.background_mode.as_str(),
+            "none" | "color" | "image" | "url"
+        ) {
+            return Err("背景模式必须是 none、color、image 或 url".into());
+        }
+        if !self.background_intensity.is_finite()
+            || !(0.0..=100.0).contains(&self.background_intensity)
+        {
+            return Err("背景强度必须在 0 到 100 之间".into());
+        }
+        if !matches!(self.floating_quota_display.as_str(), "used" | "remaining" | "percent") {
+            return Err("配额展示口径必须是 used、remaining 或 percent".into());
         }
         self.reliability.validate()
     }
@@ -469,6 +653,28 @@ mod tests {
         let mut invalid = values;
         invalid.sidebar_width = 180.0;
         assert!(save(&dirs, &invalid).is_err());
+    }
+
+    #[test]
+    fn side_window_split_defaults_to_thirty_and_enforces_twenty_to_sixty() {
+        let (_temp, dirs) = dirs();
+        let values = SettingsValues::default();
+        assert_eq!(values.side_window_split, 30.0);
+        for split in [20.0, 30.0, 60.0] {
+            let values = SettingsValues {
+                side_window_split: split,
+                ..SettingsValues::default()
+            };
+            save(&dirs, &values).unwrap();
+            assert_eq!(load(&dirs).unwrap().side_window_split, split);
+        }
+        for split in [19.0, 61.0, f32::NAN] {
+            let values = SettingsValues {
+                side_window_split: split,
+                ..SettingsValues::default()
+            };
+            assert!(save(&dirs, &values).is_err());
+        }
     }
 
     #[test]

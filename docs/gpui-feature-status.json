@@ -1,6 +1,20 @@
 {
   "schemaVersion": 1,
   "files": {
+    "src/App.vue": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "Vue 应用入口/根组件；GPUI 由 desktop-gpui/src/main.rs 与 app.rs 承接"
+    },
+    "src/components/AppControlDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/app_control_dialog.rs",
+        "omp-core/src/app_control.rs",
+        "desktop-gpui/src/lib.rs"
+      ],
+      "note": "GPUI 主窗动作弹窗（confirm/secret/activeSessions/uiAction）与 SessionAttachments 已实现；未影子验收"
+    },
     "src/components/AppFeedbackDialog/index.vue": {
       "status": "partial",
       "gpui": [
@@ -13,22 +27,44 @@
       "gpui": [
         "desktop-gpui/src/transcript_view.rs"
       ],
-      "note": "对话流图片灯箱已实现；欢迎态附件查看未核对"
+      "note": "对话流图片灯箱已实现；欢迎态附件查看未核对；未影子验收"
     },
     "src/components/AppUpdateNotice/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/app_update.rs"
+      ],
+      "note": "GPUI 关于/更新提示卡片已实现；未影子验收"
+    },
+    "src/components/ErrorMessage/403.vue": {
       "status": "todo",
       "gpui": [],
-      "note": "更新提示卡片未迁移；omp-core app_update 已具备数据"
+      "note": ""
+    },
+    "src/components/ErrorMessage/404.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/components/ErrorMessage/500.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
     },
     "src/components/OmpInstallGuideDialog/index.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "安装引导弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs"
+      ],
+      "note": "GPUI 安装引导弹窗与一键安装已实现；未影子验收"
     },
     "src/components/OmpInstallNotice/index.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "安装提示条未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs"
+      ],
+      "note": "GPUI 安装提示卡片（安装中/失败/成功）已实现；未影子验收"
     },
     "src/components/RemoteAccessDialog/index.vue": {
       "status": "partial",
@@ -38,21 +74,291 @@
       "note": "远程访问面板读取 relay 配置；未影子验收"
     },
     "src/components/runtime/MainWindowRuntime.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "Tauri 运行时桥接/事件转发未迁移，GPUI 使用自有事件循环"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/app.rs",
+        "desktop-gpui/src/home_dialogs.rs"
+      ],
+      "note": "GPUI 由 app.rs 事件循环与 home_dialogs 承接启动任务（更新/安装/遥测提示）；桌宠与悬浮球事件已废弃不迁移；未影子验收"
     },
     "src/components/TelemetryConsentDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/telemetry.rs"
+      ],
+      "note": "GPUI 遥测同意弹窗（状态读取/同意/拒绝）已实现；未影子验收"
+    },
+    "src/components/WindowControls/index.vue": {
       "status": "todo",
       "gpui": [],
-      "note": "遥测同意弹窗未迁移"
+      "note": ""
     },
     "src/components/workbench/SearchPalette.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/command_palette.rs"
       ],
-      "note": "改为 Ctrl+K 四档命令面板，搜索语义部分覆盖"
+      "note": "改为 Ctrl+K 四档命令面板，搜索语义部分覆盖；未影子验收"
+    },
+    "src/composables/lib/useObjectUrl.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useAccountLogin.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI 模型供应商登录/登出/登录捕获已实现；未影子验收"
+    },
+    "src/composables/useAppPerf.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useAsyncState.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useAutoCompact.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/auto_compact.rs",
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/live_sessions.rs"
+      ],
+      "note": "GPUI 30 秒自动压缩/空闲退出/存活上限驱逐已实现；未影子验收"
+    },
+    "src/composables/useBusinessTypeLabel.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useCompactThresholds.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs",
+        "omp-core/src/omp_config.rs"
+      ],
+      "note": "GPUI 压缩阈值面板已实现（读写 config.yml compaction.modelThresholds）；未影子验收"
+    },
+    "src/composables/useDateShortcuts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useFontSizeShortcuts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useImageSrcs.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useLocale.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useMcpDefaultSet.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useMinimaxOauth.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useNow.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useOmpAutoUpdate.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useOmpHealth.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/usePageRefresh.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/usePagination.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/usePermission.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/usePluginUpdates.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/usePointerFocusGuard.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useShortcuts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useSticky.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useTableDrag.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useTableQuery.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useTelemetry.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useTerminalAppearance.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useViewActive.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useWindowVisible.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useWorkspaceScopedRefresh.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/composables/useZaiOauth.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/appearanceThemes.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/appLinks.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/compactTiers.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/index.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/nprogress.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompCommands.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompInstall.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompMarketplaces.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompOpen.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompPlugins.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompPrompts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompProviders.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompSettings.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/ompSubcommands.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/proseThemes.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/shortcuts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/skillCatalog.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/config/terminalThemes.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/AppShell.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
     },
     "src/layouts/components/AppMain/index.vue": {
       "status": "partial",
@@ -61,10 +367,33 @@
       ],
       "note": "主区壳层已有落点；未影子验收"
     },
-    "src/layouts/components/AppPerfPanel.vue": {
+    "src/layouts/components/AppMain/page-refresh.ts": {
       "status": "todo",
       "gpui": [],
-      "note": "CPU/内存读数面板未迁移；omp-core perf 已有数据"
+      "note": ""
+    },
+    "src/layouts/components/AppPerfPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/perf.rs"
+      ],
+      "note": "GPUI 性能读数弹层（CPU/内存采样）已实现；未影子验收"
+    },
+    "src/layouts/components/Footer/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/Sidebar/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/Sidebar/SubMenu.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
     },
     "src/layouts/components/SidebarLabelSubmenu.vue": {
       "status": "partial",
@@ -80,31 +409,1462 @@
       ],
       "note": "会话行第二轮对齐；未影子验收"
     },
+    "src/layouts/components/TabsBar/components/TabsActions.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TabsBar/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/Breadcrumb.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/CollapseToggle.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/Fullscreen.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/LocaleToggle.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/SearchMenu.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/SettingsDrawer.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/dialogs.rs",
+        "desktop-gpui/src/settings/view.rs"
+      ],
+      "note": "设置入口由 DialogKind::Settings 承接；抽屉形态未核对"
+    },
+    "src/layouts/components/TopBar/components/ThemeToggle.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/components/UserMenu.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/components/TopBar/index.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/layouts/hooks/useResponsive.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
     "src/layouts/index.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/workbench.rs"
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/home_dialogs.rs"
       ],
-      "note": "工作台壳层（项目栏/欢迎态/会话态）已有落点；未影子验收"
+      "note": "GPUI 工作台壳层（项目栏/欢迎态/会话态/全局弹窗）已实现；未影子验收"
     },
     "src/layouts/WorkbenchSidebar.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/sidebar_view.rs",
         "desktop-gpui/src/sidebar_model.rs",
-        "desktop-gpui/src/sidebar_actions.rs"
+        "desktop-gpui/src/sidebar_actions.rs",
+        "omp-core/src/expert_teams.rs"
       ],
-      "note": "第二轮对齐侧栏；未影子验收"
+      "note": "GPUI 侧栏已对齐并补专家团绑定、关于/性能入口与重载；未影子验收"
+    },
+    "src/main.ts": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "Vue 前端启动入口（挂载/路由/全局插件）；GPUI 由 desktop-gpui/src/main.rs 承接"
+    },
+    "src/mobile/App.vue": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/cmd-bridge.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/link-fragment.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/main.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/remote-crypto.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/store.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/tab-run-states.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/transport.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/views/CodeView.vue": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/mobile/views/VersionMismatchView.vue": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "移动端远程页（同源 Web）：docs/23 §6 降级登记，不计入纯 GPUI 复刻"
+    },
+    "src/services/hermes/gateway-client.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 未实现 Hermes 网关/远程开发（docs/23 §6 Hermes 网关/远程开发降级）"
+    },
+    "src/services/hermes/session-adapter.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 未实现 Hermes 网关/远程开发（docs/23 §6 Hermes 网关/远程开发降级）"
+    },
+    "src/services/hermes/session.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 未实现 Hermes 网关/远程开发（docs/23 §6 Hermes 网关/远程开发降级）"
+    },
+    "src/services/http-get.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/logger.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/market/market-view.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/app-platform.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/app-state.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/app-ui-actions.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/app_ui_actions.rs",
+        "desktop-gpui/src/app_ui_actions.rs"
+      ],
+      "note": "GPUI 白名单 48 项与参数校验已实现，设置/提示词/人格/会话/流程核心动作已接通；未影子验收"
+    },
+    "src/services/omp/app-update-flag.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/app-update.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/auto-retry.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/reliability.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "重试策略、桌面接管（abort_retry 静音引擎文案）、重试/降级/空回合/自动切换文案与系统行、retry_in_flight 置位复位已迁移；maxTokensRepaired 自动修复与 maxTokens 配置写回未接；未影子验收"
+    },
+    "src/services/omp/auto-switch.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "自动切换规则与日志已迁移到 reliability.rs；未影子验收"
+    },
+    "src/services/omp/branch-name.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/browser-mcp-overlap.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/config-capabilities.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/config-dir-migration.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/omp_config.rs",
+        "desktop-gpui/src/settings/data_view.rs"
+      ],
+      "note": "GPUI 配置目录检测/迁移/跳过链接汇总/忽略标记已实现；未影子验收"
+    },
+    "src/services/omp/config-refresh.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/context-events.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/context-fill.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/context-guard.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/context_guard.rs",
+        "desktop-gpui/src/session_panels.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "GPUI 上下文压缩/交接 RPC、越界守卫与 no-op 判定已实现；本轮未改该链路；未影子验收"
+    },
+    "src/services/omp/context-optimizer.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/cron.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/cross-session.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/cross_session.rs",
+        "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/app.rs"
+      ],
+      "note": "GPUI 跨项目协作配置同步、started/awaiting-ui 事件与通知已实现；未影子验收"
+    },
+    "src/services/omp/desktop-activity.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "桌面活动服务：docs/23 §6 降级登记，后续专项；首轮不迁移"
+    },
+    "src/services/omp/desktop-sessions.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/desktop-transfer.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/dictation-model.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 使用系统语音识别（welcome_view.rs），不经 omp dictation worker 与本地 whisper 模型（docs/23 §6 系统听写按能力降级）"
+    },
+    "src/services/omp/dictation.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "系统听写：docs/23 §6 降级登记；omp 侧 dictation 事件已订阅"
+    },
+    "src/services/omp/diff-comment.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/diff_comment.rs",
+        "desktop-gpui/src/git_panel.rs"
+      ],
+      "note": "GPUI 行范围归一化、评审提示词构建与填入输入框已实现；未影子验收"
+    },
+    "src/services/omp/diff-lines.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/done-notice.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/empty-turn.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/reliability.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "EMPTY_TURN_RESUME_LIMIT=1、detect_empty_turn、emptyTurnResume/emptyTurnGaveUp 文案与空回合自动发送「继续」/超限提示已迁移；未影子验收"
+    },
+    "src/services/omp/error-explain.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/evolution-engine.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/evolution.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/expert-library.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/expert-team.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/fallback-chain.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "降级链配置已迁移到 reliability.rs；未影子验收"
+    },
+    "src/services/omp/fast-mode.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/file-highlight.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/file-reference.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/file-search.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/file-tree.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/flow-compose.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/flow-search.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/frontmatter.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/git-graph.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/git-workspace.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/image-src.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/login-carrier.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/manual-qa.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/markdown.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/max-tokens-repair.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/mcp-pending.ts": {
+      "status": "degraded",
+      "gpui": [
+        "desktop-gpui/src/mcp_pending.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "待应用表、MCP_PENDING_POLL_MS=1000、drain（关闭/退出丢弃、忙留到下一拍、空闲先清表）与 live_mcp_reload_supported 已实现并测试；因 omp-recommended.json 缺 liveMcpReloadMinVersion 且 omp-core 未暴露该键，默认走重启路径（workbench 1s 轮询空闲后 --resume 重启会话）；overlay 热重载、/mcp reload 与 enabledServers 临时解禁未接，见 docs/23 §6"
+    },
+    "src/services/omp/memory-pressure.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/model-caps.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/model-catalog.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/model-sync.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay 模型同步（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/npm-market.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/omp-compat.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/omp-version.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/oneshot.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/persona-display.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/persona-market-engine.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/persona-market.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/pet-bridge.ts": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/services/omp/pet-cache.ts": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/services/omp/pet-frames.ts": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/services/omp/petdex.ts": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/services/omp/plan-annotations.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/plan-store.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/plugin-markets.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/prompt-optimizer.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/question-tree.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/queue-auto-drain.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/queue-consolidator.ts": {
+      "status": "migrated",
+      "gpui": [
+        "desktop-gpui/src/queue_consolidation.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "AI 整合：优先当前会话 btw 侧问（marker 记录定位、get_btw_history 200ms 轮询、btw_cancel 取消、120s 超时、忙则回退一次性只读会话 ask_cancellable_with，thinking minimal，allowed read/grep/glob）；60_000 字超限 TooLarge、revision stale、解析失败不动队列；toast Done/Timeout/TooLarge/Stale/Failed。btw 与 oneshot 旗标在本机 omp 19.8.0 上未实测（manualQa pending）"
+    },
+    "src/services/omp/recommended-version.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/reference-audit.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/reference-repair.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/remote-cmd-policy.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/remote-dev.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/remote-flag.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/remote-host.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）；remote_host.rs 仅 SSH 主机管理"
+    },
+    "src/services/omp/remote-index.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/remote-mirror.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/remote-projects.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/remote-session.ts": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "GPUI 尚未接通远程访问 relay（docs/23 §6 远程端同源 Web 不计入纯 GPUI 复刻）"
+    },
+    "src/services/omp/review-comments.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/rpc-client.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/runtime-capabilities.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/schedule-manager.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/management.rs"
+      ],
+      "note": "定时任务状态与调度计算已迁移到 management.rs；UI 未影子验收"
+    },
+    "src/services/omp/schedule-runner.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-changes.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/session_changes.rs"
+      ],
+      "note": "路径方言提取/根目录约束/变更聚合/子智能体合并已移植并接入输入栏胶囊与会话变更面板；未影子验收"
+    },
+    "src/services/omp/session-contract.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-copy-names.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-events.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "set_event_filter 白名单补入 extension_error 并抽为 EVENT_FILTER（九类等待帧齐备，有测试）；引擎重试/压缩/降级/扩展错误/ttsr/配置警告/顾问笔记系统行与 todo_auto_clear 转发已接；advisor_catchup 由 core 状态维护；未影子验收"
+    },
+    "src/services/omp/session-exit-reason.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_exit_reason.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "classify_omp_exit 六类、fallback_exit_detail(stderr,200)（跳过源码帧/hook 信息行）、pick_session_fallback（model/session-model/resume 各一次）、安装与运行时引导每生命周期一次、exit_text 文案已实现并测试；actor 退出分支接入分类与引导提示，会话列表按回退结果重开未接；未影子验收"
+    },
+    "src/services/omp/session-lean.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-mcp-overrides.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-memories.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-namer.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-recovery.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "恢复阶段常量（FIRST_RESPONSE_TIMEOUT_MS=180000 / TURN_STALL_TIMEOUT_MS=900000 / RECOVERY_ABORT_TIMEOUT_MS=10000 / RECOVERY_CHECK_INTERVAL_MS=15000 / MAX_RECOVERY_ATTEMPTS=2）与提示文案已备；Transcript::set_recovery_phase 可用；resumeMissing 文案在 session_exit_reason.rs；自动超时中止与 abortAndRestoreQueue 恢复循环未接 actor；未影子验收"
+    },
+    "src/services/omp/session-registry.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-run-log.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-start-args.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/session-sync.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/settings-search.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/sidebar-labels.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/sidebar-order.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/skill-commands.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/status-semantics.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/telemetry-errors.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/terminal-font.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/thinking-levels.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/tool-category.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/transcript-collapse.ts": {
+      "status": "migrated",
+      "gpui": [
+        "desktop-gpui/src/transcript_store.rs"
+      ],
+      "note": "CollapseState{expanded,user_toggled} / MessageCollapse{thinking_open,markdown,tools} 按会话 HashMap，MAX_COLLAPSE_SESSIONS=20 FIFO，discard_session；测试覆盖"
+    },
+    "src/services/omp/transcript-viewport.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/transcript.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/session_transcript.rs",
+        "desktop-gpui/src/transcript_store.rs"
+      ],
+      "note": "第六轮 core-frames（docs/19 §5.8.1）：帧归并补齐工具时间 started_at/ended_at/last_activity_at、终态四档（success 布尔 > isError > status 文本 > unknown）与打断 message_end 收口（正常 message_end 不动工具状态，对齐 Tauri）、truncation（parse_tool_truncation）/browser_details/file_output、background_job 与 background_jobs、native_queue（queuedMessages 对象才置 Some）、retry_deadline、advisor_catchup、last_extension_error、recovery_phase/retry_in_flight/history_* setter、push_system_line、八类仅记录新帧分支、clampToolText（头 192K + 尾 32K，上限 256K）；界面呈现由 transcript-ui / session-stats / composer-queue / reliability-notice 接线，未做影子比对"
+    },
+    "src/services/omp/turn-stats.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/turn_stats.rs"
+      ],
+      "note": "第六轮 core-frames：TurnSummary 新增 background_jobs，会话内全部后台任务数只挂最后一轮（对齐 turn-stats.ts computeTurnSummaries）；统计界面展示由 session-stats 接线，未做影子比对"
+    },
+    "src/services/omp/usage-refresh.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/view-diagnostics.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/workflow-center.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/workflow-compile.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/workflow_dag.rs",
+        "desktop-gpui/src/flow_panel.rs"
+      ],
+      "note": "GPUI DAG→动态工作流脚本编译（分层并行/模板参数/降级警告）、编译预览与待执行脚本运行已实现；未影子验收"
+    },
+    "src/services/omp/workflow-compose.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/workflow-definition.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/workflow_dag.rs",
+        "desktop-gpui/src/flow_panel.rs"
+      ],
+      "note": "GPUI 结构化诊断（ID/依赖/环/schema/maxRepairs）与拓扑/最大并行分析已实现；未影子验收"
+    },
+    "src/services/omp/workflow-graph.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/workflow_dag.rs",
+        "desktop-gpui/src/flow_panel.rs"
+      ],
+      "note": "GPUI 依赖分层布局与节点/边模型已实现；未影子验收"
+    },
+    "src/services/omp/workspace-aliases.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/services/omp/worktree-owners.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/helper/persist.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/index.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/interface/index.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/app-update.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/auth.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/global.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/keepAlive.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-autoswitch.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-flow-library.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/flow_library.rs",
+        "desktop-gpui/src/flow_panel.rs"
+      ],
+      "note": "GPUI 流程库读写/列表/保存/删除/导出已实现；未影子验收"
+    },
+    "src/stores/modules/omp-personas.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-projects.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-prompts.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-queue.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-schedules.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-session-flags.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-session-sync.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/session_sync.rs",
+        "desktop-gpui/src/settings/workspace_view.rs"
+      ],
+      "note": "GPUI 远程访问配置读写 remote.json 已实现；relay/同步服务未接通，未影子验收"
+    },
+    "src/stores/modules/omp-settings.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/store.rs",
+        "omp-core/src/omp_config.rs"
+      ],
+      "note": "GPUI 设置持久化与 config.yml 读写已实现；未影子验收"
+    },
+    "src/stores/modules/omp-tasks.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/stores/modules/omp-terminal.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/store.rs",
+        "desktop-gpui/src/terminal_dock.rs"
+      ],
+      "note": "GPUI 终端偏好持久化并应用于终端坞；未影子验收"
+    },
+    "src/stores/modules/quota.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/quota.rs",
+        "desktop-gpui/src/settings/data_view.rs"
+      ],
+      "note": "GPUI 配额源存储与试查询已实现（不发起网络请求）；未影子验收"
+    },
+    "src/stores/modules/tabs.ts": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/views/desktop-activity/index.vue": {
+      "status": "degraded",
+      "gpui": [],
+      "note": "独立窗口（桌面活动）：docs/23 §6 降级登记，后续专项；首轮不迁移"
+    },
+    "src/views/desktop-pet/index.vue": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/views/float-ball/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/float_ball.rs",
+        "desktop-gpui/src/app.rs"
+      ],
+      "note": "独立悬浮球窗口已实现：64×64 透明置顶、拖拽落盘、悬停面板、单击固定、双击唤起主界面、右键菜单（显示主界面/固定/隐藏）；GPUI 端未接入配额查询适配器，球心显示脉冲点而非配额百分比，右键菜单无切换配额源"
+    },
+    "src/views/float-panel/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/float_ball.rs"
+      ],
+      "note": "悬停配额面板已实现：列出启用配额源与「暂无配额数据」占位、已固定标记、打开配额设置；未接入实时配额查询与多源切换"
+    },
+    "src/views/settings/components/AppControlPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/app_control.rs"
+      ],
+      "note": "GPUI 应用控制与审计已实现；未影子验收"
+    },
+    "src/views/settings/components/AppearanceThemePanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/view.rs",
+        "desktop-gpui/src/settings/appearance_view.rs"
+      ],
+      "note": "GPUI 外观页主题/强调色/字号/动效/正文主题/布局/窗口/悬浮球已实现；未影子验收"
+    },
+    "src/views/settings/components/AutoFallbackSection.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/reliability.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "GPUI 可靠性页降级链区块已实现；未影子验收"
+    },
+    "src/views/settings/components/AutoRetryPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/reliability.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "GPUI 可靠性页自动重试配置已实现；未影子验收"
+    },
+    "src/views/settings/components/AutoSwitchPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/reliability.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "GPUI 可靠性页自动切换配置已实现；未影子验收"
+    },
+    "src/views/settings/components/CcSafetyNetPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/reliability.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "GPUI 可靠性页安全网提案已实现；未影子验收"
+    },
+    "src/views/settings/components/CommandsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "GPUI 扩展页斜杠命令只读列表已实现；未影子验收"
+    },
+    "src/views/settings/components/CompactThresholdDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs",
+        "omp-core/src/omp_config.rs"
+      ],
+      "note": "GPUI 压缩阈值面板已实现；未影子验收"
+    },
+    "src/views/settings/components/ContextFilesPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/context_view.rs"
+      ],
+      "note": "GPUI 上下文与记忆页上下文文件面板已实现；未影子验收"
+    },
+    "src/views/settings/components/ContextOptimizeDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/context_view.rs"
+      ],
+      "note": "GPUI 上下文与记忆页上下文优化已实现；未影子验收"
+    },
+    "src/views/settings/components/EvolutionPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "GPUI 扩展页进化面板降级说明已实现；未影子验收"
+    },
+    "src/views/settings/components/ExpertLibraryDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/expert_teams.rs"
+      ],
+      "note": "GPUI 扩展页专家库列表已实现；未影子验收"
+    },
+    "src/views/settings/components/FallbackChainEditor.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/reliability.rs",
+        "desktop-gpui/src/reliability.rs"
+      ],
+      "note": "GPUI 可靠性页降级链编辑已实现；未影子验收"
+    },
+    "src/views/settings/components/HooksPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "GPUI 扩展页钩子只读列表已实现；未影子验收"
+    },
+    "src/views/settings/components/LoginCaptureDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs",
+        "omp-core/src/login_capture.rs"
+      ],
+      "note": "GPUI 登录捕获档案与令牌状态已实现；未影子验收"
+    },
+    "src/views/settings/components/MarketAuditList.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/plugin_market.rs"
+      ],
+      "note": "GPUI 插件市场缓存列表已实现；未影子验收"
+    },
+    "src/views/settings/components/MarketplaceSourcesDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/plugin_market.rs"
+      ],
+      "note": "GPUI 市场来源管理与推荐源已实现；未影子验收"
+    },
+    "src/views/settings/components/MarketSourcesDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/plugin_market.rs"
+      ],
+      "note": "GPUI 市场来源列表已实现；未影子验收"
+    },
+    "src/views/settings/components/mcp-args.ts": {
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/mcp_config.rs"
+      ],
+      "note": "GPUI MCP 参数解析与格式化已实现（omp-core mcp_config）；未影子验收"
+    },
+    "src/views/settings/components/McpMarketPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "GPUI MCP 市场降级说明已实现（市场刷新依赖 omp CLI）；未影子验收"
+    },
+    "src/views/settings/components/McpPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/mcp_config.rs"
+      ],
+      "note": "GPUI MCP 服务器列表/编辑/启停/删除已实现；未影子验收"
+    },
+    "src/views/settings/components/McpServerFormDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/mcp_config.rs"
+      ],
+      "note": "GPUI MCP 表单内联编辑已实现；未影子验收"
+    },
+    "src/views/settings/components/McpToolsDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/mcp_config.rs"
+      ],
+      "note": "GPUI MCP 工具枚举降级说明已实现；未影子验收"
+    },
+    "src/views/settings/components/models-order.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs",
+        "omp-core/src/model_catalog.rs"
+      ],
+      "note": "GPUI 供应商上下移排序已实现；未影子验收"
+    },
+    "src/views/settings/components/ModelsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs",
+        "omp-core/src/model_catalog.rs"
+      ],
+      "note": "GPUI 供应商与模型增删改、启停、排序、登录入口已实现；未影子验收"
+    },
+    "src/views/settings/components/OmpConfigBrowser.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "omp-core/src/omp_config.rs"
+      ],
+      "note": "GPUI 全量配置项浏览与写回已实现；未影子验收"
+    },
+    "src/views/settings/components/OmpConfigPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "omp-core/src/omp_config.rs"
+      ],
+      "note": "GPUI 工作区 omp 配置面板（表单/原始 YAML/全量条目）已实现；未影子验收"
+    },
+    "src/views/settings/components/OmpGcPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/omp_env.rs"
+      ],
+      "note": "GPUI omp gc 预览/确认执行已实现；未影子验收"
+    },
+    "src/views/settings/components/PersonasPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/prompts_view.rs"
+      ],
+      "note": "GPUI 提示词与人格页人格管理已实现；未影子验收"
+    },
+    "src/views/settings/components/PetBrowser.vue": {
+      "status": "not-applicable",
+      "gpui": [],
+      "note": "桌宠功能废弃，GPUI 版本不迁移；保留台账登记"
+    },
+    "src/views/settings/components/PluginDetailDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/plugin_market.rs"
+      ],
+      "note": "GPUI 插件详情内联展开已实现；未影子验收"
+    },
+    "src/views/settings/components/PluginsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/plugin_market.rs"
+      ],
+      "note": "GPUI 插件列表/启停/市场缓存已实现；未影子验收"
+    },
+    "src/views/settings/components/ProjectsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "omp-core/src/sidebar_state.rs"
+      ],
+      "note": "GPUI 项目列表管理已实现；未影子验收"
+    },
+    "src/views/settings/components/PromptsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/prompts_view.rs"
+      ],
+      "note": "GPUI 提示词与人格页提示词管理已实现；未影子验收"
+    },
+    "src/views/settings/components/ProseThemePanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/appearance_view.rs"
+      ],
+      "note": "GPUI 正文主题 4 风格选择与预览已实现（31 套降级）；未影子验收"
+    },
+    "src/views/settings/components/ProviderLoginDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI 供应商登录入口已接入 RPC；未影子验收"
+    },
+    "src/views/settings/components/ProviderLoginPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI 供应商登录面板已接入 RPC；未影子验收"
+    },
+    "src/views/settings/components/ProviderLogoutDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI 供应商登出已接入 RPC；未影子验收"
+    },
+    "src/views/settings/components/QuotaQueryDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/quota.rs"
+      ],
+      "note": "GPUI 配额试查询已实现（不联网，展示请求预览与变量）；未影子验收"
+    },
+    "src/views/settings/components/QuotaSpecEditor.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/quota.rs"
+      ],
+      "note": "GPUI 配额源编辑已实现；未影子验收"
+    },
+    "src/views/settings/components/QuotaVarsDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/quota.rs"
+      ],
+      "note": "GPUI 配额脚本变量查看已实现；未影子验收"
+    },
+    "src/views/settings/components/RemoteControlPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "omp-core/src/session_sync.rs"
+      ],
+      "note": "GPUI 远程访问配置读写已实现；relay/同步服务未接通，未影子验收"
+    },
+    "src/views/settings/components/RemoteHostsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "omp-core/src/remote_host.rs"
+      ],
+      "note": "GPUI 远程主机管理与 SSH 配置导入已实现；未影子验收"
+    },
+    "src/views/settings/components/ResourceListPanel.vue": {
+      "status": "todo",
+      "gpui": [],
+      "note": ""
+    },
+    "src/views/settings/components/ShortcutsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/general_view.rs",
+        "desktop-gpui/src/settings/view.rs"
+      ],
+      "note": "GPUI 快捷键只读清单已实现；未影子验收"
+    },
+    "src/views/settings/components/SkillMarketPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/skill_market.rs"
+      ],
+      "note": "GPUI 技能市场缓存列表已实现；未影子验收"
+    },
+    "src/views/settings/components/SkillsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/skill_market.rs"
+      ],
+      "note": "GPUI 技能列表与删除已实现；未影子验收"
+    },
+    "src/views/settings/components/SubagentsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs",
+        "omp-core/src/expert_teams.rs"
+      ],
+      "note": "GPUI 子智能体只读列表已实现；未影子验收"
+    },
+    "src/views/settings/components/TelemetrySettings.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/general_view.rs",
+        "omp-core/src/telemetry.rs"
+      ],
+      "note": "GPUI 遥测同意开关与状态摘要已实现；未影子验收"
+    },
+    "src/views/settings/components/TerminalPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "desktop-gpui/src/terminal_dock.rs"
+      ],
+      "note": "GPUI 终端偏好面板并应用于终端坞；未影子验收"
+    },
+    "src/views/settings/components/TerminalThemePreview.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/workspace_view.rs"
+      ],
+      "note": "GPUI 终端主题预览已实现；未影子验收"
+    },
+    "src/views/settings/components/ToolsPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "GPUI 自定义工具只读列表已实现；未影子验收"
+    },
+    "src/views/settings/components/UsageDonut.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/usage_view.rs",
+        "omp-core/src/usage.rs"
+      ],
+      "note": "分模型（前 5 + 其他）/分供应商环形图 canvas 自绘；缺悬浮提示；未影子验收"
+    },
+    "src/views/settings/components/UsageHeatmap.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/usage_view.rs",
+        "omp-core/src/usage.rs"
+      ],
+      "note": "整年日历热力 MyContributionGrid（周一对齐）+ 年份下拉；缺逐格 tooltip 与月份标签；未影子验收"
+    },
+    "src/views/settings/components/UsagePanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/usage_view.rs",
+        "omp-core/src/usage.rs"
+      ],
+      "note": "异步加载、1/7/30/90/全部/自定义区间、概览 7 指标、Token 构成、每日趋势折线、分项目表；缺悬浮提示、窗口聚焦补拉、供应商别名；未影子验收"
+    },
+    "src/views/settings/components/ZaiLoginDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI Zai OAuth 登录已接入 RPC；未影子验收"
+    },
+    "src/views/settings/components/ZaiLoginPanel.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/models_view.rs"
+      ],
+      "note": "GPUI Zai 登录面板已接入 RPC；未影子验收"
+    },
+    "src/views/settings/index.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/settings/view.rs",
+        "desktop-gpui/src/settings/state.rs",
+        "desktop-gpui/src/settings/models_view.rs",
+        "desktop-gpui/src/settings/workspace_view.rs",
+        "desktop-gpui/src/settings/data_view.rs",
+        "desktop-gpui/src/settings/general_view.rs",
+        "desktop-gpui/src/settings/appearance_view.rs",
+        "desktop-gpui/src/settings/extensions_view.rs"
+      ],
+      "note": "设置中心 6 域 35 页 148 字段；GPUI 已实现全部 35 页（通用、外观、模型与对话、扩展、工作区、数据与系统）；未影子验收"
     },
     "src/views/workbench/components/AbnormalSessionsDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "异常会话弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs"
+      ],
+      "note": "GPUI 异常会话弹窗（未读失败/崩溃会话选择与标记已读）已实现；未影子验收"
     },
     "src/views/workbench/components/AboutDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "关于弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs"
+      ],
+      "note": "GPUI 关于弹窗（版本/应用标识/更新检查）已实现；未影子验收"
+    },
+    "src/views/workbench/components/AboutUpdateSection.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "desktop-gpui/src/settings/data_view.rs",
+        "omp-core/src/app_update.rs"
+      ],
+      "note": "GPUI 关于弹窗与设置中心关于页更新检查区块已实现；未影子验收"
     },
     "src/views/workbench/components/AgentDetailPanel.vue": {
       "status": "partial",
@@ -128,37 +1888,48 @@
       "note": "BTW 面板已有落点；未影子验收"
     },
     "src/views/workbench/components/CapabilityPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "能力面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_panels.rs",
+        "desktop-gpui/src/transcript_status_bar.rs"
+      ],
+      "note": "内容函数 capability_popover_content 在 desktop-gpui/src/session_panels.rs（技能 / MCP / 工具等能力清单）；第六轮 transcript-ui 用受控 MyPopover(\"capability-panel-popover\") 包裹触发按钮，open 懒构建，on_open_change 写回 wb.capability_open；未影子验收，manualQa pending"
     },
     "src/views/workbench/components/composer-extras.ts": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "附件/图片状态部分覆盖；按会话草稿快照未核对"
+      "note": "附件/图片状态部分覆盖；按会话草稿快照未核对；未影子验收"
     },
     "src/views/workbench/components/composer-more.ts": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/compact_menu.rs"
       ],
-      "note": "底栏更多菜单项部分覆盖；未核对全部条目"
+      "note": "底栏更多菜单项部分覆盖；未核对全部条目；未影子验收"
     },
     "src/views/workbench/components/ComposerBar.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/welcome_view.rs"
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/welcome_state.rs",
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/queue_panel.rs",
+        "desktop-gpui/src/queue_consolidation.rs",
+        "desktop-gpui/src/oneshot.rs",
+        "omp-core/src/queue_edit.rs"
       ],
-      "note": "欢迎态/会话态输入栏共用渲染；未影子验收"
+      "note": "GPUI 欢迎态/会话态输入栏共用渲染（welcome_view.rs::toolbar/render_session_composer）。第 1 轮：队列面板/编辑弹窗/AI 合并迁出 queue_panel.rs 与 queue_consolidation.rs，队列校验抽到 omp-core/src/queue_edit.rs。第 4 轮：输入框 disabled（composer_disabled 接 Textarea::disabled）、发送键 sending 禁用+Loading 图标（send_button_state）、↑↓ 历史首末行/选区/修饰键门控与 Ctrl+↑ 历史选择器（history_key_action + history_picker）、斜杠 MAX_ITEMS=120、@ MAX_ITEMS=50 + 150ms 防抖 + 远程降级、补全底部计数、运行胶囊 TURN_HOLD_MS=5000（TurnHold/live_turn_active/live_turn_elapsed_ms）、GoalChip 6 状态+墙钟耗时+预算百分比+40 字摘要、低优先级模式（slow mode）开关（welcome_view mode_menu 与窄屏子菜单、workbench slow_modes/slow_supported/slow_scopes + active_slow_mode、session_actor SetSlowMode RPC、app SetSlowMode→Command）。未完成：planAutoEnter/Exit、approvePlanByTyping、保存为流程、规则角标、极速·思考不支持 toast、窄宽收纳分包、草稿快照含附件图片 20 份、选中文字拖入 6px、拖入草稿；exited 态门控暂未接。未影子验收。"
     },
     "src/views/workbench/components/ComposerMore.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/compact_menu.rs"
+        "desktop-gpui/src/compact_menu.rs",
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/workbench.rs"
       ],
-      "note": "更多菜单由紧凑菜单承担；未影子验收"
+      "note": "more_menu 已常驻窄宽收纳（无分包折叠）；含费用上限/目标/上下文来源/记忆等入口；低优先级模式（slow mode）开关已接（welcome_view 模式菜单 + workbench active_slow_mode）；极速·思考不支持 toast 未实现。未影子验收。"
     },
     "src/views/workbench/components/ComposerTextarea.vue": {
       "status": "partial",
@@ -168,38 +1939,50 @@
       "note": "自适应行数、IME 守卫已实现；未影子验收"
     },
     "src/views/workbench/components/ContextPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "上下文面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_panels.rs",
+        "desktop-gpui/src/transcript_status_bar.rs"
+      ],
+      "note": "内容函数 context_popover_content 在 desktop-gpui/src/session_panels.rs（六段拆分 / 容量行 / 速度 / 本会话 5 格汇总 / 四分类格 / 模型分布）；第六轮 transcript-ui 用受控 MyPopover(\"context-panel-popover\") 包裹触发按钮（placement TopEnd、width 340、open 懒构建、on_open_change 写回 wb.context_open）；未影子验收，manualQa pending"
     },
     "src/views/workbench/components/DiffCommentDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "Diff 评论弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/git_panel.rs"
+      ],
+      "note": "GPUI Diff 行选择评论弹窗已实现；未影子验收"
     },
     "src/views/workbench/components/ExpertTeamPicker.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "专家团选择器未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs",
+        "omp-core/src/expert_teams.rs"
+      ],
+      "note": "GPUI 项目抽屉专家团多选（读取/绑定/清除）已实现；未影子验收"
     },
     "src/views/workbench/components/ExtensionWidgetCards.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "扩展挂件卡片未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/extension_widgets.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "状态卡与挂件卡（ANSI 清洗、500 字符/行、50 行、键数/键长上限、原位替换）已实现；无点击展开，同 Tauri；未影子验收"
     },
     "src/views/workbench/components/FileMentionMenu.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/welcome_state.rs"
       ],
-      "note": "补全含文件项；@ 提及菜单 UI 未核对"
+      "note": "补全含文件项；@ 提及菜单 UI 未核对；未影子验收"
     },
     "src/views/workbench/components/FileTreePanel.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/file_tree_panel.rs"
+        "desktop-gpui/src/file_tree_panel.rs",
+        "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "文件树/搜索已实现；未影子验收"
+      "note": "GPUI 文件树/搜索/@ref 拖入输入框已实现；未影子验收"
     },
     "src/views/workbench/components/FileViewPane.vue": {
       "status": "partial",
@@ -209,9 +1992,20 @@
       "note": "文件预览面板已实现；未影子验收"
     },
     "src/views/workbench/components/FlowComposeDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "流程编排弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/flow_panel.rs",
+        "omp-core/src/flow_library.rs"
+      ],
+      "note": "GPUI 流程编排（新建/步骤顺序/定义编辑）已实现；未影子验收"
+    },
+    "src/views/workbench/components/FlowEditorDialog.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/flow_panel.rs",
+        "omp-core/src/flow_library.rs"
+      ],
+      "note": "GPUI 流程编辑弹窗（JSON 校验/保存）已实现；未影子验收"
     },
     "src/views/workbench/components/FlowLibraryDialog.vue": {
       "status": "partial",
@@ -219,7 +2013,7 @@
         "desktop-gpui/src/management.rs",
         "desktop-gpui/src/sidebar_view.rs"
       ],
-      "note": "流程库数据/列表落点已有；弹窗 UI 未核对"
+      "note": "流程库数据/列表落点已有；弹窗 UI 未核对；未影子验收"
     },
     "src/views/workbench/components/GitBranchPicker.vue": {
       "status": "partial",
@@ -229,27 +2023,47 @@
       "note": "分支/worktree 操作逻辑已有；选择器 UI 未核对"
     },
     "src/views/workbench/components/GitCommitGraph.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "提交图未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/git_panel.rs",
+        "omp-core/src/git_ops.rs"
+      ],
+      "note": "GPUI 提交历史列表已实现；未影子验收"
     },
     "src/views/workbench/components/GitDiffView.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "Diff 视图未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/git_panel.rs",
+        "omp-core/src/git_ops.rs"
+      ],
+      "note": "GPUI Diff 视图已实现；未影子验收"
     },
     "src/views/workbench/components/GitPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "Git 面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/git_panel.rs",
+        "desktop-gpui/src/session_side_panel.rs",
+        "omp-core/src/git_ops.rs"
+      ],
+      "note": "GPUI Git 面板已对齐 Tauri：工作区/已暂存/未暂存/未跟踪/分支差异、逐文件 Diff、行选评论、AI 提交说明、分支切换/合并/变基/删除、远程抓取/拉取/推送、带泳道图与分页的提交历史、提交文件列表及单文件历史 Diff；未影子验收"
     },
     "src/views/workbench/components/GoalChip.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/goal_dialog.rs",
-        "desktop-gpui/src/session_actor.rs"
+        "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/welcome_state.rs",
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/workbench.rs"
       ],
-      "note": "目标 chip/目标设置已有落点；未影子验收"
+      "note": "欢迎态 Goal 草稿 chip（welcome-goal / welcome-goal-edit）与目标编辑 dialog（goal_dialog.rs）已有；第 4 轮：Update::Goal 保存原始状态 JSON；welcome_state 新增 goal_status_label（6 状态中文）/goal_elapsed_label（墙钟秒/分/小时）/goal_chip_summary（>40 字截断加 …）/goal_budget_percent（上限 100）；welcome_view 目标芯片显示摘要、预算%、状态、耗时，paused（enabled=false）降透明，无会话态显示「待创建」，含纯逻辑测试「目标芯片覆盖六种状态与时长预算摘要」。未完成：完整管理对话框（创建/编辑/暂停/完成/放弃/run 动作与 toast）、planAutoEnter/Exit。未影子验收。"
+    },
+    "src/views/workbench/components/guard-injection.ts": {
+      "status": "todo",
+      "gpui": [
+        "omp-core/src/guard_injection.rs"
+      ],
+      "note": "omp-core 护栏装配函数与单测已实现；尚未接入 agent 启动参数/提示词装配"
     },
     "src/views/workbench/components/LiveSessionsPanel.vue": {
       "status": "partial",
@@ -261,30 +2075,35 @@
     "src/views/workbench/components/MarkdownCodeBlock.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/transcript_view.rs"
+        "desktop-gpui/src/transcript_markdown.rs",
+        "desktop-gpui/src/transcript_store.rs"
       ],
-      "note": "代码块复制/高亮已实现；未逐个核对"
+      "note": "第六轮 transcript-ui：固定语言集合（rust/rs/python/py/javascript/js/typescript/ts/jsx/tsx/json/bash/sh/shell/zsh/powershell/ps1/html/css/scss/markdown/md/sql/yaml/yml/toml/go/java/kotlin/c/cpp/c++/csharp/cs/ruby/php/vue/diff/xml）使用自定义渲染（折叠 / 换行 / 复制 / 行号 ≤2000 / 行数 + 大小 meta）；未注册语言回退 kit 默认代码块；折叠 / 换行状态按内容哈希存 TranscriptStore 折叠表；未影子验收"
     },
     "src/views/workbench/components/MessageMarkdown.vue": {
       "status": "partial",
       "gpui": [
+        "desktop-gpui/src/transcript_markdown.rs",
         "desktop-gpui/src/transcript_view.rs"
       ],
-      "note": "Markdown 渲染已实现；SVG 图表块未覆盖"
+      "note": "第六轮 transcript-ui：本地路径 Ctrl/⌘+点击资源管理器定位（远程 toast）、单击打开文件预览面板、外链系统浏览器 + 失败 toast、正文图片 lightbox、本地图片 LRU 60、fixed 语言集合 code_block_renderer；SVG 图表块未覆盖；未影子验收"
     },
     "src/views/workbench/components/MessageRow.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/transcript_view.rs"
+        "desktop-gpui/src/transcript_view.rs",
+        "desktop-gpui/src/transcript_store.rs",
+        "omp-core/src/session_ui_state.rs"
       ],
-      "note": "消息行渲染已实现；未影子验收"
+      "note": "第六轮 transcript-ui：user 文本 stripSkillExpansion、思考块「正在思考」与 user_toggled 持久化、计划批注（SessionUiState.plan_notes 读取 / 添加引导 / 清除）、回合后台任务芯片；http(s) 图片缩略图与多图切换已实现，blob: 图片 not-applicable（桌面无 blob 协议）；未影子验收，manualQa pending"
     },
     "src/views/workbench/components/ModelBreakdownList.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/dialogs.rs"
+        "desktop-gpui/src/session_stats.rs",
+        "desktop-gpui/src/session_panels.rs"
       ],
-      "note": "使用统计弹窗明细部分覆盖；未核对"
+      "note": "按模型分布前 8（过滤 0 值、以入选之和为分母）在统计弹窗与上下文面板均已实现；未影子验收"
     },
     "src/views/workbench/components/ModelPicker.vue": {
       "status": "partial",
@@ -292,7 +2111,7 @@
         "desktop-gpui/src/welcome_view.rs",
         "desktop-gpui/src/model_dialog.rs"
       ],
-      "note": "模型胶囊/模型管理弹窗已有落点；未影子验收"
+      "note": "模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。"
     },
     "src/views/workbench/components/pending-jump.ts": {
       "status": "partial",
@@ -305,16 +2124,18 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/session_prompt.rs",
-        "desktop-gpui/src/settings/prompts_view.rs"
+        "desktop-gpui/src/settings/prompts_view.rs",
+        "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "人格草稿消费/绑定已有；chip UI 未核对"
+      "note": "人格下拉可切换角色（welcome_view::persona_menu）；未实现搜索过滤（name/body）与 market 市场入口，chip 显示当前 persona 名称；选中后生效逻辑已接。未影子验收。"
     },
     "src/views/workbench/components/ProjectMenu.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/sidebar_view.rs"
+        "desktop-gpui/src/sidebar_view.rs",
+        "desktop-gpui/src/workbench.rs"
       ],
-      "note": "项目右键菜单已对齐；未影子验收"
+      "note": "GPUI 项目菜单已对齐并补「新建远程项目」；未影子验收"
     },
     "src/views/workbench/components/ProjectTypeBadge.vue": {
       "status": "partial",
@@ -324,31 +2145,45 @@
       "note": "项目类型徽标已对齐；未影子验收"
     },
     "src/views/workbench/components/prompt-history.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "↑/↓ 提示词召回与搜索选择器未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/welcome_state.rs",
+        "omp-core/src/prompt_history.rs"
+      ],
+      "note": "第 4 轮：Ctrl+↑ 历史选择器（open/move/apply/close + history_picker 状态）、↑↓ 首末行/选区/修饰键门控（welcome_state::history_key_action，平台修饰键判断）、history_step 走 prompt_history 设置项；未实现历史存储上限 200 条裁剪与持久化细节对齐；含测试「历史方向键只在首末行无选区和无修饰键时接管」。未影子验收。"
     },
     "src/views/workbench/components/QuestionHistoryPanel.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/question_history.rs"
       ],
-      "note": "提问历史面板已实现；未影子验收"
+      "note": "提问历史面板含加载中与失败文案守卫；未影子验收"
     },
     "src/views/workbench/components/QueueConsolidationDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "队列合并弹窗未迁移（队列发送逻辑部分在 session_actor）"
+      "status": "migrated",
+      "gpui": [
+        "desktop-gpui/src/queue_panel.rs",
+        "desktop-gpui/src/queue_consolidation.rs",
+        "desktop-gpui/src/workbench.rs",
+        "omp-core/src/queue_edit.rs"
+      ],
+      "note": "方案弹窗渲染迁入 queue_panel.rs（上移/下移/拆分/合并下一组/应用、依赖组禁移并提示、stale 提示、分析中「取消分析」）；状态与动作在 workbench.rs；测试 queue_consolidation::*、workbench::tests::queue_panel_*；未影子验收"
     },
     "src/views/workbench/components/QueueEditDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "队列编辑弹窗未迁移（队列发送逻辑部分在 session_actor）"
+      "status": "migrated",
+      "gpui": [
+        "desktop-gpui/src/queue_panel.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "编辑弹窗渲染迁入 queue_panel.rs：正文 + 图片逐个删除 + 附件逐个删除 + 添加附件（图片扩展名读 base64）；保存写回 raw/message/images/attachments，取消丢弃编辑副本；测试 workbench::tests::queue_panel_reorders_edits_runs_now_and_clears；未影子验收"
     },
     "src/views/workbench/components/QuickPromptBar.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "快捷提示条未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs"
+      ],
+      "note": "GPUI 欢迎态快捷提示条（管理提示词/点击填入）已实现；会话态快捷栏未核对；未影子验收"
     },
     "src/views/workbench/components/RecycleBinDialog.vue": {
       "status": "partial",
@@ -356,29 +2191,40 @@
         "desktop-gpui/src/sidebar_view.rs",
         "desktop-gpui/src/sidebar_actions.rs"
       ],
-      "note": "回收站过滤/恢复逻辑已有；弹窗 UI 未核对"
+      "note": "回收站过滤/恢复逻辑已有；弹窗 UI 未核对；未影子验收"
     },
     "src/views/workbench/components/RemoteDirPicker.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "远程目录选择器未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/remote_host.rs"
+      ],
+      "note": "GPUI 远程目录选择器（列目录/进入上级/显示隐藏）已实现；未影子验收"
     },
     "src/views/workbench/components/RemoteGitPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "远程 Git 面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/git_panel.rs",
+        "omp-core/src/git_ops.rs",
+        "omp-core/src/remote_host.rs"
+      ],
+      "note": "GPUI 远程 Git 只读状态已实现；未影子验收"
     },
     "src/views/workbench/components/RemoteProjectDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "远程项目登记弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/sidebar_state.rs"
+      ],
+      "note": "GPUI 注册远程项目弹窗（远程项目键登记/选择/刷新侧栏）已实现；未影子验收"
     },
     "src/views/workbench/components/ScheduleManagerDialog.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/management.rs"
+        "desktop-gpui/src/management.rs",
+        "desktop-gpui/src/sidebar_view.rs"
       ],
-      "note": "定时任务数据/命令已实现；弹窗 UI 未核对"
+      "note": "GPUI 侧栏定时任务面板与调度数据已实现；未影子验收"
     },
     "src/views/workbench/components/session-branch.ts": {
       "status": "partial",
@@ -388,23 +2234,27 @@
       "note": "分支/worktree 创建与校验逻辑已有落点；未核对"
     },
     "src/views/workbench/components/session-ui-state.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "会话 UI 状态映射未核对"
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/session_ui_state.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "GPUI 会话 UI 状态内存 LRU（上限 20、不持久化）已实现；面板状态尚未全部迁入注册表；未影子验收"
     },
     "src/views/workbench/components/SessionChangesPanel.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/session_side_panel.rs"
+        "desktop-gpui/src/session_side_panel.rs",
+        "desktop-gpui/src/session_changes_pill.rs"
       ],
-      "note": "变更面板（changes_list/merge_changes）已实现；未影子验收"
+      "note": "变更列表已改用共享变更数据（状态图标/±行数/修改次数/时间/来源/子智能体合并）；检查点撤销与撤销历史未迁；未影子验收"
     },
     "src/views/workbench/components/SessionChangesPill.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/session_side_panel.rs"
+        "desktop-gpui/src/session_changes_pill.rs"
       ],
-      "note": "变更汇总逻辑在侧栏；输入栏药丸未核对"
+      "note": "输入栏上方文件变更胶囊、最近修改 tips、Git ± 行数汇总与子智能体合并已实现；未影子验收"
     },
     "src/views/workbench/components/SessionMemoriesPanel.vue": {
       "status": "partial",
@@ -423,36 +2273,41 @@
     "src/views/workbench/components/SessionStatsDialog.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/session_stats.rs"
+        "desktop-gpui/src/session_stats.rs",
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/sidebar_view.rs"
       ],
-      "note": "会话统计弹窗已有落点；未影子验收"
+      "note": "Tauri 三段布局（用量汇总 / 四分类 / 模型前 8，占比以入选 8 行之和为分母、四舍五入取整）、命中率 cacheRead/(cacheRead+input) toFixed(1)%、费用两位小数、副标显示项目名；侧栏项目右键可看非当前项目，顶栏入口跟随当前会话项目并在切换会话 / 关闭时复位（旧 sidebar Panel::Stats Dialog 已删）；回合结束 TurnFinished 与 3s / 30s 定时器触发 400ms 防抖刷新；未影子验收"
     },
     "src/views/workbench/components/SessionSyncDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "会话同步弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/sidebar_view.rs",
+        "omp-core/src/session_sync.rs"
+      ],
+      "note": "GPUI 侧栏同步面板（刷新/推送/拉取）已实现；未影子验收"
     },
     "src/views/workbench/components/SlashCommandMenu.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/welcome_state.rs"
       ],
-      "note": "斜杠补全列表已有；菜单 UI 未核对"
+      "note": "斜杠补全列表已有；菜单 UI 未核对；未影子验收"
     },
     "src/views/workbench/components/stats-breakdown.ts": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/dialogs.rs",
-        "desktop-gpui/src/session_stats.rs"
+        "desktop-gpui/src/session_stats.rs",
+        "desktop-gpui/src/session_panels.rs"
       ],
-      "note": "统计明细聚合部分覆盖；未核对"
+      "note": "四分类格（输入 / 输出 / 缓存读 / 缓存写）与模型分布在统计弹窗与上下文面板均已实现；未影子验收"
     },
     "src/views/workbench/components/stats-summary.ts": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/session_stats.rs"
       ],
-      "note": "统计汇总部分覆盖；未核对"
+      "note": "命中率口径 cacheRead/(cacheRead+input) 已对齐；未影子验收"
     },
     "src/views/workbench/components/SubagentPanel.vue": {
       "status": "partial",
@@ -462,9 +2317,12 @@
       "note": "子智能体列表/消息已实现；未逐个核对"
     },
     "src/views/workbench/components/SvgChartBlock.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "SVG 图表块未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/svg_chart.rs",
+        "desktop-gpui/src/transcript_view.rs"
+      ],
+      "note": "GPUI SVG 图表渲染/超限与失败回落/导出 SVG 已实现；PNG 光栅化导出按降级提示；未影子验收"
     },
     "src/views/workbench/components/task-hud.ts": {
       "status": "partial",
@@ -478,7 +2336,7 @@
       "gpui": [
         "desktop-gpui/src/task_hud.rs"
       ],
-      "note": "任务 HUD 浮层已实现；未影子验收"
+      "note": "按会话折叠/开合（含 omp-core 会话态字段）、计数非零门控、智能体已完成/总数与运行计时、todo_auto_clear 按会话清理点、终端运行汇总已实现；剩余差异仅未影子比对与真机走查"
     },
     "src/views/workbench/components/TaskSidePanel.vue": {
       "status": "partial",
@@ -488,9 +2346,12 @@
       "note": "侧栏页签壳层已实现；Git/预览/终端运行页签未全覆盖"
     },
     "src/views/workbench/components/temp-prompts.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "临时提示词未迁移"
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/temp_prompts.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "GPUI 按会话隔离内存 Map 与关闭清理已实现；UI 入口未接入；未影子验收"
     },
     "src/views/workbench/components/TerminalDock.vue": {
       "status": "partial",
@@ -500,9 +2361,12 @@
       "note": "终端坞已实现；未影子验收"
     },
     "src/views/workbench/components/TerminalRunPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "会话内命令运行面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/terminal_run.rs",
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "GPUI 命令运行面板（命令名/状态/起止/输出/关闭）已实现；未影子验收"
     },
     "src/views/workbench/components/TerminalView.vue": {
       "status": "partial",
@@ -524,7 +2388,7 @@
       "gpui": [
         "desktop-gpui/src/transcript_view.rs"
       ],
-      "note": "工具卡已实现；未影子验收"
+      "note": "第六轮 transcript-ui：运行态脉冲点、耗时按 started_at（缺失回退 created_at / ended_at）、truncation 徽标 + tooltip、参数 / 输出复制、原始输出复制、流式 pending「正在等待输出…」、file_output 落盘卡（Saved 路径 + 行数 + 字节 + 复制路径 + 打开文件夹；Failed 原因提示；落盘同步无 saving 中间态 not-applicable）、工具图片网格 http(s)；路径预览按钮与浏览器预览按钮为既有降级 / 部分；未影子验收"
     },
     "src/views/workbench/components/ToolGroupRow.vue": {
       "status": "partial",
@@ -532,40 +2396,54 @@
         "desktop-gpui/src/transcript_store.rs",
         "desktop-gpui/src/transcript_view.rs"
       ],
-      "note": "工具组行已实现；未影子验收"
+      "note": "第六轮 transcript-ui：读/搜 ≥2 且未失败并组、组头展开折叠、子项 ToolCard 注入、运行中统计；未影子验收，manualQa pending"
     },
     "src/views/workbench/components/TranscriptPane.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/transcript_view.rs"
+        "desktop-gpui/src/transcript_view.rs",
+        "desktop-gpui/src/transcript_status_bar.rs",
+        "desktop-gpui/src/transcript_float_bar.rs",
+        "desktop-gpui/src/session_info_bar.rs",
+        "desktop-gpui/src/transcript_markdown.rs",
+        "desktop-gpui/src/transcript_store.rs",
+        "desktop-gpui/src/session_actor.rs"
       ],
-      "note": "第四轮对话流；会话页未取得真实截图走查（docs/19 §5.6）"
+      "note": "第六轮 transcript-ui：状态条迁入 transcript_status_bar.rs（三态折叠 force_expanded: Option<bool> / 只看对话 / 快速模式 / 取消重试 abort_retry / 用量限制胶囊 / 历史芯片三态 + ReloadHistory / 导出 HTML / 用时 ticker）；Popover 受控包裹上下文与能力触发按钮（context-panel-popover / capability-panel-popover，懒构建）；浮动工具条 transcript_float_bar.rs（>VIRTUALIZE_AFTER=120 渲染模式开关、历史问题、侧问、回到底部 ListState is_following_tail）；空态 / sessionStarting / 历史加载进度 / 恢复失败 / 等待行四变体；会话详情 info_open 按会话持久化；未影子验收，manualQa pending"
     },
     "src/views/workbench/components/TranscriptRawOutput.vue": {
       "status": "partial",
       "gpui": [
+        "omp-core/src/tool_output.rs",
         "desktop-gpui/src/transcript_view.rs"
       ],
-      "note": "工具输出落盘/折叠部分覆盖；未核对"
+      "note": "第六轮 core-frames + transcript-ui：落盘阈值对齐 Tauri（24 行 / 4000 字节，diff ≤64KB 不落盘）；成功写 fileOutput{path,lines,bytes} 并替换为摘要、失败写 fileOutput.failed 保留原输出；原始输出折叠 / 展开全文、复制输出、流式 pending、truncation 提示、落盘卡 Saved/Failed；无 saving 中间态；未影子验收"
     },
     "src/views/workbench/components/UiRequestDialog.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "扩展 UI 请求协议弹窗未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/ui_request.rs",
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/ui_request_dialog.rs",
+        "desktop-gpui/src/session_actor.rs"
+      ],
+      "note": "六类弹窗已完成：多选+Other 自动收卷链、form 媒体字段与预览、自适应分页与草稿跨页、formIncomplete 提示（不阻止提交）、select initialIndex 与续帧游标、无关闭 X/遮罩不关/Esc 取消、标题单行截断；降级：editor 弹窗为纯文本无语言高亮（m13 范围外）；未影子验收"
     },
     "src/views/workbench/components/UsageBreakdownGrid.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/dialogs.rs"
+        "desktop-gpui/src/session_stats.rs",
+        "desktop-gpui/src/session_panels.rs"
       ],
-      "note": "使用统计明细网格部分覆盖；未核对"
+      "note": "四分类格（输入 / 输出 / 缓存读 / 缓存写）在统计弹窗与上下文面板均已实现；未影子验收"
     },
     "src/views/workbench/components/UsageSummaryRows.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/dialogs.rs"
+        "desktop-gpui/src/session_stats.rs",
+        "desktop-gpui/src/session_panels.rs"
       ],
-      "note": "使用统计汇总行部分覆盖；未核对"
+      "note": "用量汇总行（累计 Tokens + 5 格：命中率 / 回合 / 场次 / 费用 / 用时）由 session_stats.rs 的 UsageSummary::view 统一提供，统计弹窗与上下文面板共用；未影子验收"
     },
     "src/views/workbench/components/use-collapsible-row.ts": {
       "status": "partial",
@@ -582,9 +2460,11 @@
     "src/views/workbench/components/use-file-mentions.ts": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/welcome_state.rs"
+        "desktop-gpui/src/welcome_state.rs",
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "文件补全部分覆盖；@ 触发未核对"
+      "note": "第 4 轮：@ 补全 MAX_ITEMS=50、FILE_MENTION_DEBOUNCE_MS=150 防抖、远程项目降级、project root 扫描去重、目录项标记、多 token 回填带 @ 前缀与光标定位、stale generation 拒绝、底部计数「显示 N / total 项」；含纯逻辑测试（远程降级/文件截断计数/多 token 回填）。未影子验收。"
     },
     "src/views/workbench/components/use-git-status.ts": {
       "status": "partial",
@@ -596,9 +2476,10 @@
     "src/views/workbench/components/use-slash-commands.ts": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/welcome_state.rs"
+        "desktop-gpui/src/welcome_state.rs",
+        "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "斜杠命令补全已实现；未核对"
+      "note": "第 4 轮：MAX_ITEMS=120、斜杠与 MCP 子命令前缀匹配、模糊命令排序、光标处 token 替换与多 token 回填、补全底部计数；未实现 dismiss 状态持久化细节与内置技能命令兜底清单完全对齐。未影子验收。"
     },
     "src/views/workbench/components/use-subagent-transcript.ts": {
       "status": "partial",
@@ -608,9 +2489,12 @@
       "note": "子智能体消息流已实现；未核对"
     },
     "src/views/workbench/components/use-text-drag.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "文本拖拽选区行为未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/file_tree_panel.rs"
+      ],
+      "note": "已接文件树 @ref 拖入；未实现选中文字拖入（DRAG_THRESHOLD_PX=6 / buildDropText / insertDraftText）与拖入草稿。未影子验收。"
     },
     "src/views/workbench/components/use-welcome-dictation.ts": {
       "status": "degraded",
@@ -621,14 +2505,18 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/welcome_view.rs",
-        "desktop-gpui/src/session_prompt.rs"
+        "desktop-gpui/src/session_prompt.rs",
+        "desktop-gpui/src/workbench.rs",
+        "omp-core/src/prompt_history.rs"
       ],
-      "note": "输入态/发送/草稿部分覆盖；未影子验收"
+      "note": "GPUI 输入态/发送/草稿/提示词历史召回已实现；未影子验收"
     },
     "src/views/workbench/components/use-workbench-drop.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "文件拖入遮罩与处理未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/welcome_view.rs"
+      ],
+      "note": "GPUI 外部文件拖入遮罩/附件计数与远程项目拦截已实现；未影子验收"
     },
     "src/views/workbench/components/use-workbench-files.ts": {
       "status": "partial",
@@ -642,14 +2530,16 @@
       "gpui": [
         "desktop-gpui/src/session_side_panel.rs"
       ],
-      "note": "侧栏开合/宽度持久化已部分对齐；未核对"
+      "note": "主副窗口占比 20–60%（默认 30）、5px 分隔条拖拽/键盘/双击复位/ARIA、每会话状态隔离、欢迎态项目级面板与远程隐藏预览已对齐；未影子验收"
     },
     "src/views/workbench/components/use-workbench-plan.ts": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/transcript_view.rs"
+        "desktop-gpui/src/transcript_view.rs",
+        "desktop-gpui/src/welcome_state.rs",
+        "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "计划卡/计划确认已实现；未影子验收"
+      "note": "已有目标草稿 chip 与目标编辑状态机（begin/commit/cancel_goal_edit）、计划卡/计划确认（confirm_plan 恢复 plan_prev_modes 后发送）；未实现 planAutoEnter/planAutoExit、approvePlanByTyping、保存为流程与规则角标。未影子验收。"
     },
     "src/views/workbench/components/use-workbench-projects.ts": {
       "status": "partial",
@@ -657,20 +2547,27 @@
         "desktop-gpui/src/sidebar_model.rs",
         "desktop-gpui/src/project_ops.rs"
       ],
-      "note": "项目元数据/操作部分覆盖；未核对"
+      "note": "项目元数据/操作部分覆盖；未核对；未影子验收"
     },
     "src/views/workbench/components/use-workbench-remote.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": "远程项目/远程会话流程未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/home_dialogs.rs",
+        "omp-core/src/sidebar_state.rs"
+      ],
+      "note": "GPUI 远程项目登记/目录选择/远程会话启动（omp 后端）已实现；远程会话列表与 Hermes 后端未实现；未影子验收"
     },
     "src/views/workbench/components/use-workbench-sessions.ts": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/workbench.rs",
-        "desktop-gpui/src/session_actor.rs"
+        "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/connection_banner.rs",
+        "desktop-gpui/src/home_dialogs.rs",
+        "desktop-gpui/src/mcp_pending.rs"
       ],
-      "note": "会话创建/切换/事件处理部分覆盖；未影子验收"
+      "note": "会话创建/切换/事件处理与远程会话启动（omp 后端）已实现；补：MCP 待应用登记与 1s 轮询重启（默认重启路径，无 overlay/临时解禁）、远程会话退出保留历史并标记连接丢失、启动弹窗异常段 + RECENT_SESSION_PICK_LIMIT=5 普通最近会话条与异常/正常标签；远程会话列表、告警条重连/结束按钮 UI 未实现；未影子验收"
     },
     "src/views/workbench/components/use-workbench-welcome.ts": {
       "status": "partial",
@@ -680,6 +2577,13 @@
       ],
       "note": "欢迎态输入/草稿/发送部分覆盖；未影子验收"
     },
+    "src/views/workbench/components/VsCodeIcon.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs"
+      ],
+      "note": "GPUI 打开方式菜单含 VS Code 项（用文本项替代内联 SVG 图标）；未影子验收"
+    },
     "src/views/workbench/components/welcome-draft.ts": {
       "status": "partial",
       "gpui": [
@@ -687,31 +2591,55 @@
       ],
       "note": "欢迎草稿键（omp.welcome-draft / omp.welcome-goal）已对齐；未影子验收"
     },
+    "src/views/workbench/components/workbench-types.ts": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/workbench.rs",
+        "omp-core/src/session_ui_state.rs"
+      ],
+      "note": "GPUI 会话工作台类型/状态映射已实现；未影子验收"
+    },
+    "src/views/workbench/components/WorkflowGraphEditor.vue": {
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/flow_panel.rs",
+        "omp-core/src/workflow_dag.rs",
+        "omp-core/src/flow_library.rs"
+      ],
+      "note": "GPUI DAG 图形/JSON 双模式编辑器（节点分层布局、拖拽/点击连线、属性面板、诊断条、编译预览）已实现；未影子验收"
+    },
     "src/views/workbench/components/WorkflowPanel.vue": {
-      "status": "todo",
-      "gpui": [],
-      "note": "工作流面板未迁移"
+      "status": "partial",
+      "gpui": [
+        "desktop-gpui/src/flow_panel.rs",
+        "omp-core/src/flow_library.rs",
+        "omp-core/src/workflow_dag.rs"
+      ],
+      "note": "GPUI 工作流卡片/编辑/编译预览/运行（默认参数）/导出/删除已实现；保存/运行记录页与运行参数弹窗未迁移；未影子验收"
     },
     "src/views/workbench/components/WorktreeListDialog.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/project_ops.rs"
       ],
-      "note": "worktree 列表/创建/移除逻辑已实现；弹窗 UI 未核对"
+      "note": "worktree 列表/创建/移除逻辑已实现；弹窗 UI 未核对；未影子验收"
     },
     "src/views/workbench/composables/use-session-changes.ts": {
       "status": "partial",
       "gpui": [
+        "desktop-gpui/src/session_changes_pill.rs",
         "desktop-gpui/src/session_side_panel.rs"
       ],
-      "note": "会话变更聚合部分覆盖；未核对"
+      "note": "会话变更聚合、Git 统计（20s 轮询）、子智能体转录拉取（5s 轮询/分页/partial）已实现；检查点 rewind 未迁；未影子验收"
     },
     "src/views/workbench/index.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/workbench.rs"
+        "desktop-gpui/src/workbench.rs",
+        "desktop-gpui/src/welcome_view.rs",
+        "desktop-gpui/src/connection_banner.rs"
       ],
-      "note": "工作台总装已有落点；未影子验收"
+      "note": "GPUI 工作台总装已补提示词历史召回、远程项目菜单与远程附件拦截；本轮补连接告警条状态与断开 toast/文案（connection_banner.rs），告警条 UI 与重连/结束按钮未渲染；remoteControlled 受控提示未接；未影子验收"
     }
   }
 }

@@ -40,9 +40,10 @@ enum MemoryKind {
 
 #[derive(Clone)]
 enum PromptTarget {
-    New,
-    Custom(String),
-    Builtin(String),
+    /// 新增条目及其目标作用域（「全部」视图默认落到 global）。
+    New(String),
+    Custom { id: String, scope: String },
+    Builtin { id: String, scope: String },
 }
 
 #[derive(Clone, Default)]
@@ -97,7 +98,8 @@ impl PromptsPanel {
             dirs: dirs.clone(),
             workspace: String::new(),
             page: Page::Prompts,
-            scope: "global".into(),
+            // 空串 = 全部：默认展示所有内置与自建提示词，带作用域徽标。
+            scope: String::new(),
             business_type: "dev".into(),
             prompts: Map::new(),
             personas: Map::new(),
@@ -162,19 +164,69 @@ impl PromptsPanel {
     fn current_scope(&self) -> String {
         match self.scope.as_str() {
             "project" => prompt_data::project_scope_of(&self.workspace),
-            "global" => "global".into(),
+            "" | "global" => "global".into(),
             _ => self.business_type.clone(),
         }
     }
 
+    fn new_prompt_scope(&self) -> String {
+        if self.scope.is_empty() {
+            "global".into()
+        } else {
+            self.current_scope()
+        }
+    }
+
     fn prompt_candidates(&self) -> Vec<ResolvedPrompt> {
-        prompt_data::prompt_candidates(
-            &self.prompts,
-            &self.current_scope(),
-            (!self.workspace.trim().is_empty()).then_some(self.workspace.as_str()),
-            &builtins(),
-            None,
-        )
+        if self.scope.is_empty() {
+            prompt_data::all_prompt_candidates(&self.prompts, &builtins(), None)
+        } else {
+            prompt_data::prompt_candidates(
+                &self.prompts,
+                &self.current_scope(),
+                (!self.workspace.trim().is_empty()).then_some(self.workspace.as_str()),
+                &builtins(),
+                None,
+            )
+        }
+    }
+
+    fn scope_label(&self, scope: &str) -> String {
+        if scope == "global" {
+            return "全局".into();
+        }
+        if let Some(path) = prompt_data::project_path_of_scope(scope) {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or(path);
+            return format!("项目 · {name}");
+        }
+        match scope {
+            "dev" => "开发".into(),
+            "design" => "设计".into(),
+            "daily" => "日常".into(),
+            other => self
+                .prompts
+                .get("businessTypeNames")
+                .and_then(|names| names.get(other))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| other.to_string()),
+        }
+    }
+
+    fn scope_options(&self) -> Vec<(String, String)> {
+        let mut options = vec![
+            (String::new(), "全部".to_string()),
+            ("global".to_string(), "全局".to_string()),
+        ];
+        for code in prompt_data::business_types(&self.prompts) {
+            options.push((code.clone(), self.scope_label(&code)));
+        }
+        options.push(("project".to_string(), "项目（当前工作区）".to_string()));
+        options
     }
 
     fn select_prompt(&mut self, target: PromptTarget, cx: &mut Context<Self>) {
@@ -439,9 +491,9 @@ impl PromptsPanel {
         let Some(target) = self.prompt_target.clone() else {
             return;
         };
-        let created = matches!(target, PromptTarget::New);
+        let created = matches!(target, PromptTarget::New(_));
         let result = match target {
-            PromptTarget::Builtin(key) => prompt_data::edit_builtin(
+            PromptTarget::Builtin { id: key, .. } => prompt_data::edit_builtin(
                 &self.root,
                 &key,
                 (!self.prompt_draft.label.trim().is_empty())
@@ -450,14 +502,14 @@ impl PromptsPanel {
                     .then_some(self.prompt_draft.prompt.trim()),
             )
             .map(|_| PromptEntry::default()),
-            PromptTarget::New | PromptTarget::Custom(_) => {
-                let id = match &target {
-                    PromptTarget::Custom(id) => id.clone(),
+            PromptTarget::New(scope) | PromptTarget::Custom { scope, .. } => {
+                let id = match &self.prompt_target {
+                    Some(PromptTarget::Custom { id, .. }) => id.clone(),
                     _ => new_id("p"),
                 };
                 prompt_data::upsert_prompt(
                     &self.root,
-                    &self.current_scope(),
+                    &scope,
                     PromptEntry {
                         id,
                         icon: self.prompt_draft.icon.clone(),
@@ -470,7 +522,14 @@ impl PromptsPanel {
         };
         if created {
             if let Ok(entry) = &result {
-                self.prompt_target = Some(PromptTarget::Custom(entry.id.clone()));
+                let scope = match &self.prompt_target {
+                    Some(PromptTarget::New(scope)) => scope.clone(),
+                    _ => self.new_prompt_scope(),
+                };
+                self.prompt_target = Some(PromptTarget::Custom {
+                    id: entry.id.clone(),
+                    scope,
+                });
             }
         }
         self.report(Page::Prompts, result, "提示词已保存", cx);
@@ -494,24 +553,49 @@ impl PromptsPanel {
         if self.errors[0].is_some() {
             return;
         }
-        let mut ids = self
-            .prompt_candidates()
-            .into_iter()
-            .map(|item| item.id)
-            .collect::<Vec<_>>();
-        let Some(index) = ids.iter().position(|item| item == &id) else {
+        let candidates = self.prompt_candidates();
+        let Some(index) = candidates.iter().position(|item| item.id == id) else {
             return;
         };
-        let next = if down {
-            index + 1
+        let builtin = candidates[index].key.is_some();
+        // 只在同类（内置 / 自建）之间移动：两者分别写 builtinOrder / sessionOrder。
+        let neighbor = if down {
+            candidates
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(_, item)| item.key.is_some() == builtin)
+                .map(|(next, _)| next)
         } else {
-            index.saturating_sub(1)
+            candidates
+                .iter()
+                .enumerate()
+                .take(index)
+                .rev()
+                .find(|(_, item)| item.key.is_some() == builtin)
+                .map(|(next, _)| next)
         };
-        if down && next == ids.len() || !down && index == 0 {
+        let Some(next) = neighbor else {
             return;
-        }
-        ids.swap(index, next);
-        let result = prompt_data::reorder_prompts(&self.root, &self.current_scope(), &ids);
+        };
+        let mut ids = candidates
+            .iter()
+            .filter(|item| item.key.is_some() == builtin)
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>();
+        let Some(position) = ids.iter().position(|item| item == &id) else {
+            return;
+        };
+        let Some(neighbor_position) = ids.iter().position(|item| item == &candidates[next].id)
+        else {
+            return;
+        };
+        ids.swap(position, neighbor_position);
+        let result = if builtin {
+            prompt_data::reorder_builtins(&self.root, &ids)
+        } else {
+            prompt_data::reorder_all_prompts(&self.root, &ids)
+        };
         self.report(Page::Prompts, result, "提示词顺序已保存", cx);
     }
 
@@ -597,7 +681,13 @@ impl PromptsPanel {
         }
         let result = match page {
             Page::Prompts => {
-                prompt_data::remove_prompt(&self.root, &self.current_scope(), &id).map(|_| ())
+                let scope = self
+                    .prompt_candidates()
+                    .into_iter()
+                    .find(|candidate| candidate.id == id)
+                    .map(|candidate| candidate.scope)
+                    .unwrap_or_else(|| self.current_scope());
+                prompt_data::remove_prompt(&self.root, &scope, &id).map(|_| ())
             }
             Page::Personas => prompt_data::remove_persona(&self.root, &id).map(|_| ()),
             Page::Memories if self.memory_kind == MemoryKind::Memory => {
@@ -641,8 +731,8 @@ impl PromptsPanel {
 impl PromptTarget {
     fn candidate(&self, candidates: &[ResolvedPrompt]) -> Option<ResolvedPrompt> {
         let id = match self {
-            Self::New => return None,
-            Self::Custom(id) | Self::Builtin(id) => id,
+            Self::New(_) => return None,
+            Self::Custom { id, .. } | Self::Builtin { id, .. } => id,
         };
         candidates
             .iter()
@@ -664,6 +754,16 @@ fn parse_lines(text: &str) -> Vec<String> {
         .filter(|line| seen.insert((*line).to_string()))
         .map(str::to_string)
         .collect()
+}
+
+/// 列表摘要用正文首行：跳过空行与单独的 enter（自动发送标记，不是内容）。
+fn prompt_preview(prompt: &str) -> String {
+    prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.eq_ignore_ascii_case("enter"))
+        .unwrap_or_default()
+        .to_string()
 }
 
 pub fn welcome_prompts(
@@ -927,7 +1027,10 @@ impl PromptsPanel {
                 .extensions(["json"])
                 .prompt("导入桌面共享数据"),
             move |path, _, cx| {
-                let Some(path) = path.and_then(|paths| paths.into_iter().next()) else {
+                let my_gpui_kit::ext::FileDialogOutcome::Picked(paths) = path else {
+                    return;
+                };
+                let Some(path) = paths.into_iter().next() else {
                     return;
                 };
                 let result = std::fs::read(&path)
@@ -968,7 +1071,7 @@ impl PromptsPanel {
                 .extensions(["json"])
                 .prompt("导出桌面共享数据"),
             move |path, _, cx| {
-                let Some(path) = path else { return };
+                let my_gpui_kit::ext::FileDialogOutcome::Picked(path) = path else { return };
                 let result = omp_core::desktop_transfer::export(&dirs).and_then(|payload| {
                     let bytes = serde_json::to_vec_pretty(&payload)
                         .map_err(|error| format!("序列化导出文件失败：{error}"))?;
@@ -996,30 +1099,37 @@ impl PromptsPanel {
         let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
         let weak = cx.weak_entity();
         let candidates = self.prompt_candidates();
-        let scopes = ["global", "dev", "design", "daily", "project"];
+        let scope_options = self.scope_options();
+        let scope_values = scope_options
+            .iter()
+            .map(|(value, _)| value.clone())
+            .collect::<Vec<_>>();
         let selected_scope = self.scope.clone();
-        let scope_select = my_gpui_kit::MySelect::new("prompt-scope")
-            .option("global", "全局")
-            .option("dev", "开发")
-            .option("design", "设计")
-            .option("daily", "日常")
-            .option("project", "项目（当前工作区）")
+        let mut scope_select = my_gpui_kit::MySelect::new("prompt-scope");
+        for (value, label) in &scope_options {
+            scope_select = scope_select.option(value.clone(), label.clone());
+        }
+        let scope_select = scope_select
             .selected(Some(
-                scopes
+                scope_options
                     .iter()
-                    .position(|scope| *scope == selected_scope)
+                    .position(|(value, _)| value == &selected_scope)
                     .unwrap_or(0),
             ))
             .on_change({
                 let weak = weak.clone();
                 move |index, _, cx| {
                     if let Some(panel) = weak.upgrade() {
-                        let scope =
-                            ["global", "dev", "design", "daily", "project"][index].to_string();
+                        let Some(scope) = scope_values.get(index).cloned() else {
+                            return;
+                        };
                         panel.update(cx, |panel, cx| {
                             panel.scope = scope.clone();
                             panel.business_type =
-                                if ["dev", "design", "daily"].contains(&scope.as_str()) {
+                                if !scope.is_empty()
+                                    && scope != "global"
+                                    && scope != "project"
+                                {
                                     scope
                                 } else {
                                     panel.business_type.clone()
@@ -1039,17 +1149,22 @@ impl PromptsPanel {
                 .prompt_target
                 .as_ref()
                 .is_some_and(|target| match target {
-                    PromptTarget::Custom(target) | PromptTarget::Builtin(target) => target == &id,
-                    PromptTarget::New => false,
+                    PromptTarget::Custom { id: target, .. }
+                    | PromptTarget::Builtin { id: target, .. } => target == &id,
+                    PromptTarget::New(_) => false,
                 });
-            let mut row = div()
+            let scope_badge = self.scope_label(&candidate.scope);
+            let preview = prompt_preview(&candidate.prompt);
+            let preview = if preview.is_empty() {
+                "（空正文）".to_string()
+            } else {
+                preview
+            };
+            let mut actions = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .p_2()
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_subtle)
+                .flex_wrap()
                 .child(
                     my_gpui_kit::MyButton::new(format!("prompt-select-{id}"))
                         .label(format!(
@@ -1075,9 +1190,15 @@ impl PromptsPanel {
                                         .find(|item| item.id == id)
                                         .map(|item| {
                                             if item.key.is_some() {
-                                                PromptTarget::Builtin(item.id)
+                                                PromptTarget::Builtin {
+                                                    id: item.id,
+                                                    scope: item.scope,
+                                                }
                                             } else {
-                                                PromptTarget::Custom(item.id)
+                                                PromptTarget::Custom {
+                                                    id: item.id,
+                                                    scope: item.scope,
+                                                }
                                             }
                                         })
                                 });
@@ -1087,6 +1208,15 @@ impl PromptsPanel {
                             }
                         }),
                 )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(scope_badge),
+                )
+                .when(candidate.key.is_some(), |this| {
+                    this.child(div().text_xs().text_color(p.accent).child("内置"))
+                })
                 .child(
                     my_gpui_kit::MyButton::new(format!("prompt-toggle-{id}"))
                         .label(if candidate.enabled {
@@ -1138,7 +1268,7 @@ impl PromptsPanel {
                 );
             if candidate.key.is_none() {
                 let remove_id = id.clone();
-                row = row.child(
+                actions = actions.child(
                     my_gpui_kit::MyButton::new(format!("prompt-remove-{id}"))
                         .label("删除")
                         .on_click({
@@ -1153,6 +1283,22 @@ impl PromptsPanel {
                         }),
                 );
             }
+            let row = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(actions)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .truncate()
+                        .child(preview),
+                );
             list = list.child(row);
         }
         let mut editor = div()
@@ -1162,11 +1308,11 @@ impl PromptsPanel {
             .rounded(px(6.0))
             .bg(p.bg_surface);
         match &self.prompt_target {
-            Some(PromptTarget::Builtin(key)) => {
+            Some(PromptTarget::Builtin { id: key, scope }) => {
                 editor = editor.child(
                     div()
                         .text_sm()
-                        .child(format!("内置覆盖：{key}（正文留空恢复内置定义）")),
+                        .child(format!("内置覆盖：{key}（{}）正文留空恢复内置定义", self.scope_label(scope))),
                 );
                 if self.inputs.contains_key("prompt-icon") {
                     editor = editor.child(
@@ -1176,13 +1322,23 @@ impl PromptsPanel {
                     );
                 }
             }
-            Some(PromptTarget::Custom(id)) => {
-                editor = editor.child(div().text_xs().child(format!("自建条目：{id}")))
+            Some(PromptTarget::Custom { id, scope }) => {
+                editor = editor.child(
+                    div()
+                        .text_xs()
+                        .child(format!("自建条目：{id}（{}）", self.scope_label(scope))),
+                )
             }
             None => {
-                editor = editor.child(div().text_sm().child("选择左侧条目，或新增一条提示词。"))
+                editor = editor.child(div().text_sm().child("选择上方条目，或新增一条提示词。"))
             }
-            Some(PromptTarget::New) => {}
+            Some(PromptTarget::New(scope)) => {
+                editor = editor.child(
+                    div()
+                        .text_xs()
+                        .child(format!("新增提示词（保存到：{}）", self.scope_label(scope))),
+                );
+            }
         }
         if self.prompt_target.is_some() {
             if let Some(input) = self.inputs.get("prompt-label") {
@@ -1229,7 +1385,7 @@ impl PromptsPanel {
                     )
                     .when_some(
                         self.prompt_target.as_ref().and_then(|target| match target {
-                            PromptTarget::Custom(id) => Some(id.clone()),
+                            PromptTarget::Custom { id, .. } => Some(id.clone()),
                             _ => None,
                         }),
                         |view, id| {
@@ -1261,7 +1417,7 @@ impl PromptsPanel {
                 if self.scope == "project" && self.workspace.trim().is_empty() {
                     "尚未选择项目；项目作用域不可保存。"
                 } else {
-                    "内置条目可直接覆盖或停用；自建条目按当前作用域保存。"
+                    "默认展示全部提示词；内置条目可直接覆盖、启停与排序，自建条目按作用域保存。"
                 },
             ))
             .child(div().text_xs().child(
@@ -1276,7 +1432,8 @@ impl PromptsPanel {
                             move |_, cx| {
                                 if let Some(panel) = weak.upgrade() {
                                     panel.update(cx, |panel, cx| {
-                                        panel.select_prompt(PromptTarget::New, cx)
+                                        let scope = panel.new_prompt_scope();
+                                        panel.select_prompt(PromptTarget::New(scope), cx)
                                     });
                                 }
                             }

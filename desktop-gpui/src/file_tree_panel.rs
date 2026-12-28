@@ -2,16 +2,225 @@
 //!
 //! 文件树按目录懒加载（展开时读一层），忽略构建产物目录；预览只读，上限 1 MiB。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use my_gpui_kit::services::{toast, FeedbackKind, ToastOptions};
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, DialogSize, Entity,
+    InteractiveElement as _, IntoElement, MyButton, MyDialog, MyIconButton, MyInput, MyMenuItem,
+    MyPopover, MyTree, MyTreeNode, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
 };
+use omp_core::git_ops::{self, GitStatus};
 
+use crate::compact_menu::CompactMenu;
+use crate::project_ops;
 use crate::workbench::{SidePanel, Workbench};
+
+/// 单个文件的 Git 标记（相对工作区根的路径为键）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitMark {
+    pub kind: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// 目录的聚合标记：递归变更文件数与代表状态。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirMark {
+    pub count: usize,
+    pub kind: String,
+}
+
+/// 目录内混合状态的代表优先级：删除最要紧，其次修改、重命名、新增。
+pub fn git_kind_priority(kind: &str) -> u8 {
+    match kind {
+        "deleted" => 0,
+        "modified" => 1,
+        "renamed" => 2,
+        "added" => 3,
+        _ => 4,
+    }
+}
+
+/// 文件树里的单字母变更徽标。
+pub fn git_badge_letter(kind: &str) -> &'static str {
+    match kind {
+        "added" => "A",
+        "deleted" => "D",
+        "renamed" => "R",
+        _ => "M",
+    }
+}
+
+/// 从仓库状态算出文件标记与目录聚合；工作区是仓库子目录时按相对路径换算。
+pub fn build_git_marks(
+    status: &GitStatus,
+    root: &Path,
+) -> (HashMap<String, GitMark>, HashMap<String, DirMark>) {
+    let mut files = HashMap::new();
+    let mut dirs: HashMap<String, DirMark> = HashMap::new();
+    if !status.is_repo {
+        return (files, dirs);
+    }
+    let root_text = root.to_string_lossy().replace('\\', "/");
+    for change in &status.changes {
+        let Some(relative) = git_ops::workspace_relative(&status.repo_root, &root_text, &change.path)
+        else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let kind = if change.kind.is_empty() {
+            "modified".to_string()
+        } else {
+            change.kind.clone()
+        };
+        files.insert(
+            relative.clone(),
+            GitMark {
+                kind: kind.clone(),
+                added: change.added,
+                removed: change.removed,
+            },
+        );
+        let mut parts: Vec<&str> = relative.split('/').collect();
+        parts.pop();
+        let mut prefix = String::new();
+        for part in parts {
+            if part.is_empty() {
+                continue;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let entry = dirs.entry(prefix.clone()).or_insert_with(|| DirMark {
+                count: 0,
+                kind: kind.clone(),
+            });
+            entry.count += 1;
+            if git_kind_priority(&kind) < git_kind_priority(&entry.kind) {
+                entry.kind = kind.clone();
+            }
+        }
+    }
+    (files, dirs)
+}
+
+fn workspace_key(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|value| value.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
+}
+
+fn notify_error(cx: &mut App, message: &str) {
+    toast(
+        cx,
+        message,
+        ToastOptions {
+            kind: Some(FeedbackKind::Error),
+            ..Default::default()
+        },
+    );
+}
+
+fn notify_info(cx: &mut App, message: &str) {
+    toast(
+        cx,
+        message,
+        ToastOptions {
+            kind: Some(FeedbackKind::Success),
+            ..Default::default()
+        },
+    );
+}
+
+/// 校验新建 / 重命名的条目名：不能为空、不能含路径分隔符、不能是 `.` / `..`。
+pub fn validate_entry_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    if name == "." || name == ".." {
+        return Err("名称不合法".into());
+    }
+    if name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
+        return Err("名称不能包含路径分隔符或控制字符".into());
+    }
+    Ok(())
+}
+
+pub fn create_file_entry(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_entry_name(name)?;
+    let path = parent.join(name.trim());
+    if path.exists() {
+        return Err(format!("已存在同名文件或目录：{}", name.trim()));
+    }
+    std::fs::write(&path, "").map_err(|error| format!("创建文件失败：{error}"))?;
+    Ok(path)
+}
+
+pub fn create_dir_entry(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_entry_name(name)?;
+    let path = parent.join(name.trim());
+    if path.exists() {
+        return Err(format!("已存在同名文件或目录：{}", name.trim()));
+    }
+    std::fs::create_dir(&path).map_err(|error| format!("创建目录失败：{error}"))?;
+    Ok(path)
+}
+
+pub fn rename_entry(path: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_entry_name(name)?;
+    let parent = path.parent().ok_or_else(|| "无法确定父目录".to_string())?;
+    let target = parent.join(name.trim());
+    if target == path {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(format!("已存在同名文件或目录：{}", name.trim()));
+    }
+    std::fs::rename(path, &target).map_err(|error| format!("重命名失败：{error}"))?;
+    Ok(target)
+}
+
+pub fn delete_entry(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err("目标不存在".into());
+    }
+    if path.is_dir() {
+        std::fs::remove_dir_all(path).map_err(|error| format!("删除目录失败：{error}"))
+    } else {
+        std::fs::remove_file(path).map_err(|error| format!("删除文件失败：{error}"))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileDialogKind {
+    NewFile,
+    NewDir,
+    Rename,
+    Delete,
+    NewBranch,
+}
+
+#[derive(Clone, Debug)]
+struct FileDialogState {
+    kind: FileDialogKind,
+    target: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+struct ContextMenuState {
+    path: PathBuf,
+    x: f32,
+    y: f32,
+    seq: u64,
+}
 
 /// 懒加载的文件树：`entries` 只装已展开目录的内容。
 pub struct FileTreePanel {
@@ -22,6 +231,33 @@ pub struct FileTreePanel {
     filter: String,
     matches: Vec<String>,
     error: Option<String>,
+    git_root: Option<PathBuf>,
+    git_status: Option<GitStatus>,
+    git_marks: HashMap<String, GitMark>,
+    dir_marks: HashMap<String, DirMark>,
+    git_checked_at: Option<Instant>,
+    force_git_refresh: bool,
+    branches: Vec<String>,
+    branch_menu_open: bool,
+    context_menu: Option<ContextMenuState>,
+    context_seq: u64,
+    dialog: Option<FileDialogState>,
+    dialog_input: Option<Entity<gpui_component::input::InputState>>,
+}
+
+/// 从文件树拖进输入框的引用载荷（对应 Tauri `use-text-drag` 的 `@路径 ` 落点）。
+#[derive(Clone)]
+pub struct FileTreeDrag {
+    pub reference: String,
+}
+
+/// 拖拽时跟随指针的幽灵块（GPUI 要求拖拽载荷带 Render 实体）。
+pub struct FileTreeDragGhost;
+
+impl Render for FileTreeDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(12.0)).h(px(12.0))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +280,18 @@ impl FileTreePanel {
             filter: String::new(),
             matches: Vec::new(),
             error: None,
+            git_root: None,
+            git_status: None,
+            git_marks: HashMap::new(),
+            dir_marks: HashMap::new(),
+            git_checked_at: None,
+            force_git_refresh: false,
+            branches: Vec::new(),
+            branch_menu_open: false,
+            context_menu: None,
+            context_seq: 0,
+            dialog: None,
+            dialog_input: None,
         }
     }
 
@@ -78,13 +326,277 @@ impl FileTreePanel {
         self.rebuild();
         cx.notify();
     }
+
+    fn set_expanded(&mut self, path: PathBuf, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.expanded.insert(path);
+        } else {
+            self.expanded.remove(&path);
+        }
+        self.rebuild();
+        cx.notify();
+    }
+
+    fn refresh_git(&mut self, _cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        if root != self.git_root {
+            self.git_root = root.clone();
+            self.git_status = None;
+            self.git_marks.clear();
+            self.dir_marks.clear();
+            self.git_checked_at = None;
+            self.branches.clear();
+            self.force_git_refresh = false;
+        }
+        let Some(root) = root else {
+            return;
+        };
+        let stale = self.force_git_refresh
+            || self
+                .git_checked_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(20));
+        if !stale {
+            return;
+        }
+        self.force_git_refresh = false;
+        self.git_checked_at = Some(Instant::now());
+        match git_ops::status(&root) {
+            Ok(status) => {
+                let (marks, dirs) = build_git_marks(&status, &root);
+                self.git_marks = marks;
+                self.dir_marks = dirs;
+                self.branches = if status.is_repo {
+                    git_ops::branches(&root).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                self.git_status = Some(status);
+            }
+            Err(error) => {
+                self.git_status = None;
+                self.git_marks.clear();
+                self.dir_marks.clear();
+                self.branches.clear();
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        self.rebuild();
+        self.force_git_refresh = true;
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn open_in_explorer(path: &Path) {
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.to_string_lossy()))
+                .spawn();
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+    }
+
+    fn open_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.workbench.update(cx, |wb, cx| {
+            wb.preview_file = Some((path.to_string_lossy().into_owned(), None));
+            wb.open_side_panel(SidePanel::Preview);
+            cx.notify();
+        });
+    }
+
+    fn open_dialog(
+        &mut self,
+        kind: FileDialogKind,
+        target: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dialog_input.is_none() {
+            self.dialog_input = Some(
+                cx.new(|cx| gpui_component::input::InputState::new(window, cx)),
+            );
+        }
+        if let Some(input) = self.dialog_input.clone() {
+            input.update(cx, |input, cx| input.set_value(initial.to_string(), window, cx));
+        }
+        self.error = None;
+        self.dialog = Some(FileDialogState { kind, target });
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        cx.notify();
+    }
+
+    fn confirm_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialog.clone() else {
+            return;
+        };
+        let value = self
+            .dialog_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let result: Result<Option<String>, String> = match dialog.kind {
+            FileDialogKind::NewFile => {
+                create_file_entry(&dialog.target, &value).map(|_| Some("已创建文件".to_string()))
+            }
+            FileDialogKind::NewDir => {
+                create_dir_entry(&dialog.target, &value).map(|_| Some("已创建目录".to_string()))
+            }
+            FileDialogKind::Rename => {
+                let old = dialog.target.clone();
+                rename_entry(&dialog.target, &value).map(|new_path| {
+                    self.expanded.remove(&old);
+                    self.fix_expanded_rename(&old, &new_path);
+                    Some("已重命名".to_string())
+                })
+            }
+            FileDialogKind::Delete => delete_entry(&dialog.target).map(|_| Some("已删除".to_string())),
+            FileDialogKind::NewBranch => {
+                let name = value.trim().to_string();
+                let root = dialog.target.to_string_lossy().into_owned();
+                if self
+                    .git_status
+                    .as_ref()
+                    .and_then(|status| status.operation.clone())
+                    .is_some()
+                {
+                    Err("当前有进行中的 Git 操作，请先完成或中止".into())
+                } else {
+                    project_ops::create_branch(&root, &name, None)
+                        .map(|_| Some(format!("已新建并切换到分支 {name}")))
+                }
+            }
+        };
+        match result {
+            Ok(message) => {
+                self.dialog = None;
+                if let Some(input) = self.dialog_input.clone() {
+                    input.update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                }
+                if let Some(message) = message {
+                    notify_info(cx, &message);
+                }
+                self.refresh_all(cx);
+            }
+            Err(error) => {
+                self.error = Some(error.clone());
+                notify_error(cx, &error);
+                cx.notify();
+            }
+        }
+        let _ = window;
+    }
+
+    fn fix_expanded_rename(&mut self, old: &Path, new: &Path) {
+        let moved: Vec<PathBuf> = self
+            .expanded
+            .iter()
+            .filter_map(|path| path.strip_prefix(old).ok().map(|rest| new.join(rest)))
+            .collect();
+        for path in self
+            .expanded
+            .iter()
+            .filter(|path| path.starts_with(old))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            self.expanded.remove(&path);
+        }
+        self.expanded.extend(moved);
+    }
+
+    fn switch_branch(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        if let Some(operation) = self
+            .git_status
+            .as_ref()
+            .and_then(|status| status.operation.clone())
+        {
+            let message = format!("当前有进行中的操作（{operation}），请先完成或中止后再切换分支");
+            self.error = Some(message.clone());
+            notify_error(cx, &message);
+            cx.notify();
+            return;
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        match project_ops::switch_branch(&root_text, name) {
+            Ok(()) => {
+                self.branch_menu_open = false;
+                notify_info(cx, &format!("已切换到分支 {name}"));
+                self.refresh_all(cx);
+            }
+            Err(error) => {
+                self.error = Some(error.clone());
+                notify_error(cx, &error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_context_action(
+        &mut self,
+        path: &Path,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        let parent_of = |path: &Path| -> PathBuf {
+            if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent().map(Path::to_path_buf).unwrap_or_default()
+            }
+        };
+        match action {
+            "new_file" => {
+                let dir = parent_of(path);
+                self.open_dialog(FileDialogKind::NewFile, dir, "", window, cx);
+            }
+            "new_dir" => {
+                let dir = parent_of(path);
+                self.open_dialog(FileDialogKind::NewDir, dir, "", window, cx);
+            }
+            "rename" => {
+                let initial = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.open_dialog(FileDialogKind::Rename, path.to_path_buf(), &initial, window, cx);
+            }
+            "delete" => {
+                self.open_dialog(FileDialogKind::Delete, path.to_path_buf(), "", window, cx);
+            }
+            "refresh" => self.refresh_all(cx),
+            "reveal" => Self::open_in_explorer(path),
+            "new_branch" => {
+                if let Some(root) = self.root.clone() {
+                    self.open_dialog(FileDialogKind::NewBranch, root, "", window, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
 }
 
 impl Render for FileTreePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_root(cx);
+        self.refresh_git(cx);
         let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
         let view = cx.entity();
+        let root = self.root.clone();
         let workbench = self.workbench.clone();
         let filter: Entity<gpui_component::input::InputState> =
             window.use_keyed_state("file-tree-filter", cx, |window, cx| {
@@ -99,32 +611,533 @@ impl Render for FileTreePanel {
         } else if !searching {
             self.matches.clear();
         }
-        let rows = if searching {
-            self.matches.clone()
+        let mut branch_bar: Option<my_gpui_kit::AnyElement> = None;
+        if let Some(status) = self.git_status.clone() {
+            if status.is_repo {
+                let label = if status.branch.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    status.branch.clone()
+                };
+                let mut trigger = div()
+                    .id("file-tree-branch-trigger")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(label);
+                if status.ahead > 0 {
+                    trigger = trigger.child(
+                        div()
+                            .text_color(p.accent)
+                            .child(format!("↑{}", status.ahead)),
+                    );
+                }
+                if status.behind > 0 {
+                    trigger = trigger.child(
+                        div()
+                            .text_color(p.danger_text)
+                            .child(format!("↓{}", status.behind)),
+                    );
+                }
+                let mut content = div()
+                    .id("file-tree-branch-list")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_1()
+                    .min_w(px(180.0))
+                    .child(div().text_xs().text_color(p.text_tertiary).child("切换分支"));
+                for name in &self.branches {
+                    let current = *name == status.branch;
+                    let weak = view.downgrade();
+                    let branch = name.clone();
+                    content = content.child(
+                        div()
+                            .id(SharedString::from(format!("file-tree-branch-{branch}")))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if current { p.accent } else { p.text_secondary })
+                            .when(current, |this| this.bg(p.accent_subtle))
+                            .child(branch.clone())
+                            .on_click(move |_, _, cx| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |this, cx| this.switch_branch(&branch, cx));
+                                }
+                            }),
+                    );
+                }
+                let weak_new = view.downgrade();
+                let root_for_branch = self.root.clone().unwrap_or_default();
+                content = content.child(
+                    div()
+                        .id("file-tree-new-branch")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("新建分支…")
+                        .on_click(move |_, window, cx| {
+                            if let Some(view) = weak_new.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.open_dialog(
+                                        FileDialogKind::NewBranch,
+                                        root_for_branch.clone(),
+                                        "",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+                let weak_open = view.downgrade();
+                let popover = MyPopover::new("file-tree-branch-popover")
+                    .open(self.branch_menu_open)
+                    .on_open_change(move |open, _window, cx| {
+                        if let Some(view) = weak_open.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.branch_menu_open = open;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .trigger(trigger)
+                    .content(content);
+                branch_bar = Some(popover.into_any_element());
+            }
+        }
+
+        let mut tree_el: Option<my_gpui_kit::AnyElement> = None;
+        let mut results_el: Option<my_gpui_kit::AnyElement> = None;
+        if searching {
+            let mut results = div()
+                .id("file-tree-search-results")
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll();
+            if self.matches.is_empty() {
+                results = results.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("没有匹配的文件"),
+                );
+            }
+            for (index, raw) in self.matches.iter().enumerate() {
+                let path = PathBuf::from(raw);
+                let is_dir = path.is_dir();
+                let entity = view.clone();
+                results = results.child(
+                    div()
+                        .id(SharedString::from(format!("file-tree-result-{index}")))
+                        .h(px(24.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(if is_dir { "▸" } else { "·" }.to_string())
+                        .child(div().min_w_0().flex_1().truncate().child(raw.clone()))
+                        .on_click(move |_, _, cx| {
+                            let path = path.clone();
+                            entity.update(cx, |this, cx| {
+                                if path.is_dir() {
+                                    this.expanded.insert(path);
+                                    this.rebuild();
+                                    cx.notify();
+                                } else {
+                                    this.open_file_preview(path, cx);
+                                }
+                            });
+                        }),
+                );
+            }
+            results_el = Some(results.into_any_element());
         } else {
-            self.entries
+            let mut nodes = Vec::new();
+            let mut kinds: HashMap<String, (bool, Option<String>)> = HashMap::new();
+            let mut suffixes: HashMap<String, (String, bool, Option<String>)> = HashMap::new();
+            for entry in &self.entries {
+                let id = entry.path.to_string_lossy().into_owned();
+                let key = root
+                    .as_ref()
+                    .map(|root| workspace_key(root, &entry.path))
+                    .unwrap_or_default();
+                let is_dir = entry.is_dir;
+                let expanded = self.expanded.contains(&entry.path);
+                let reference = if is_dir { None } else { Some(key.clone()) };
+                let kind = self.git_marks.get(&key).map(|mark| mark.kind.clone());
+                kinds.insert(id.clone(), (is_dir, kind));
+                suffixes.insert(id.clone(), (key, is_dir, reference));
+                nodes.push(
+                    MyTreeNode::new(SharedString::from(id), entry.name.clone(), entry.depth)
+                        .has_children(is_dir)
+                        .loaded(!is_dir || expanded),
+                );
+            }
+            let expanded_ids: Vec<SharedString> = self
+                .expanded
                 .iter()
-                .map(|entry| entry.path.to_string_lossy().into_owned())
-                .collect()
-        };
-        let mut list = div()
-            .id("file-tree-list")
+                .map(|path| SharedString::from(path.to_string_lossy().into_owned()))
+                .collect();
+            let marks = self.git_marks.clone();
+            let dirs = self.dir_marks.clone();
+            let suffixes_content = suffixes.clone();
+            let weak_toggle = view.downgrade();
+            let weak_load = view.downgrade();
+            let weak_select = view.downgrade();
+            let weak_ctx = view.downgrade();
+            let tree = MyTree::new("file-tree-tree", nodes)
+                .expanded(expanded_ids)
+                .filter(query.clone())
+                .row_height(px(24.0))
+                .node_content(move |node, _window, _cx| {
+                    let Some((is_dir, kind)) = kinds.get(node.id()) else {
+                        return None;
+                    };
+                    let p = _cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                    let color = match kind.as_deref() {
+                        Some("deleted") => p.danger_text,
+                        Some("added") => p.success_text,
+                        Some("modified") => p.warning,
+                        Some("renamed") => p.accent,
+                        _ => {
+                            if *is_dir {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            }
+                        }
+                    };
+                    let reference = suffixes_content
+                        .get(node.id())
+                        .and_then(|(_, _, reference)| reference.clone());
+                    let label = div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_xs()
+                        .text_color(color)
+                        .child(node.label().to_string());
+                    let content: my_gpui_kit::AnyElement = match reference {
+                        Some(reference) => div()
+                            .id(SharedString::from(format!("file-tree-drag-{}", node.id())))
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(color)
+                            .child(node.label().to_string())
+                            .on_drag(FileTreeDrag { reference }, |_, _, _, cx| {
+                                cx.new(|_| FileTreeDragGhost)
+                            })
+                            .into_any_element(),
+                        None => label.into_any_element(),
+                    };
+                    Some(content)
+                })
+                .node_suffix(move |node, _window, cx| {
+                    let (key, is_dir, reference) = suffixes.get(node.id())?.clone();
+                    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                    let mut row = div().flex().items_center().gap_1();
+                    if is_dir {
+                        if let Some(dir) = dirs.get(&key) {
+                            let color = match dir.kind.as_str() {
+                                "deleted" => p.danger_text,
+                                "modified" => p.warning,
+                                "renamed" => p.accent,
+                                "added" => p.success_text,
+                                _ => p.text_tertiary,
+                            };
+                            row = row.child(
+                                div()
+                                    .px_1()
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(color)
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(dir.count.to_string()),
+                            );
+                        }
+                    } else {
+                        if let Some(mark) = marks.get(&key) {
+                            let color = match mark.kind.as_str() {
+                                "deleted" => p.danger_text,
+                                "modified" => p.warning,
+                                "renamed" => p.accent,
+                                "added" => p.success_text,
+                                _ => p.text_tertiary,
+                            };
+                            row = row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .child(git_badge_letter(&mark.kind).to_string()),
+                            );
+                            if mark.added > 0 {
+                                row = row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.success_text)
+                                        .child(format!("+{}", mark.added)),
+                                );
+                            }
+                            if mark.removed > 0 {
+                                row = row.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.danger_text)
+                                        .child(format!("-{}", mark.removed)),
+                                );
+                            }
+                        }
+                        if let Some(reference) = reference {
+                            row = row.child(
+                                MyButton::new(SharedString::from(format!(
+                                    "file-tree-ref-{}",
+                                    node.id()
+                                )))
+                                .label("@ 引用")
+                                .ghost()
+                                .small()
+                                .on_click({
+                                    let workbench = workbench.clone();
+                                    move |_, cx| {
+                                        let draft = workbench.read(cx).draft_text();
+                                        workbench.update(cx, |wb, cx| {
+                                            wb.set_draft(format!("{draft}@{reference} "), cx);
+                                        });
+                                    }
+                                }),
+                            );
+                        }
+                    }
+                    Some(row.into_any_element())
+                })
+                .on_toggle(move |id, open, _window, cx| {
+                    let path = PathBuf::from(id.as_ref());
+                    if let Some(view) = weak_toggle.upgrade() {
+                        view.update(cx, |this, cx| this.set_expanded(path, open, cx));
+                    }
+                })
+                .on_load_children(move |id, _window, cx| {
+                    let path = PathBuf::from(id.as_ref());
+                    if let Some(view) = weak_load.upgrade() {
+                        view.update(cx, |this, cx| this.set_expanded(path, true, cx));
+                    }
+                })
+                .on_select(move |id, _window, cx| {
+                    let path = PathBuf::from(id.as_ref());
+                    if let Some(view) = weak_select.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if path.is_dir() {
+                                let open = !this.expanded.contains(&path);
+                                this.set_expanded(path, open, cx);
+                            } else {
+                                this.open_file_preview(path, cx);
+                            }
+                        });
+                    }
+                })
+                .on_context_menu(move |id, position, _window, cx| {
+                    let path = PathBuf::from(id.as_ref());
+                    if let Some(view) = weak_ctx.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.context_seq += 1;
+                            this.context_menu = Some(ContextMenuState {
+                                path,
+                                x: position.x.as_f32(),
+                                y: position.y.as_f32(),
+                                seq: this.context_seq,
+                            });
+                            cx.notify();
+                        });
+                    }
+                });
+            tree_el = Some(tree.into_any_element());
+        }
+
+        let dialog_input = self.dialog_input.clone();
+        let dialog_el = self.dialog.clone().and_then(|dialog| {
+            let input = dialog_input.as_ref()?;
+            let (title, confirm_text, child): (String, &'static str, my_gpui_kit::AnyElement) =
+                match dialog.kind {
+                    FileDialogKind::NewFile => (
+                        "新建文件".into(),
+                        "创建",
+                        MyInput::new(input).placeholder("文件名称").into_any_element(),
+                    ),
+                    FileDialogKind::NewDir => (
+                        "新建文件夹".into(),
+                        "创建",
+                        MyInput::new(input).placeholder("文件夹名称").into_any_element(),
+                    ),
+                    FileDialogKind::Rename => (
+                        "重命名".into(),
+                        "重命名",
+                        MyInput::new(input).placeholder("新名称").into_any_element(),
+                    ),
+                    FileDialogKind::Delete => {
+                        let name = dialog
+                            .target
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        (
+                            "删除".into(),
+                            "删除",
+                            div()
+                                .text_sm()
+                                .whitespace_normal()
+                                .child(format!("确认删除“{name}”？此操作不可恢复。"))
+                                .into_any_element(),
+                        )
+                    }
+                    FileDialogKind::NewBranch => (
+                        "新建分支".into(),
+                        "创建并切换",
+                        MyInput::new(input).placeholder("分支名称").into_any_element(),
+                    ),
+                };
+            let weak_confirm = view.downgrade();
+            let weak_cancel = view.downgrade();
+            let weak_close = view.downgrade();
+            Some(
+                MyDialog::new("file-tree-dialog", title)
+                    .open(true)
+                    .size(DialogSize::Sm)
+                    .confirm_text(confirm_text)
+                    .cancel_text("取消")
+                    .danger(dialog.kind == FileDialogKind::Delete)
+                    .on_confirm(move |window, cx| {
+                        if let Some(view) = weak_confirm.upgrade() {
+                            view.update(cx, |this, cx| this.confirm_dialog(window, cx));
+                        }
+                    })
+                    .on_cancel(move |_, cx| {
+                        if let Some(view) = weak_cancel.upgrade() {
+                            view.update(cx, |this, cx| this.close_dialog(cx));
+                        }
+                    })
+                    .on_close(move |_, cx| {
+                        if let Some(view) = weak_close.upgrade() {
+                            view.update(cx, |this, cx| this.close_dialog(cx));
+                        }
+                    })
+                    .child(child)
+                    .into_any_element(),
+            )
+        });
+
+        let context_el = self.context_menu.clone().map(|menu| {
+            let is_dir = menu.path.is_dir();
+            let items: Vec<MyMenuItem> = if is_dir {
+                vec![
+                    MyMenuItem::new("new_file", "新建文件"),
+                    MyMenuItem::new("new_dir", "新建文件夹"),
+                    MyMenuItem::new("rename", "重命名"),
+                    MyMenuItem::new("delete", "删除").danger(true),
+                    MyMenuItem::new("reveal", "在文件管理器中显示"),
+                    MyMenuItem::new("refresh", "刷新"),
+                ]
+            } else {
+                vec![
+                    MyMenuItem::new("rename", "重命名"),
+                    MyMenuItem::new("delete", "删除").danger(true),
+                    MyMenuItem::new("reveal", "在文件管理器中显示"),
+                    MyMenuItem::new("refresh", "刷新"),
+                ]
+            };
+            let path = menu.path.clone();
+            let weak_close = view.downgrade();
+            let weak_select = view.downgrade();
+            CompactMenu::new("file-tree-context-menu", items)
+                .state_key(format!("file-tree-context-menu-{}", menu.seq))
+                .position(menu.x, menu.y)
+                .on_close(move |_, cx| {
+                    if let Some(view) = weak_close.upgrade() {
+                        view.update(cx, |this, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .on_select(move |action, window, cx| {
+                    if let Some(view) = weak_select.upgrade() {
+                        let path = path.clone();
+                        view.update(cx, |this, cx| {
+                            this.handle_context_action(&path, action.as_ref(), window, cx);
+                        });
+                    }
+                })
+                .into_any_element()
+        });
+
+        let mut root_div = div()
+            .id("file-tree")
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .overflow_y_scroll();
+            .min_h_0()
+            .flex_1();
+        if let Some(bar) = branch_bar {
+            root_div = root_div.child(bar);
+        }
+        root_div = root_div.child(
+            div()
+                .p_2()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().min_w_0().flex_1().child(filter))
+                .child(
+                    MyIconButton::new("file-tree-refresh", "Refresh")
+                        .size(px(crate::ui_metrics::icon::BUTTON))
+                        .accessibility_label("刷新文件树")
+                        .tooltip("刷新文件树")
+                        .on_click({
+                            let weak = view.downgrade();
+                            move |_, cx| {
+                                if let Some(view) = weak.upgrade() {
+                                    view.update(cx, |this, cx| this.refresh_all(cx));
+                                }
+                            }
+                        }),
+                ),
+        );
         if let Some(error) = self.error.clone() {
-            list = list.child(
+            root_div = root_div.child(
                 div()
                     .px_2()
+                    .pb_1()
                     .text_xs()
                     .text_color(p.danger_text)
                     .child(error),
             );
         }
-        if rows.is_empty() {
-            list = list.child(div().p_2().text_xs().text_color(p.text_tertiary).child(
+        if let Some(results) = results_el {
+            root_div = root_div.child(results);
+        } else if let Some(tree) = tree_el {
+            root_div = root_div.child(tree);
+        } else {
+            root_div = root_div.child(div().p_2().text_xs().text_color(p.text_tertiary).child(
                 if self.root.is_some() {
                     "这个目录是空的"
                 } else {
@@ -132,132 +1145,13 @@ impl Render for FileTreePanel {
                 },
             ));
         }
-        for (index, raw) in rows.iter().enumerate() {
-            let path = PathBuf::from(raw);
-            let depth = if searching {
-                0
-            } else {
-                self.entries
-                    .get(index)
-                    .map(|entry| entry.depth)
-                    .unwrap_or_default()
-            };
-            let is_dir = path.is_dir();
-            let expanded = self.expanded.contains(&path);
-            let name = path
-                .file_name()
-                .map(|value| value.to_string_lossy().into_owned())
-                .unwrap_or_else(|| raw.clone());
-            let entity = view.clone();
-            let workbench = workbench.clone();
-            let path_for_toggle = path.clone();
-            let path_for_open = path.clone();
-            let reference = self
-                .root
-                .as_ref()
-                .and_then(|root| path.strip_prefix(root).ok())
-                .map(|value| value.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_else(|| raw.clone());
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("file-tree-row-{index}")))
-                    .h(px(24.0))
-                    .pl(px(8.0 + depth as f32 * 12.0))
-                    .pr_1()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(if is_dir {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(if is_dir {
-                        if expanded { "▾" } else { "▸" }.to_string()
-                    } else {
-                        "·".to_string()
-                    })
-                    .child(div().min_w_0().flex_1().truncate().child(name))
-                    .when(is_dir, |this| {
-                        this.child(
-                            my_gpui_kit::MyIconButton::new(
-                                SharedString::from(format!("file-tree-new-file-{index}")),
-                                "Plus",
-                            )
-                            .size(px(14.0))
-                            .accessibility_label("新建文件")
-                            .on_click({
-                                let dir = path.clone();
-                                move |_, _| {
-                                    let _ = std::fs::File::create(dir.join("未命名.txt"));
-                                }
-                            }),
-                        )
-                        .child(
-                            my_gpui_kit::MyIconButton::new(
-                                SharedString::from(format!("file-tree-new-dir-{index}")),
-                                "FolderAdd",
-                            )
-                            .size(px(14.0))
-                            .accessibility_label("新建文件夹")
-                            .on_click({
-                                let dir = path.clone();
-                                move |_, _| {
-                                    let _ = std::fs::create_dir_all(dir.join("新建文件夹"));
-                                }
-                            }),
-                        )
-                    })
-                    .when(!is_dir, |this| {
-                        this.child(
-                            my_gpui_kit::MyButton::new(SharedString::from(format!(
-                                "file-tree-ref-{index}"
-                            )))
-                            .label("@ 引用")
-                            .ghost()
-                            .small()
-                            .on_click({
-                                let reference = reference.clone();
-                                let workbench = workbench.clone();
-                                move |_, cx| {
-                                    let draft = workbench.read(cx).draft_text();
-                                    workbench.update(cx, |wb, cx| {
-                                        wb.set_draft(format!("{draft}@{reference} "), cx);
-                                    });
-                                }
-                            }),
-                        )
-                    })
-                    .on_click(move |_, _, cx| {
-                        if path_for_toggle.is_dir() {
-                            let path = path_for_toggle.clone();
-                            entity.update(cx, |this, cx| this.toggle(path, cx));
-                        } else {
-                            let path = path_for_open.clone();
-                            entity.update(cx, |this, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.preview_file =
-                                        Some((path.to_string_lossy().into_owned(), None));
-                                    wb.side_panel = Some(SidePanel::Preview);
-                                    cx.notify();
-                                });
-                            });
-                        }
-                    }),
-            );
+        if let Some(el) = dialog_el {
+            root_div = root_div.child(el);
         }
-        div()
-            .id("file-tree")
-            .flex()
-            .flex_col()
-            .w_full()
-            .min_w_0()
-            .min_h_0()
-            .flex_1()
-            .child(div().p_2().child(filter))
-            .child(list)
+        if let Some(el) = context_el {
+            root_div = root_div.child(el);
+        }
+        root_div
     }
 }
 
@@ -451,14 +1345,15 @@ impl Render for FilePreviewPanel {
                     )
                     .child(
                         my_gpui_kit::MyIconButton::new("file-preview-close", "Close")
-                            .size(px(16.0))
+                            .size(px(crate::ui_metrics::icon::BUTTON))
                             .accessibility_label("关闭预览")
+                            .tooltip("关闭预览")
                             .on_click({
                                 let workbench = workbench.clone();
                                 move |_, cx| {
                                     workbench.update(cx, |wb, cx| {
                                         wb.preview_file = None;
-                                        wb.side_panel = Some(SidePanel::Files);
+                                        wb.open_side_panel(SidePanel::Files);
                                         cx.notify();
                                     });
                                 }
@@ -551,5 +1446,124 @@ mod tests {
         collect(temp.path(), 0, &expanded, &mut out, &mut error);
         assert_eq!(out.len(), 3);
         assert!(error.is_none());
+    }
+
+    #[test]
+    fn git_marks_color_lines_and_aggregate_dirs() {
+        use omp_core::git_ops::GitChange;
+        let status = GitStatus {
+            is_repo: true,
+            git_available: true,
+            branch: "main".into(),
+            upstream: None,
+            detached: false,
+            ahead: 0,
+            behind: 0,
+            repo_root: "/repo".into(),
+            operation: None,
+            identity_configured: true,
+            error: None,
+            changes: vec![
+                GitChange {
+                    path: "src/a.rs".into(),
+                    status: "M ".into(),
+                    staged: true,
+                    unstaged: false,
+                    kind: "modified".into(),
+                    conflicted: false,
+                    added: 3,
+                    removed: 1,
+                    original_path: None,
+                    section: "staged".into(),
+                },
+                GitChange {
+                    path: "src/deep/b.rs".into(),
+                    status: " D".into(),
+                    staged: false,
+                    unstaged: true,
+                    kind: "deleted".into(),
+                    conflicted: false,
+                    added: 0,
+                    removed: 4,
+                    original_path: None,
+                    section: "unstaged".into(),
+                },
+                GitChange {
+                    path: "src/deep/c.rs".into(),
+                    status: "??".into(),
+                    staged: false,
+                    unstaged: true,
+                    kind: "added".into(),
+                    conflicted: false,
+                    added: 0,
+                    removed: 0,
+                    original_path: None,
+                    section: "untracked".into(),
+                },
+                GitChange {
+                    path: "docs/note.md".into(),
+                    status: " R".into(),
+                    staged: false,
+                    unstaged: true,
+                    kind: "renamed".into(),
+                    conflicted: false,
+                    added: 1,
+                    removed: 1,
+                    original_path: Some("docs/old.md".into()),
+                    section: "unstaged".into(),
+                },
+            ],
+        };
+        let (files, dirs) = build_git_marks(&status, Path::new("/repo"));
+        assert_eq!(files.get("src/a.rs").unwrap().kind, "modified");
+        assert_eq!(files.get("src/a.rs").unwrap().added, 3);
+        assert_eq!(files.get("src/a.rs").unwrap().removed, 1);
+        assert_eq!(git_badge_letter("deleted"), "D");
+        assert_eq!(git_badge_letter("added"), "A");
+        assert_eq!(git_badge_letter("renamed"), "R");
+        assert_eq!(git_badge_letter("modified"), "M");
+        let src = dirs.get("src").unwrap();
+        assert_eq!(src.count, 3, "目录计数应递归包含深层文件");
+        assert_eq!(src.kind, "deleted", "代表状态按删除 > 修改 > 重命名 > 新增");
+        let deep = dirs.get("src/deep").unwrap();
+        assert_eq!(deep.count, 2);
+        assert_eq!(dirs.get("docs").unwrap().kind, "renamed");
+
+        let outside = build_git_marks(&status, Path::new("/repo/packages/app"));
+        assert!(outside.0.is_empty());
+        let not_repo = GitStatus {
+            is_repo: false,
+            ..status.clone()
+        };
+        assert!(build_git_marks(&not_repo, Path::new("/repo")).0.is_empty());
+    }
+
+    #[test]
+    fn entry_name_validation_and_file_ops() {
+        assert!(validate_entry_name("  ").is_err());
+        assert!(validate_entry_name("..").is_err());
+        assert!(validate_entry_name("a/b").is_err());
+        assert!(validate_entry_name("a\\b").is_err());
+        assert!(validate_entry_name("ok.txt").is_ok());
+        assert!(validate_entry_name("中文名.md").is_ok());
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = create_file_entry(temp.path(), "a.txt").unwrap();
+        assert!(file.is_file());
+        assert!(create_file_entry(temp.path(), "a.txt").is_err());
+        let dir = create_dir_entry(temp.path(), "sub").unwrap();
+        assert!(dir.is_dir());
+
+        let renamed = rename_entry(&file, "b.txt").unwrap();
+        assert!(renamed.is_file());
+        assert!(!file.exists());
+        assert!(rename_entry(&dir, "sub").unwrap() == dir, "同名重命名应为无操作");
+
+        delete_entry(&renamed).unwrap();
+        assert!(!renamed.exists());
+        std::fs::write(dir.join("inner.txt"), "x").unwrap();
+        delete_entry(&dir).unwrap();
+        assert!(!dir.exists());
+        assert!(delete_entry(&renamed).is_err(), "目标不存在应报错");
     }
 }

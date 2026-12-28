@@ -1,4 +1,4 @@
-//! 引擎能力探测：当前 omp 是否支持 `--mode rpc-ui`。
+//! 引擎能力探测：当前 omp 是否支持 `--mode rpc-ui` 与若干启动参数。
 //!
 //! ## 为什么需要
 //!
@@ -43,6 +43,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `omp --help` 全文：两项能力探测共用一次子进程（各跑一遍是白等两倍时间）。
 static HELP_TEXT: LazyLock<Option<String>> = LazyLock::new(probe_help_text);
+
+/// 后台预热 `omp --help` 探测，避免首次打开会话时同步等待。
+pub fn prewarm() {
+    std::thread::spawn(|| {
+        let _ = LazyLock::force(&HELP_TEXT);
+    });
+}
 
 /// 真正跑一次 `omp --help` 拿全文；失败（没装 / PATH 变了 / 超时）返回 None。
 fn probe_help_text() -> Option<String> {
@@ -105,14 +112,26 @@ pub(crate) fn supports_add_dir() -> bool {
     help_text().contains("--add-dir")
 }
 
-/// `omp --help` 全文（None = 探测失败；此时两项能力都按不支持处理）。
+/// 当前 omp 是否支持某个启动标志（按 `omp --help` 文本判断）。
+///
+/// 老 omp 收未知参数会启动即退；调用方在不支持时跳过该参数并记降级项。
+/// 探测失败一律当"不支持"（同上：宁可缺功能也不炸会话）。
+pub fn supports_flag(flag: &str) -> bool {
+    supports_flag_in(help_text(), flag)
+}
+
+fn supports_flag_in(help: &str, flag: &str) -> bool {
+    !flag.is_empty() && help.contains(flag)
+}
+
+/// `omp --help` 全文（None = 探测失败；此时各项能力都按不支持处理）。
 fn help_text() -> &'static str {
     HELP_TEXT.as_deref().unwrap_or("")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::supports_rpc_ui;
+    use super::{supports_flag_in, supports_rpc_ui};
 
     /// 探测必须给出确定答案，且不能 panic。
     /// 真机上装了 omp 就应为 true；没装则为 false（两种都要能安全返回）。
@@ -121,5 +140,17 @@ mod tests {
         let supported = supports_rpc_ui();
         // 同一进程内重复调用必须给出同一答案（缓存生效）
         assert_eq!(supported, supports_rpc_ui());
+    }
+
+    #[test]
+    fn flag_detection_matches_help_text() {
+        let help = "--config=<value> --append-system-prompt=<value> --thinking=<value> -r, --resume=<value>";
+        assert!(supports_flag_in(help, "--config"));
+        assert!(supports_flag_in(help, "--append-system-prompt"));
+        assert!(supports_flag_in(help, "--thinking"));
+        assert!(supports_flag_in(help, "--resume"));
+        assert!(!supports_flag_in(help, "--max-cost"));
+        assert!(!supports_flag_in(help, ""));
+        assert!(!supports_flag_in("", "--config"));
     }
 }

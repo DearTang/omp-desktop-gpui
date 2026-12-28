@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreeMode {
     /// Reuse the main checkout without changing its branch.
@@ -9,6 +14,8 @@ pub enum WorktreeMode {
     Existing,
     /// Create a branch and check it out in a new worktree.
     New,
+    /// Create a default `wt/<timestamp>` branch and check it out in a new worktree.
+    NewDefault,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +28,10 @@ pub struct GitBranch {
 pub struct GitInspection {
     pub branches: Vec<GitBranch>,
     pub is_repo: bool,
+    /// 当前分支名；空仓库尚无 refs 时也能拿到初始分支名。
+    pub current_branch: Option<String>,
+    /// 已被非主 worktree 检出的分支：不能再被新 worktree 检出。
+    pub occupied_branches: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -40,6 +51,8 @@ pub struct WorktreeInfo {
     pub is_main: bool,
     pub locked: bool,
     pub prunable: bool,
+    /// 路径在 omp 管理的 ~/.omp/wt 下，允许从这里移除。
+    pub managed: bool,
     /// Filled by the caller, which owns the session registry.
     pub session_count: Option<i64>,
 }
@@ -53,19 +66,27 @@ pub struct WorktreeRemovalConditions {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(cwd)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
         .output()
         .map_err(|error| format!("无法启动 git：{error}"))
 }
 
 fn git_at(root: &Path, args: &[String]) -> Result<std::process::Output, String> {
-    Command::new("git")
+    let mut command = Command::new("git");
+    command
         .current_dir(root)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
         .output()
         .map_err(|error| format!("无法启动 git：{error}"))
 }
@@ -76,6 +97,78 @@ fn text(output: &std::process::Output, args: &[&str]) -> Result<String, String> 
     }
     let error = String::from_utf8_lossy(&output.stderr);
     Err(format!("git {} 失败：{}", args.join(" "), error.trim()))
+}
+
+fn plain_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text.into_owned()
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left_norm = omp_core::worktree_owners::normalize_owner_path(&left.to_string_lossy());
+    let right_norm = omp_core::worktree_owners::normalize_owner_path(&right.to_string_lossy());
+    if left_norm == right_norm {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => {
+            omp_core::worktree_owners::normalize_owner_path(&plain_path(&left))
+                == omp_core::worktree_owners::normalize_owner_path(&plain_path(&right))
+        }
+        _ => false,
+    }
+}
+
+fn managed_worktree_root() -> Option<String> {
+    dirs_home()
+        .ok()
+        .map(|home| {
+            omp_core::worktree_owners::normalize_owner_path(
+                &home.join(".omp").join("wt").to_string_lossy(),
+            )
+        })
+}
+
+fn is_managed_worktree_path(path: &Path) -> bool {
+    let Some(root) = managed_worktree_root() else {
+        return false;
+    };
+    let normalized = omp_core::worktree_owners::normalize_owner_path(&path.to_string_lossy());
+    normalized == root || normalized.starts_with(&format!("{root}/"))
+}
+
+fn occupied_branches(root: &Path) -> Vec<String> {
+    let args = ["worktree", "list", "--porcelain"];
+    let Ok(output) = git(root, &args) else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut occupied = Vec::new();
+    for (index, record) in raw.split("\n\n").filter(|record| !record.is_empty()).enumerate() {
+        // 第一条记录是主检出：主检出上的当前分支不属于“被其他 worktree 占用”。
+        if index == 0 {
+            continue;
+        }
+        for line in record.split('\n') {
+            if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                if !branch.is_empty() {
+                    occupied.push(branch.to_owned());
+                }
+            }
+        }
+    }
+    occupied.sort();
+    occupied.dedup();
+    occupied
 }
 
 fn canonical_workspace(workspace: &str) -> Result<PathBuf, String> {
@@ -170,6 +263,8 @@ pub fn inspect_git(workspace: &str) -> GitInspection {
         Ok(branches) => GitInspection {
             branches,
             is_repo: true,
+            current_branch: current_branch(&root).ok().flatten(),
+            occupied_branches: occupied_branches(&root),
             error: None,
         },
         Err(error) => GitInspection {
@@ -177,6 +272,41 @@ pub fn inspect_git(workspace: &str) -> GitInspection {
             ..Default::default()
         },
     }
+}
+
+/// 新会话默认分支选择（对齐 Tauri `resolveNewSessionBranch`）：
+/// 1. 上次显式选择（仍存在且未被其他 worktree 占用）；
+/// 2. 本地 master；3. 本地 main；4. 当前分支；5. 第一个可用本地分支。
+pub fn resolve_new_session_branch(
+    branches: &[GitBranch],
+    current_branch: Option<&str>,
+    stored: &str,
+    occupied: &[String],
+) -> Option<String> {
+    let occupied: std::collections::HashSet<&str> =
+        occupied.iter().map(|name| name.trim()).filter(|name| !name.is_empty()).collect();
+    let available: Vec<&GitBranch> = branches
+        .iter()
+        .filter(|branch| !occupied.contains(branch.name.as_str()) || branch.current)
+        .collect();
+    let stored = stored.trim();
+    if !stored.is_empty() && available.iter().any(|branch| branch.name == stored) {
+        return Some(stored.to_owned());
+    }
+    for preferred in ["master", "main"] {
+        if available.iter().any(|branch| branch.name == preferred) {
+            return Some(preferred.to_owned());
+        }
+    }
+    if let Some(current) = current_branch {
+        if let Some(branch) = available.iter().find(|branch| branch.current) {
+            return Some(branch.name.clone());
+        }
+        if branches.is_empty() {
+            return Some(current.to_owned());
+        }
+    }
+    available.first().map(|branch| branch.name.clone())
 }
 
 pub fn valid_branch(branch: &str) -> Result<(), String> {
@@ -217,25 +347,36 @@ pub fn sanitize_branch_name(raw: &str) -> String {
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("```"))
         .unwrap_or_default();
-    let mut name = first_line.replace(
+    let mut name = first_line
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim()
+        .to_string();
+    // 与 Tauri 一致：先剥掉「分支名：/ branch name:」前缀，再取第一个空白 token，
+    // 避免模型输出的解释句（`feat/x — 修复侧栏`）混进分支名。
+    let trimmed = name.trim_start();
+    let lowercase = trimmed.to_lowercase();
+    for prefix in ["分支名", "branch name", "branchname", "name"] {
+        if !lowercase.starts_with(prefix) {
+            continue;
+        }
+        let after = trimmed[prefix.len()..].trim_start();
+        if let Some(rest) = after.strip_prefix([':', '：']) {
+            name = rest.trim_start().to_string();
+            break;
+        }
+    }
+    name = name.replace(
         ['"', '\'', '`', '“', '”', '‘', '’', '「', '」', '『', '』'],
         "",
     );
-    let lowercase = name.to_lowercase();
-    for prefix in ["分支名", "branch name", "branchname", "name"] {
-        if let Some(rest) = lowercase.trim_start().strip_prefix(prefix) {
-            if let Some(rest) = rest.trim_start().strip_prefix([':', '：']) {
-                name = rest.to_owned();
-                break;
-            }
-        }
-    }
-    name = name
-        .trim()
+    let first_token = name.split_whitespace().next().unwrap_or_default();
+    name = first_token
+        .to_lowercase()
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '/' | '.' | '_' | '-') {
-                character.to_ascii_lowercase()
+                character
             } else {
                 '-'
             }
@@ -306,10 +447,12 @@ pub fn create_worktree(
     branch: &str,
     mode: WorktreeMode,
 ) -> Result<WorktreeCreation, String> {
-    valid_branch(branch)?;
+    if mode != WorktreeMode::NewDefault {
+        valid_branch(branch)?;
+    }
     let source = canonical_workspace(workspace)?;
     let root = repo_root(&source)?;
-    let source_cwd = root.to_string_lossy().into_owned();
+    let source_cwd = plain_path(&root);
     let current = current_branch(&root)?;
     if mode == WorktreeMode::Current {
         if current.as_deref() != Some(branch) {
@@ -324,9 +467,22 @@ pub fn create_worktree(
         });
     }
     ensure_committed(&root)?;
-    let exists = branch_exists(&root, branch)?;
+    let branch = if mode == WorktreeMode::NewDefault {
+        let mut candidate = format!("wt/{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        if branch_exists(&root, &candidate)? {
+            let taken: Vec<String> = list_branches(&root)?
+                .into_iter()
+                .map(|item| item.name)
+                .collect();
+            candidate = unique_branch_name(&candidate, &taken);
+        }
+        candidate
+    } else {
+        branch.to_owned()
+    };
+    let exists = branch_exists(&root, &branch)?;
     match mode {
-        WorktreeMode::New if exists => {
+        WorktreeMode::New | WorktreeMode::NewDefault if exists => {
             return Err(format!("分支已存在，不能新建：{branch}"));
         }
         WorktreeMode::Existing if !exists => {
@@ -334,10 +490,26 @@ pub fn create_worktree(
         }
         _ => {}
     }
+    // Existing 分支若已被某个 worktree 检出，直接复用那个工作树目录（Tauri 行为）：
+    // 既避免 `git worktree add` 因分支已检出而失败，也不在主检出上切分支。
+    if mode == WorktreeMode::Existing {
+        if let Ok(worktrees) = list_worktrees(&source_cwd) {
+            if let Some(existing) = worktrees
+                .into_iter()
+                .find(|worktree| worktree.branch.as_deref() == Some(branch.as_str()))
+            {
+                return Ok(WorktreeCreation {
+                    workspace: plain_path(&existing.path),
+                    branch,
+                    source_cwd,
+                });
+            }
+        }
+    }
 
     // Keep the source checkout untouched and never overwrite any existing path.
     let base = dirs_home()?.join(".omp").join("wt");
-    let target = base.join(branch);
+    let target = base.join(&branch);
     for attempt in 0..2 {
         match std::fs::symlink_metadata(&target) {
             Ok(_) => {
@@ -361,16 +533,16 @@ pub fn create_worktree(
             }
         }
     }
-    let target_arg = target.to_string_lossy().into_owned();
+    let target_arg = plain_path(&target);
     let args = match mode {
-        WorktreeMode::New => vec![
+        WorktreeMode::New | WorktreeMode::NewDefault => vec![
             "worktree".into(),
             "add".into(),
             "-b".into(),
-            branch.into(),
+            branch.clone(),
             target_arg,
         ],
-        _ => vec!["worktree".into(), "add".into(), target_arg, branch.into()],
+        _ => vec!["worktree".into(), "add".into(), target_arg, branch.clone()],
     };
     let output = git_at(&root, &args).map_err(|error| {
         format!("创建 worktree 失败（分支可能已存在或被其他工作树检出）：{error}")
@@ -385,10 +557,9 @@ pub fn create_worktree(
     Ok(WorktreeCreation {
         workspace: target
             .canonicalize()
-            .map_err(|error| format!("worktree 已创建但路径不可用：{error}"))?
-            .to_string_lossy()
-            .into_owned(),
-        branch: branch.into(),
+            .map(|path| plain_path(&path))
+            .map_err(|error| format!("worktree 已创建但路径不可用：{error}"))?,
+        branch,
         source_cwd,
     })
 }
@@ -407,7 +578,7 @@ pub fn list_worktrees(workspace: &str) -> Result<Vec<WorktreeInfo>, String> {
         let mut prunable = false;
         for line in record.split('\n') {
             if let Some(value) = line.strip_prefix("worktree ") {
-                path = Some(PathBuf::from(value));
+                path = omp_core::worktree_owners::unquote_git_path(value).map(PathBuf::from);
             } else if let Some(value) = line.strip_prefix("HEAD ") {
                 head = Some(value.to_owned());
             } else if let Some(value) = line.strip_prefix("branch refs/heads/") {
@@ -422,27 +593,41 @@ pub fn list_worktrees(workspace: &str) -> Result<Vec<WorktreeInfo>, String> {
         }
         let worktree_path =
             path.ok_or_else(|| format!("git worktree list 返回缺少路径：{record:?}"))?;
-        let status_args = ["status", "--porcelain"];
-        let status = git(&worktree_path, &status_args)?;
-        if !status.status.success() {
-            return Err(format!(
-                "git status 失败：{}",
-                String::from_utf8_lossy(&status.stderr).trim()
-            ));
-        }
+        // 目录已删除的 prunable 工作树没有可查的 status，不能因此让整张列表失败。
+        let dirty = if worktree_path.exists() {
+            let status_args = ["status", "--porcelain"];
+            let status = git(&worktree_path, &status_args)?;
+            if !status.status.success() {
+                if prunable {
+                    false
+                } else {
+                    return Err(format!(
+                        "git status 失败：{}",
+                        String::from_utf8_lossy(&status.stderr).trim()
+                    ));
+                }
+            } else {
+                !status.stdout.is_empty()
+            }
+        } else {
+            false
+        };
+        let managed = is_managed_worktree_path(&worktree_path);
         worktrees.push(WorktreeInfo {
             path: worktree_path,
             head: head.unwrap_or_default(),
-            dirty: !status.stdout.is_empty(),
+            dirty,
             is_main: false,
             branch,
             locked,
             prunable,
+            managed,
             session_count: None,
         });
     }
     if let Some(main) = worktrees.first_mut() {
         main.is_main = true;
+        main.managed = false;
     }
     Ok(worktrees)
 }
@@ -452,45 +637,42 @@ pub fn remove_worktree(
     path: &Path,
     conditions: WorktreeRemovalConditions,
 ) -> Result<(), String> {
-    if conditions.dirty {
-        return Err("工作树有未提交修改，拒绝删除".into());
-    }
     if conditions.locked {
         return Err("工作树已锁定，拒绝删除".into());
     }
-    if conditions.has_sessions {
-        return Err("工作树仍有会话，请先关闭或移除会话".into());
+    if !is_managed_worktree_path(path) {
+        return Err(format!(
+            "只能移除 ~/.omp/wt 下的工作树，拒绝删除：{}",
+            path.display()
+        ));
     }
     let root = repo_root(&canonical_workspace(workspace)?)?;
-    let target = path
-        .canonicalize()
-        .map_err(|error| format!("工作树目录不可用（{}）：{error}", path.display()))?;
-    let worktrees = list_worktrees(&root.to_string_lossy())?;
+    let worktrees = list_worktrees(&plain_path(&root))?;
     let selected = worktrees
         .iter()
-        .find(|worktree| worktree.path.canonicalize().ok().as_ref() == Some(&target))
-        .ok_or_else(|| "路径不是该仓库的工作树，拒绝删除".to_owned())?;
+        .find(|worktree| same_path(&worktree.path, path))
+        .ok_or_else(|| "路径不是该仓库的工作树，拒绝删除".to_owned())?
+        .clone();
     if selected.is_main {
         return Err("不能删除主检出工作树".into());
     }
     if selected.locked {
         return Err("工作树已锁定，拒绝删除".into());
     }
-    // `git worktree remove` protects dirty worktrees; check explicitly so the
-    // caller gets a stable safety error rather than Git's force-only advice.
-    let status_args = ["status", "--porcelain"];
-    let status = git(&target, &status_args)?;
-    if !status.status.success() {
+    if !selected.managed {
         return Err(format!(
-            "git status 失败：{}",
-            String::from_utf8_lossy(&status.stderr).trim()
+            "只能移除 ~/.omp/wt 下的工作树，拒绝删除：{}",
+            selected.path.display()
         ));
     }
-    if !status.stdout.is_empty() {
-        return Err("工作树有未提交修改，拒绝删除".into());
-    }
-    let target_arg = target.to_string_lossy().into_owned();
-    let args = ["worktree", "remove", &target_arg];
+    // Tauri 侧确认框明确提示「未提交改动会丢失」：脏工作树走 --force 移除，分支保留。
+    let force = selected.dirty || conditions.dirty;
+    let target_arg = plain_path(&selected.path);
+    let args: Vec<&str> = if force {
+        vec!["worktree", "remove", "--force", &target_arg]
+    } else {
+        vec!["worktree", "remove", &target_arg]
+    };
     let output = git(&root, &args)?;
     text(&output, &args)?;
     Ok(())
@@ -654,6 +836,10 @@ mod tests {
         }
     }
 
+    fn norm(path: &Path) -> String {
+        omp_core::worktree_owners::normalize_owner_path(&path.to_string_lossy())
+    }
+
     #[test]
     fn current_reuses_checkout_without_switching_branch() {
         let temp = tempfile::tempdir().unwrap();
@@ -661,9 +847,10 @@ mod tests {
         let (_repo_temp, repo) = repo();
         let reused =
             create_worktree(repo.to_str().unwrap(), "main", WorktreeMode::Current).unwrap();
-        assert_eq!(Path::new(&reused.workspace), repo.canonicalize().unwrap());
+        assert_eq!(norm(Path::new(&reused.workspace)), norm(&repo));
         assert_eq!(reused.branch, "main");
         assert_eq!(reused.source_cwd, reused.workspace);
+        assert!(!reused.workspace.starts_with(r"\\?\"));
         assert!(create_worktree(repo.to_str().unwrap(), "other", WorktreeMode::Current).is_err());
         assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
     }
@@ -685,21 +872,17 @@ mod tests {
         let created =
             create_worktree(repo.to_str().unwrap(), "feature/one", WorktreeMode::New).unwrap();
         assert_eq!(created.branch, "feature/one");
-        assert_eq!(Path::new(&created.source_cwd), repo.canonicalize().unwrap());
+        assert_eq!(norm(Path::new(&created.source_cwd)), norm(&repo));
         assert_eq!(
-            Path::new(&existing.workspace),
-            temp.path()
-                .join("home/.omp/wt/feature/existing")
-                .canonicalize()
-                .unwrap()
+            norm(Path::new(&existing.workspace)),
+            norm(&temp.path().join("home/.omp/wt/feature/existing"))
         );
         assert_eq!(
-            Path::new(&created.workspace),
-            temp.path()
-                .join("home/.omp/wt/feature/one")
-                .canonicalize()
-                .unwrap()
+            norm(Path::new(&created.workspace)),
+            norm(&temp.path().join("home/.omp/wt/feature/one"))
         );
+        assert!(!created.workspace.starts_with(r"\\?\"));
+        assert!(!created.source_cwd.starts_with(r"\\?\"));
         for creation in [&existing, &created] {
             assert_eq!(
                 std::fs::read_to_string(Path::new(&creation.workspace).join("README")).unwrap(),
@@ -723,6 +906,63 @@ mod tests {
         )
         .unwrap_err()
         .contains("分支已存在"));
+    }
+
+    #[test]
+    fn isolated_default_creates_wt_timestamp_branch_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let _env = isolated_env(&home);
+        let (_repo_temp, repo) = repo();
+        let created = create_worktree(repo.to_str().unwrap(), "", WorktreeMode::NewDefault).unwrap();
+        assert!(created.branch.starts_with("wt/"), "{}", created.branch);
+        assert_ne!(norm(Path::new(&created.workspace)), norm(&repo));
+        assert!(norm(Path::new(&created.workspace))
+            .starts_with(&norm(&home.join(".omp/wt"))));
+        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
+        assert_eq!(
+            current_branch(Path::new(&created.workspace))
+                .unwrap()
+                .as_deref(),
+            Some(created.branch.as_str())
+        );
+        let worktrees = list_worktrees(repo.to_str().unwrap()).unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(worktrees[1].managed);
+    }
+
+    #[test]
+    fn existing_mode_reuses_worktree_that_already_checks_out_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let _env = isolated_env(&home);
+        let (_repo_temp, repo) = repo();
+        let created =
+            create_worktree(repo.to_str().unwrap(), "feature/reuse", WorktreeMode::New).unwrap();
+        let created_path = PathBuf::from(&created.workspace);
+        for _ in 0..2 {
+            let reused = create_worktree(
+                repo.to_str().unwrap(),
+                "feature/reuse",
+                WorktreeMode::Existing,
+            )
+            .unwrap();
+            assert_eq!(reused.branch, "feature/reuse");
+            assert_eq!(norm(Path::new(&reused.workspace)), norm(&created_path));
+            assert_eq!(norm(Path::new(&reused.source_cwd)), norm(&repo));
+        }
+        assert_eq!(list_worktrees(repo.to_str().unwrap()).unwrap().len(), 2);
+        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
+        assert_eq!(
+            current_branch(&created_path).unwrap().as_deref(),
+            Some("feature/reuse")
+        );
+        assert_eq!(
+            std::fs::read_to_string(created_path.join("README")).unwrap(),
+            "hello"
+        );
     }
 
     #[test]
@@ -795,13 +1035,15 @@ mod tests {
         let (_repo_temp, repo) = repo();
         let created =
             create_worktree(repo.to_str().unwrap(), "feature/remove", WorktreeMode::New).unwrap();
-        let path = Path::new(&created.workspace).canonicalize().unwrap();
+        let path = PathBuf::from(&created.workspace);
         let worktrees = list_worktrees(repo.to_str().unwrap()).unwrap();
         assert_eq!(worktrees.len(), 2);
         assert!(worktrees[0].is_main);
+        assert!(!worktrees[0].managed);
         assert_eq!(worktrees[0].branch.as_deref(), Some("main"));
-        assert_eq!(worktrees[1].path.canonicalize().unwrap(), path);
+        assert_eq!(norm(&worktrees[1].path), norm(&path));
         assert_eq!(worktrees[1].branch.as_deref(), Some("feature/remove"));
+        assert!(worktrees[1].managed);
         assert!(!worktrees[0].dirty);
         assert!(!worktrees[1].dirty);
         assert!(!worktrees[0].locked);
@@ -810,27 +1052,21 @@ mod tests {
         assert!(!worktrees[1].prunable);
         assert_eq!(worktrees[0].session_count, None);
         assert_eq!(worktrees[1].session_count, None);
-        for conditions in [
-            WorktreeRemovalConditions {
-                dirty: true,
-                ..Default::default()
-            },
+        assert!(remove_worktree(
+            repo.to_str().unwrap(),
+            &path,
             WorktreeRemovalConditions {
                 locked: true,
                 ..Default::default()
-            },
-            WorktreeRemovalConditions {
-                has_sessions: true,
-                ..Default::default()
-            },
-        ] {
-            assert!(remove_worktree(repo.to_str().unwrap(), &path, conditions).is_err());
-            assert!(path.exists());
-        }
+            }
+        )
+        .unwrap_err()
+        .contains("已锁定"));
+        assert!(path.exists());
         assert!(
             remove_worktree(repo.to_str().unwrap(), &repo, Default::default())
                 .unwrap_err()
-                .contains("不能删除主检出")
+                .contains("~/.omp/wt")
         );
         git(
             &repo,
@@ -845,17 +1081,154 @@ mod tests {
                 .contains("已锁定")
         );
         git(&repo, &["worktree", "unlock", &created.workspace]).unwrap();
+        // 脏工作树按 Tauri 确认框语义强制移除（未提交改动丢失，分支保留）。
         std::fs::write(path.join("README"), "dirty").unwrap();
         assert!(list_worktrees(repo.to_str().unwrap()).unwrap()[1].dirty);
-        assert!(
-            remove_worktree(repo.to_str().unwrap(), &path, Default::default())
-                .unwrap_err()
-                .contains("未提交修改")
-        );
-        git(&path, &["checkout", "--", "README"]).unwrap();
-        remove_worktree(repo.to_str().unwrap(), &path, Default::default()).unwrap();
+        remove_worktree(
+            repo.to_str().unwrap(),
+            &path,
+            WorktreeRemovalConditions {
+                dirty: true,
+                has_sessions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert!(!path.exists());
         assert_eq!(list_worktrees(repo.to_str().unwrap()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn remove_worktree_rejects_unmanaged_checkouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let _env = isolated_env(&home);
+        let (_repo_temp, repo) = repo();
+        let external = temp.path().join("external-wt");
+        let output = git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feature/external",
+                external.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(output.status.success());
+        let worktrees = list_worktrees(repo.to_str().unwrap()).unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(!worktrees[1].managed);
+        let error = remove_worktree(repo.to_str().unwrap(), &external, Default::default())
+            .unwrap_err();
+        assert!(error.contains("~/.omp/wt"), "{error}");
+        assert!(external.exists());
+        assert_eq!(list_worktrees(repo.to_str().unwrap()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn inspect_git_reports_occupied_branches_and_default_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let _env = isolated_env(&home);
+        let (_repo_temp, repo) = repo();
+        git(&repo, &["branch", "feature/taken"]).unwrap();
+        create_worktree(
+            repo.to_str().unwrap(),
+            "feature/taken",
+            WorktreeMode::Existing,
+        )
+        .unwrap();
+        let inspection = inspect_git(repo.to_str().unwrap());
+        assert!(inspection.is_repo);
+        assert_eq!(inspection.occupied_branches, vec!["feature/taken"]);
+        let branches = inspection.branches;
+        let current = branches
+            .iter()
+            .find(|branch| branch.current)
+            .map(|branch| branch.name.clone());
+        assert_eq!(
+            resolve_new_session_branch(
+                &branches,
+                current.as_deref(),
+                "feature/taken",
+                &inspection.occupied_branches
+            )
+            .as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            resolve_new_session_branch(&branches, current.as_deref(), "", &[])
+                .as_deref(),
+            Some("main")
+        );
+        let stored = resolve_new_session_branch(&branches, current.as_deref(), "feature/taken", &[]);
+        assert_eq!(stored.as_deref(), Some("feature/taken"));
+    }
+
+    #[test]
+    fn resolve_new_session_branch_priority_matches_tauri() {
+        let branches = vec![
+            GitBranch {
+                name: "feature/x".into(),
+                current: true,
+            },
+            GitBranch {
+                name: "main".into(),
+                current: false,
+            },
+            GitBranch {
+                name: "master".into(),
+                current: false,
+            },
+        ];
+        assert_eq!(
+            resolve_new_session_branch(&branches, Some("feature/x"), "main", &[]).as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            resolve_new_session_branch(&branches, Some("feature/x"), "", &[]).as_deref(),
+            Some("master")
+        );
+        let no_master = vec![
+            GitBranch {
+                name: "feature/x".into(),
+                current: true,
+            },
+            GitBranch {
+                name: "main".into(),
+                current: false,
+            },
+        ];
+        assert_eq!(
+            resolve_new_session_branch(&no_master, Some("feature/x"), "", &[]).as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            resolve_new_session_branch(&no_master, Some("feature/x"), "gone", &[]).as_deref(),
+            Some("main")
+        );
+        let only_current = vec![GitBranch {
+            name: "dev".into(),
+            current: true,
+        }];
+        assert_eq!(
+            resolve_new_session_branch(&only_current, Some("dev"), "", &[]).as_deref(),
+            Some("dev")
+        );
+        assert_eq!(
+            resolve_new_session_branch(&[], Some("dev"), "", &[]).as_deref(),
+            Some("dev")
+        );
+        assert_eq!(resolve_new_session_branch(&[], None, "", &[]), None);
+        let occupied = vec!["main".to_string(), "master".to_string()];
+        assert_eq!(
+            resolve_new_session_branch(&branches, Some("feature/x"), "", &occupied).as_deref(),
+            Some("feature/x")
+        );
     }
 
     #[test]
@@ -900,6 +1273,7 @@ mod tests {
             sanitize_branch_name("分支名：\"Fix/Sidebar\""),
             "fix/sidebar"
         );
+        assert_eq!(sanitize_branch_name("fix ui polish"), "fix");
         assert_eq!(sanitize_branch_name("中文描述"), "");
         assert_eq!(sanitize_branch_name("HEAD"), "");
         let taken = vec!["fix/ui".into(), "fix/ui-2".into()];

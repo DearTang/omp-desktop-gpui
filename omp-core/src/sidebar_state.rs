@@ -45,6 +45,39 @@ fn default_project_type() -> String {
     "dev".to_string()
 }
 
+impl ProjectMeta {
+    /// 业务类型；空串回落默认值 `dev`（兼容旧数据与手写 JSON）。
+    pub fn business_type(&self) -> &str {
+        let kind = self.r#type.trim();
+        if kind.is_empty() {
+            "dev"
+        } else {
+            kind
+        }
+    }
+
+    /// 标签列表（去空、去重、保序）。
+    pub fn normalized_tags(&self) -> Vec<String> {
+        normalize_settings_list(self.tags.as_deref().unwrap_or(&[]))
+    }
+
+    /// 附加目录列表（去空、去重、保序）。
+    pub fn normalized_extra_dirs(&self) -> Vec<String> {
+        normalize_settings_list(self.extra_dirs.as_deref().unwrap_or(&[]))
+    }
+}
+
+fn normalize_settings_list(items: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !result.iter().any(|seen| seen == trimmed) {
+            result.push(trimmed.to_owned());
+        }
+    }
+    result
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchivedSession {
@@ -123,6 +156,9 @@ pub struct ProjectsState {
     pub auto_archive_days: u32,
     #[serde(default = "default_true")]
     pub only_desktop_sessions: bool,
+    /// 项目改地址后的「旧路径 → 新路径」账本；会话文件里的 cwd 不改，读取出口统一换算。
+    #[serde(default)]
+    pub workspace_aliases: std::collections::HashMap<String, String>,
 }
 
 impl Default for ProjectsState {
@@ -147,6 +183,7 @@ impl Default for ProjectsState {
             auto_archive_enabled: false,
             auto_archive_days: default_auto_archive_days(),
             only_desktop_sessions: default_true(),
+            workspace_aliases: Default::default(),
         }
     }
 }
@@ -180,8 +217,24 @@ fn projects_data(text: &str, path: &Path) -> Result<Value, String> {
 }
 
 impl ProjectsState {
+    /// 沿别名链取终点（带环保护）；空串原样返回。
+    pub fn resolve_workspace_path(&self, path: &str) -> String {
+        let mut current = path.trim();
+        if current.is_empty() {
+            return String::new();
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(next) = self.workspace_aliases.get(current) {
+            if !visited.insert(current.to_string()) {
+                break;
+            }
+            current = next.trim();
+        }
+        current.to_string()
+    }
+
     pub fn projects_path(dirs: &AppDirs) -> Result<std::path::PathBuf, String> {
-        Ok(dirs.omp_dir()?.join(".ompdesktop/state/projects.json"))
+        crate::app_state::domain_path(dirs, "projects")
     }
 
     /// 兼容直接 data 与 `{schemaVersion:1,data:<state>}`；损坏文件必须报错，不能回默认值后覆盖。
@@ -229,6 +282,106 @@ impl ProjectsState {
             })
         }
     }
+}
+
+/// 远程项目的键前缀：`remote:<hostId>:<workspace>`。
+pub const REMOTE_PROJECT_PREFIX: &str = "remote:";
+
+/// 与 Tauri 版一致的远程路径形态校验：`~`、`~/...` 或绝对路径 `/...`。
+pub fn is_remote_path_like(path: &str) -> bool {
+    let trimmed = path.trim();
+    trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with('/')
+}
+
+pub fn remote_project_key(host_id: &str, workspace: &str) -> String {
+    format!("{REMOTE_PROJECT_PREFIX}{host_id}:{workspace}")
+}
+
+/// 登记一个远程项目；已登记时返回 `(key, true)` 且不覆盖既有元数据。
+pub fn add_remote_project(
+    dirs: &AppDirs,
+    host_id: &str,
+    workspace: &str,
+    backend: &str,
+    name: &str,
+) -> Result<(String, bool), String> {
+    let host_id = host_id.trim();
+    let workspace = workspace.trim();
+    if host_id.is_empty() {
+        return Err("远程主机不能为空".into());
+    }
+    if !is_remote_path_like(workspace) {
+        return Err("远程路径必须以 / 或 ~/ 开头".into());
+    }
+    let key = remote_project_key(host_id, workspace);
+    let mut state = ProjectsState::load(dirs)?;
+    if state.projects.contains_key(&key) {
+        return Ok((key, true));
+    }
+    let backend = if backend.trim().is_empty() {
+        "omp"
+    } else {
+        backend.trim()
+    };
+    let name = name.trim();
+    state.projects.insert(
+        key.clone(),
+        ProjectMeta {
+            path: key.clone(),
+            name: (!name.is_empty()).then(|| name.to_string()),
+            remote: Some(RemoteProjectRef {
+                host_id: host_id.to_string(),
+                backend: backend.to_string(),
+            }),
+            ..Default::default()
+        },
+    );
+    if !state.project_order.contains(&key) {
+        state.project_order.push(key.clone());
+    }
+    state.save(dirs)?;
+    Ok((key, false))
+}
+
+/// 写入项目的专家团绑定名单；空名单等同于清空绑定。
+pub fn set_expert_agent_names(
+    dirs: &AppDirs,
+    path: &str,
+    names: Option<Vec<String>>,
+) -> Result<(), String> {
+    let mut state = ProjectsState::load(dirs)?;
+    let meta = state
+        .projects
+        .get_mut(path)
+        .ok_or_else(|| format!("项目未登记：{path}"))?;
+    meta.expert_agent_names = names.filter(|list| !list.is_empty());
+    let cleared = meta.expert_agent_names.is_none();
+    state.save(dirs)?;
+    if cleared {
+        // merge_known 保留缺失的已知键：清空绑定必须显式移除字段，否则旧值会被合并回来。
+        let file = ProjectsState::projects_path(dirs)?;
+        let wrapped = fs::read_to_string(&file)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .map(|value| value.get("data").is_some() && value.get("schemaVersion").is_some())
+            .unwrap_or(false);
+        let remove = |data: &mut Value| -> Result<(), String> {
+            if let Some(meta) = data
+                .get_mut("projects")
+                .and_then(|projects| projects.get_mut(path))
+                .and_then(Value::as_object_mut)
+            {
+                meta.remove("expertAgentNames");
+            }
+            Ok(())
+        };
+        if wrapped {
+            app_state::update_data(dirs, "projects", remove)?;
+        } else {
+            app_state::update_direct_json(dirs, &file, remove)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -336,6 +489,45 @@ mod tests {
     }
 
     #[test]
+    fn project_settings_persist_and_legacy_meta_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        assert!(app_state::initialize(&dirs));
+        let path = ProjectsState::projects_path(&dirs).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"schemaVersion":1,"data":{"projects":{"F:/old":{"path":"F:/old","futureProject":9}}}}"#,
+        )
+        .unwrap();
+        let mut state = ProjectsState::load(&dirs).unwrap();
+        let legacy = state.projects.get("F:/old").unwrap();
+        assert_eq!(legacy.business_type(), "dev");
+        assert!(legacy.normalized_tags().is_empty());
+        assert!(legacy.normalized_extra_dirs().is_empty());
+        let meta = state.projects.get_mut("F:/old").unwrap();
+        meta.name = Some("旧项目".into());
+        meta.r#type = "design".into();
+        meta.type_chosen = Some(true);
+        meta.tags = Some(vec!["重要".into(), " 重要 ".into(), "".into()]);
+        meta.extra_dirs = Some(vec!["F:/shared".into(), " ".into()]);
+        state.save(&dirs).unwrap();
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stored = &raw["data"]["projects"]["F:/old"];
+        assert_eq!(stored["futureProject"], 9);
+        assert_eq!(stored["name"], "旧项目");
+        assert_eq!(stored["type"], "design");
+        assert_eq!(stored["typeChosen"], true);
+        assert_eq!(stored["tags"], serde_json::json!(["重要", " 重要 ", ""]));
+        assert_eq!(stored["extraDirs"], serde_json::json!(["F:/shared", " "]));
+        let reloaded = ProjectsState::load(&dirs).unwrap();
+        let meta = reloaded.projects.get("F:/old").unwrap();
+        assert_eq!(meta.business_type(), "design");
+        assert_eq!(meta.normalized_tags(), vec!["重要".to_string()]);
+        assert_eq!(meta.normalized_extra_dirs(), vec!["F:/shared".to_string()]);
+    }
+
+    #[test]
     fn save_preserves_top_wrapper_project_and_archived_unknown_fields() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = dirs(temp.path());
@@ -387,5 +579,94 @@ mod tests {
         assert!(raw["data"]["projects"]["F:/demo"]
             .get("archivedAt")
             .is_none());
+    }
+
+    #[test]
+    fn save_persists_removed_map_keys_projects_and_cleared_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        assert!(app_state::initialize(&dirs));
+        let path = ProjectsState::projects_path(&dirs).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"{"schemaVersion":1,"data":{"pinnedSessions":{"a":true,"b":true},"pinnedProjects":{"F:/a":true,"F:/b":true},"projects":{"F:/a":{"path":"F:/a","name":"甲","futureA":1},"F:/b":{"path":"F:/b"}}}}"#,
+        )
+        .unwrap();
+        let mut state = ProjectsState::load(&dirs).unwrap();
+        state.pinned_sessions.remove("a");
+        state.pinned_projects.remove("F:/a");
+        state.projects.remove("F:/b");
+        state.projects.get_mut("F:/a").unwrap().name = None;
+        state.save(&dirs).unwrap();
+        let raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(raw["data"]["pinnedSessions"].get("a").is_none());
+        assert_eq!(raw["data"]["pinnedSessions"]["b"], true);
+        assert!(raw["data"]["pinnedProjects"].get("F:/a").is_none());
+        assert_eq!(raw["data"]["pinnedProjects"]["F:/b"], true);
+        assert!(raw["data"]["projects"].get("F:/b").is_none());
+        assert!(raw["data"]["projects"]["F:/a"].get("name").is_none());
+        assert_eq!(raw["data"]["projects"]["F:/a"]["futureA"], 1);
+        let reloaded = ProjectsState::load(&dirs).unwrap();
+        assert!(!reloaded.pinned_sessions.contains_key("a"));
+        assert!(!reloaded.pinned_projects.contains_key("F:/a"));
+        assert!(!reloaded.projects.contains_key("F:/b"));
+        assert_eq!(reloaded.projects["F:/a"].name, None);
+    }
+
+    #[test]
+    fn remote_project_registration_is_idempotent_and_validated() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        assert!(app_state::initialize(&dirs));
+        assert!(add_remote_project(&dirs, "h1", "relative/path", "omp", "").is_err());
+        assert!(add_remote_project(&dirs, " ", "/srv/app", "omp", "").is_err());
+        let (key, existed) = add_remote_project(&dirs, "h1", "/srv/app", "", "演示").unwrap();
+        assert_eq!(key, "remote:h1:/srv/app");
+        assert!(!existed);
+        let state = ProjectsState::load(&dirs).unwrap();
+        let meta = &state.projects[&key];
+        assert_eq!(meta.remote.as_ref().unwrap().host_id, "h1");
+        assert_eq!(meta.remote.as_ref().unwrap().backend, "omp");
+        assert_eq!(meta.name.as_deref(), Some("演示"));
+        assert!(state.project_order.contains(&key));
+        let (again, existed) = add_remote_project(&dirs, "h1", "/srv/app", "hermes", "改名").unwrap();
+        assert_eq!(again, key);
+        assert!(existed);
+        assert_eq!(
+            ProjectsState::load(&dirs).unwrap().projects[&key].name.as_deref(),
+            Some("演示")
+        );
+        assert!(is_remote_path_like("~/work"));
+        assert!(is_remote_path_like("~"));
+        assert!(!is_remote_path_like("C:/work"));
+    }
+
+    #[test]
+    fn expert_agent_names_can_be_set_and_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        assert!(app_state::initialize(&dirs));
+        let mut state = ProjectsState::default();
+        state.projects.insert(
+            "F:/demo".into(),
+            ProjectMeta {
+                path: "F:/demo".into(),
+                ..Default::default()
+            },
+        );
+        state.save(&dirs).unwrap();
+        set_expert_agent_names(&dirs, "F:/demo", Some(vec!["team-a-lead".into()])).unwrap();
+        assert_eq!(
+            ProjectsState::load(&dirs).unwrap().projects["F:/demo"]
+                .expert_agent_names
+                .as_deref(),
+            Some(&["team-a-lead".to_string()][..])
+        );
+        set_expert_agent_names(&dirs, "F:/demo", Some(vec![])).unwrap();
+        assert!(ProjectsState::load(&dirs).unwrap().projects["F:/demo"]
+            .expert_agent_names
+            .is_none());
+        assert!(set_expert_agent_names(&dirs, "F:/missing", None).is_err());
     }
 }

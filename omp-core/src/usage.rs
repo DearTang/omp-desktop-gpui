@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use chrono::{DateTime, Local, TimeZone};
+use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::host::AppDirs;
@@ -83,6 +83,104 @@ pub struct UsageStats {
     /// 数据覆盖的日期边界（无数据时为空串）
     pub first_date: String,
     pub last_date: String,
+}
+
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageModelSummary {
+    pub model: String,
+    pub provider: String,
+    pub total: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+    pub messages: u64,
+}
+
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDaySummary {
+    pub date: String,
+    pub total: u64,
+    pub cost: f64,
+}
+
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSummary {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub total: u64,
+    pub cost: f64,
+    pub messages: u64,
+    pub session_count: usize,
+    pub first_date: String,
+    pub last_date: String,
+    pub models: Vec<UsageModelSummary>,
+    pub days: Vec<UsageDaySummary>,
+}
+
+/// 把统计桶汇总为用量页需要的总量 / 模型 / 日期维度（确定性：模型与日期排序）。
+pub fn summarize_usage(stats: &UsageStats) -> UsageSummary {
+    let mut summary = UsageSummary {
+        session_count: stats.sessions.len(),
+        first_date: stats.first_date.clone(),
+        last_date: stats.last_date.clone(),
+        ..UsageSummary::default()
+    };
+    let mut models: BTreeMap<(String, String), UsageModelSummary> = BTreeMap::new();
+    let mut days: BTreeMap<String, UsageDaySummary> = BTreeMap::new();
+    for bucket in &stats.buckets {
+        summary.input = summary.input.saturating_add(bucket.input);
+        summary.output = summary.output.saturating_add(bucket.output);
+        summary.cache_read = summary.cache_read.saturating_add(bucket.cache_read);
+        summary.cache_write = summary.cache_write.saturating_add(bucket.cache_write);
+        summary.reasoning = summary.reasoning.saturating_add(bucket.reasoning);
+        summary.total = summary.total.saturating_add(bucket.total);
+        summary.cost += bucket.cost;
+        summary.messages = summary.messages.saturating_add(bucket.messages);
+        let model = models
+            .entry((bucket.model.clone(), bucket.provider.clone()))
+            .or_insert_with(|| UsageModelSummary {
+                model: bucket.model.clone(),
+                provider: bucket.provider.clone(),
+                ..UsageModelSummary::default()
+            });
+        model.total = model.total.saturating_add(bucket.total);
+        model.input = model.input.saturating_add(bucket.input);
+        model.output = model.output.saturating_add(bucket.output);
+        model.cache_read = model.cache_read.saturating_add(bucket.cache_read);
+        model.cache_write = model.cache_write.saturating_add(bucket.cache_write);
+        model.cost += bucket.cost;
+        model.messages = model.messages.saturating_add(bucket.messages);
+        let day = days
+            .entry(bucket.date.clone())
+            .or_insert_with(|| UsageDaySummary {
+                date: bucket.date.clone(),
+                ..UsageDaySummary::default()
+            });
+        day.total = day.total.saturating_add(bucket.total);
+        day.cost += bucket.cost;
+    }
+    summary.models = models.into_values().collect();
+    summary.models.sort_by(|left, right| {
+        right
+            .total
+            .cmp(&left.total)
+            .then_with(|| left.model.cmp(&right.model))
+            .then_with(|| left.provider.cmp(&right.provider))
+    });
+    summary.days = days.into_values().collect();
+    summary
+}
+
+pub fn get_usage_summary(dirs: &AppDirs) -> Result<UsageSummary, String> {
+    Ok(summarize_usage(&get_usage_stats(dirs)?))
 }
 
 /* ---------- JSONL 行结构（宽容解析：字段缺失即默认值） ---------- */
@@ -547,47 +645,19 @@ fn parse_session(path: &Path) -> SessionAgg {
         if envelope.message.role != "assistant" {
             continue;
         }
-        let Some(usage) = envelope.message.usage else {
+        let Some(usage) = envelope.message.usage.as_ref() else {
             continue;
         };
-        let tokens = usage.total();
-        if tokens == 0 {
+        if usage.total() == 0 {
             continue;
         }
-        let at = envelope
-            .message
-            .timestamp
-            .or_else(|| parse_iso_ms(&envelope.timestamp));
-        let date = at.map(local_date).unwrap_or_default();
-        let model = if envelope.message.model.is_empty() {
-            "unknown".to_string()
-        } else {
-            envelope.message.model
-        };
-        let provider = if envelope.message.provider.is_empty() {
-            "unknown".to_string()
-        } else {
-            envelope.message.provider
-        };
+        let (at, mut bucket) = usage_row(&envelope, usage);
+        bucket.project = header.cwd.clone();
         // 只留原始行：聚合留给 `scan` 的合并阶段做（跨文件去重只能按行判定）。
         agg.rows.push(UsageRow {
             id: envelope.id,
             at,
-            bucket: UsageBucket {
-                date,
-                model,
-                provider,
-                project: header.cwd.clone(),
-                input: usage.input,
-                output: usage.output,
-                cache_read: usage.cache_read,
-                cache_write: usage.cache_write,
-                reasoning: usage.reasoning,
-                total: tokens,
-                cost: usage.cost.as_ref().map_or(0.0, |cost| cost.total),
-                messages: 1,
-                archived: false,
-            },
+            bucket,
         });
     }
     agg.session_id = if header.id.is_empty() {
@@ -600,6 +670,39 @@ fn parse_session(path: &Path) -> SessionAgg {
     };
     agg.project = header.cwd;
     agg
+}
+
+/// 一条带 `usage` 的 assistant 行 → 时间与桶（项目由调用方填）。
+fn usage_row(envelope: &MessageEnvelope, usage: &UsageNumbers) -> (Option<i64>, UsageBucket) {
+    let at = envelope
+        .message
+        .timestamp
+        .or_else(|| parse_iso_ms(&envelope.timestamp));
+    let name = |value: &str| {
+        if value.is_empty() {
+            "unknown".to_string()
+        } else {
+            value.to_string()
+        }
+    };
+    (
+        at,
+        UsageBucket {
+            date: at.map(local_date).unwrap_or_default(),
+            model: name(&envelope.message.model),
+            provider: name(&envelope.message.provider),
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            reasoning: usage.reasoning,
+            total: usage.total(),
+            cost: usage.cost.as_ref().map_or(0.0, |cost| cost.total),
+            messages: 1,
+            archived: false,
+            ..UsageBucket::default()
+        },
+    )
 }
 
 /// 待扫描的会话文件：顶层是父会话，父会话同名目录里的是子智能体转录。
@@ -811,6 +914,410 @@ fn get_usage_stats_impl(dirs: &AppDirs) -> Result<UsageStats, String> {
     })
 }
 
+/// 区间内一组桶的累计用量。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub reasoning: u64,
+    pub total: u64,
+    pub cost: f64,
+    pub messages: u64,
+}
+
+impl UsageTokens {
+    pub fn add(&mut self, bucket: &UsageBucket) {
+        self.input = self.input.saturating_add(bucket.input);
+        self.output = self.output.saturating_add(bucket.output);
+        self.cache_read = self.cache_read.saturating_add(bucket.cache_read);
+        self.cache_write = self.cache_write.saturating_add(bucket.cache_write);
+        self.reasoning = self.reasoning.saturating_add(bucket.reasoning);
+        self.total = self.total.saturating_add(bucket.total);
+        self.cost += bucket.cost;
+        self.messages = self.messages.saturating_add(bucket.messages);
+    }
+
+    /// 缓存命中率 = 读缓存 / (读缓存 + 未命中输入)；没有输入时为 None。
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let denom = self.cache_read + self.input;
+        (denom > 0).then(|| self.cache_read as f64 / denom as f64)
+    }
+}
+
+/// 单会话账本：只读这一份会话文件累计的用量（上下文面板「本会话」口径）。
+///
+/// 引擎的 `get_session_stats` 在压缩后会缩水，而 provider 照常计费，所以「本会话」的
+/// 总量、命中率、用时都看文件账本。用时是各轮「末次回答 − 提问」之和，不含两轮
+/// 之间人想问题的时间；文件里没有时间戳时为 0。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionLedger {
+    pub tokens: UsageTokens,
+    pub elapsed_ms: i64,
+    /// (模型, 用量)，按 total 降序、同名按字典序。
+    pub by_model: Vec<(String, UsageTokens)>,
+}
+
+/// 一轮的用时：起止都有才计时，倒退的时钟按 0 算。
+fn turn_ms(start: Option<i64>, end: Option<i64>) -> i64 {
+    match (start, end) {
+        (Some(start), Some(end)) => (end - start).max(0),
+        _ => 0,
+    }
+}
+
+/// 读一份会话文件的账本；文件打不开时为空账本。
+pub fn session_ledger(path: &Path) -> SessionLedger {
+    let mut ledger = SessionLedger::default();
+    let Ok(file) = File::open(path) else {
+        return ledger;
+    };
+    let mut by_model: HashMap<String, UsageTokens> = HashMap::new();
+    let (mut turn_start, mut last_answer) = (None::<i64>, None::<i64>);
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        // 只有带 usage 的回答行与提问行需要解析，其余行先做廉价子串过滤
+        if !line.contains("\"usage\"") && !line.contains("\"role\":\"user\"") {
+            continue;
+        }
+        let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(&line) else {
+            continue;
+        };
+        if envelope.message.role == "user" {
+            ledger.elapsed_ms += turn_ms(turn_start, last_answer);
+            (turn_start, last_answer) = (envelope.message.timestamp, None);
+            continue;
+        }
+        if envelope.message.role != "assistant" {
+            continue;
+        }
+        let Some(usage) = envelope.message.usage.as_ref() else {
+            continue;
+        };
+        if usage.total() == 0 {
+            continue;
+        }
+        let (at, bucket) = usage_row(&envelope, usage);
+        last_answer = at.or(last_answer);
+        ledger.tokens.add(&bucket);
+        by_model.entry(bucket.model.clone()).or_default().add(&bucket);
+    }
+    ledger.elapsed_ms += turn_ms(turn_start, last_answer);
+    ledger.by_model = by_model.into_iter().collect();
+    ledger.by_model.sort_by(|a, b| {
+        b.1.total
+            .cmp(&a.1.total)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ledger
+}
+
+/// 透视行：某一维度取值的用量与占比。
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsagePivotRow {
+    pub key: String,
+    pub label: String,
+    pub hint: String,
+    pub tokens: UsageTokens,
+    /// 占总量百分比（0..=100）
+    pub percent: f64,
+    /// 含已删除会话的用量
+    pub archived: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageDimension {
+    Model,
+    ModelProvider,
+    Provider,
+    Project,
+}
+
+/// 折叠行（「其他」）的 key，视图据此识别。
+pub const USAGE_OTHER_KEY: &str = "__other__";
+
+fn parse_date(value: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
+}
+
+/// `from` 为空串表示无下界。
+pub fn filter_by_range<'a>(
+    buckets: &'a [UsageBucket],
+    from: &str,
+    to: &str,
+) -> Vec<&'a UsageBucket> {
+    buckets
+        .iter()
+        .filter(|bucket| from.is_empty() || bucket.date.as_str() >= from)
+        .filter(|bucket| bucket.date.as_str() <= to)
+        .collect()
+}
+
+/// 最近 `days` 天（含今天）；`days == 0` 表示无下界。
+pub fn quick_range(days: u32, today: chrono::NaiveDate) -> (String, String) {
+    let from = if days <= 1 {
+        today
+    } else {
+        today - chrono::Duration::days(days as i64 - 1)
+    };
+    (if days == 0 { String::new() } else { from.to_string() }, today.to_string())
+}
+
+/// `[from, to]` 内每一天的日期键；区间非法时为空。
+pub fn day_keys(from: &str, to: &str) -> Vec<String> {
+    let (Some(from), Some(to)) = (parse_date(from), parse_date(to)) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::with_capacity((to - from).num_days().clamp(0, 4000) as usize + 1);
+    let mut cursor = from;
+    while cursor <= to {
+        keys.push(cursor.to_string());
+        cursor += chrono::Duration::days(1);
+    }
+    keys
+}
+
+fn label_or(value: &str, unknown: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        unknown.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 按维度透视，按总量降序。
+pub fn pivot(buckets: &[&UsageBucket], dim: UsageDimension, unknown: &str) -> Vec<UsagePivotRow> {
+    let mut groups: BTreeMap<String, UsagePivotRow> = BTreeMap::new();
+    for bucket in buckets {
+        let (key, label, hint) = match dim {
+            UsageDimension::Model => {
+                (bucket.model.clone(), label_or(&bucket.model, unknown), String::new())
+            }
+            UsageDimension::ModelProvider => (
+                format!("{}\u{1}{}", bucket.model, bucket.provider),
+                label_or(&bucket.model, unknown),
+                bucket.provider.trim().to_string(),
+            ),
+            UsageDimension::Provider => {
+                (bucket.provider.clone(), label_or(&bucket.provider, unknown), String::new())
+            }
+            UsageDimension::Project => (
+                bucket.project.clone(),
+                label_or(&project_label(&bucket.project), unknown),
+                bucket.project.trim().to_string(),
+            ),
+        };
+        let row = groups.entry(key.clone()).or_insert_with(|| UsagePivotRow {
+            key,
+            label,
+            hint,
+            tokens: UsageTokens::default(),
+            percent: 0.0,
+            archived: false,
+        });
+        row.tokens.add(bucket);
+        row.archived |= bucket.archived;
+    }
+    let mut rows: Vec<UsagePivotRow> = groups.into_values().collect();
+    finish_pivot(&mut rows);
+    sort_pivot(&mut rows);
+    rows
+}
+
+fn sort_pivot(rows: &mut [UsagePivotRow]) {
+    rows.sort_by(|a, b| b.tokens.total.cmp(&a.tokens.total).then_with(|| a.key.cmp(&b.key)));
+}
+
+fn finish_pivot(rows: &mut [UsagePivotRow]) {
+    let grand: u64 = rows.iter().map(|row| row.tokens.total).sum();
+    for row in rows.iter_mut() {
+        row.percent = if grand == 0 {
+            0.0
+        } else {
+            row.tokens.total as f64 / grand as f64 * 100.0
+        };
+    }
+}
+
+/// 超过 `limit` 行时把尾部折成一行「其他」。
+pub fn fold_pivot_rows(
+    mut rows: Vec<UsagePivotRow>,
+    limit: usize,
+    other_label: &str,
+) -> Vec<UsagePivotRow> {
+    if rows.len() <= limit {
+        return rows;
+    }
+    let mut other = UsagePivotRow {
+        key: USAGE_OTHER_KEY.to_string(),
+        label: other_label.to_string(),
+        hint: String::new(),
+        tokens: UsageTokens::default(),
+        percent: 0.0,
+        archived: false,
+    };
+    for row in rows.drain(limit..) {
+        other.tokens.total += row.tokens.total;
+        other.tokens.input += row.tokens.input;
+        other.tokens.output += row.tokens.output;
+        other.tokens.cache_read += row.tokens.cache_read;
+        other.tokens.cache_write += row.tokens.cache_write;
+        other.tokens.reasoning += row.tokens.reasoning;
+        other.tokens.cost += row.tokens.cost;
+        other.tokens.messages += row.tokens.messages;
+        other.archived |= row.archived;
+    }
+    rows.push(other);
+    finish_pivot(&mut rows);
+    rows
+}
+
+/// 每个 `dates` 元素对应的当日总量。
+pub fn daily_totals(buckets: &[&UsageBucket], dates: &[String]) -> Vec<u64> {
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(dates.len());
+    for (position, date) in dates.iter().enumerate() {
+        index.insert(date.as_str(), position);
+    }
+    let mut totals = vec![0u64; dates.len()];
+    for bucket in buckets {
+        if let Some(position) = index.get(bucket.date.as_str()) {
+            totals[*position] += bucket.total;
+        }
+    }
+    totals
+}
+
+/// 按模型拆的每日序列：区间内总量前 `limit` 的模型各一条，其余并入 `USAGE_OTHER_KEY`。
+pub fn daily_model_series(
+    buckets: &[&UsageBucket],
+    dates: &[String],
+    limit: usize,
+) -> Vec<(String, Vec<u64>)> {
+    let mut rank: BTreeMap<String, u64> = BTreeMap::new();
+    for bucket in buckets {
+        *rank.entry(bucket.model.clone()).or_default() += bucket.total;
+    }
+    let mut ranked: Vec<(String, u64)> = rank.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    let top: HashSet<&str> = ranked.iter().take(limit).map(|(model, _)| model.as_str()).collect();
+    let mut keys: Vec<String> = ranked
+        .iter()
+        .take(limit)
+        .map(|(model, _)| model.clone())
+        .collect();
+    if ranked.len() > limit {
+        keys.push(USAGE_OTHER_KEY.to_string());
+    }
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(keys.len());
+    for (position, key) in keys.iter().enumerate() {
+        index.insert(key.as_str(), position);
+    }
+    let mut series = vec![vec![0u64; dates.len()]; keys.len()];
+    let date_index: HashMap<&str, usize> =
+        dates.iter().enumerate().map(|(position, date)| (date.as_str(), position)).collect();
+    for bucket in buckets {
+        let Some(date) = date_index.get(bucket.date.as_str()) else {
+            continue;
+        };
+        let key = if top.contains(bucket.model.as_str()) {
+            bucket.model.as_str()
+        } else {
+            USAGE_OTHER_KEY
+        };
+        if let Some(row) = index.get(key) {
+            series[*row][*date] += bucket.total;
+        }
+    }
+    keys.into_iter().zip(series).collect()
+}
+
+/// 单日用量峰值。
+pub fn peak_day_total(buckets: &[&UsageBucket]) -> u64 {
+    let mut days: BTreeMap<&str, u64> = BTreeMap::new();
+    for bucket in buckets {
+        *days.entry(bucket.date.as_str()).or_default() += bucket.total;
+    }
+    days.into_values().max().unwrap_or(0)
+}
+
+/// 有用量的日期（去重）→（当前连续天数, 最长连续天数）；当前连续以今天或昨天为结尾。
+pub fn streaks_of(dates: &[String], today: chrono::NaiveDate) -> (usize, usize) {
+    let mut days: Vec<chrono::NaiveDate> = dates.iter().filter_map(|date| parse_date(date)).collect();
+    days.sort_unstable();
+    days.dedup();
+    let mut current = 0;
+    let mut longest = 0;
+    let mut run = 0;
+    let mut previous: Option<chrono::NaiveDate> = None;
+    for day in days {
+        run = if previous == Some(day - chrono::Duration::days(1)) { run + 1 } else { 1 };
+        longest = longest.max(run);
+        previous = Some(day);
+        let tail = today == day || today - chrono::Duration::days(1) == day;
+        if tail {
+            current = run;
+        }
+    }
+    (current, longest)
+}
+
+/// 项目目录名（路径末段）。
+pub fn project_label(project: &str) -> String {
+    project
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 模型 id 最后一个 `/` 之后的部分。
+pub fn model_short_name(model: &str) -> String {
+    let trimmed = model.trim();
+    match trimmed.rsplit_once('/') {
+        Some((_, short)) if !short.is_empty() => short.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// 热力图可选年份：首个有数据年份到今年（至少今年）。
+pub fn usage_years(first_date: &str, today: chrono::NaiveDate) -> Vec<i32> {
+    let from = parse_date(first_date).map_or(today.year(), |date| date.year());
+    (from.min(today.year())..=today.year()).collect()
+}
+
+/// 周一起算的整年网格列数（两端补齐整周）。
+pub fn week_columns(start: &str, end: &str) -> usize {
+    let (Some(start), Some(end)) = (parse_date(start), parse_date(end)) else {
+        return 0;
+    };
+    if end < start {
+        return 0;
+    }
+    let monday = |date: chrono::NaiveDate| date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64);
+    let days = (monday(end) - monday(start)).num_days() + 1;
+    ((days + 6) / 7) as usize
+}
+
+/// 费用文案：无费用显示 `—`，不足 1 美元保留 4 位小数。
+pub fn cost_text(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        "—".to_string()
+    } else if cost < 1.0 {
+        format!("${cost:.4}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
 /// 扫描全部会话文件；调用方应放到后台线程，避免阻塞 UI。
 
 #[cfg(test)]
@@ -862,6 +1369,64 @@ mod tests {
     }
 
     #[test]
+    fn summarize_usage_aggregates_models_and_days() {
+        let stats = UsageStats {
+            buckets: vec![
+                UsageBucket {
+                    date: "2026-09-17".into(),
+                    model: "glm-5.1".into(),
+                    provider: "zhipu".into(),
+                    input: 10,
+                    output: 20,
+                    total: 30,
+                    cost: 0.5,
+                    messages: 2,
+                    ..Default::default()
+                },
+                UsageBucket {
+                    date: "2026-09-17".into(),
+                    model: "claude-opus-4".into(),
+                    provider: "anthropic".into(),
+                    input: 100,
+                    output: 50,
+                    total: 150,
+                    cost: 1.5,
+                    messages: 1,
+                    ..Default::default()
+                },
+                UsageBucket {
+                    date: "2026-09-18".into(),
+                    model: "glm-5.1".into(),
+                    provider: "zhipu".into(),
+                    input: 5,
+                    output: 5,
+                    total: 10,
+                    cost: 0.25,
+                    messages: 1,
+                    ..Default::default()
+                },
+            ],
+            sessions: vec![UsageSession::default(), UsageSession::default()],
+            first_date: "2026-09-17".into(),
+            last_date: "2026-09-18".into(),
+        };
+        let summary = summarize_usage(&stats);
+        assert_eq!(summary.total, 190);
+        assert_eq!(summary.messages, 4);
+        assert_eq!(summary.session_count, 2);
+        assert_eq!(summary.models.len(), 2);
+        assert_eq!(summary.models[0].model, "claude-opus-4");
+        assert_eq!(summary.models[0].total, 150);
+        assert_eq!(summary.models[1].model, "glm-5.1");
+        assert_eq!(summary.models[1].total, 40);
+        assert_eq!(summary.days.len(), 2);
+        assert_eq!(summary.days[0].date, "2026-09-17");
+        assert_eq!(summary.days[0].total, 180);
+        assert_eq!(summary.days[1].total, 10);
+        assert!((summary.cost - 2.25).abs() < 1e-9);
+    }
+
+    #[test]
     fn 总量优先取_totaltokens_缺失时求和() {
         let summed = UsageNumbers {
             input: 10,
@@ -879,6 +1444,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(explicit.total(), 999);
+    }
+
+    #[test]
+    fn 单会话账本按轮累计用时并按模型分组() {
+        let dir = std::env::temp_dir().join(format!("ompdesktop-ledger-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("session.jsonl");
+        let row = |role: &str, model: &str, at: i64, usage: &str| {
+            format!(r#"{{"id":"{role}-{at}","message":{{"role":"{role}","model":"{model}","timestamp":{at}{usage}}}}}"#)
+        };
+        fs::write(
+            &path,
+            [
+                r#"{"type":"session","id":"s1","cwd":"/p"}"#.to_string(),
+                row("user", "", 1_000, ""),
+                row("assistant", "glm", 4_000, r#","usage":{"input":10,"output":5,"cacheRead":30,"totalTokens":45}"#),
+                row("assistant", "glm", 6_000, r#","usage":{"input":1,"output":1,"totalTokens":2}"#),
+                // 两轮之间人想问题的 94 秒不算用时
+                row("user", "", 100_000, ""),
+                row("assistant", "kimi", 103_000, r#","usage":{"input":5,"output":5,"totalTokens":10}"#),
+                r#"{"type":"title","title":"x"}"#.to_string(),
+            ]
+            .join("\n"),
+        )
+        .expect("写会话文件");
+        let ledger = session_ledger(&path);
+        assert_eq!(ledger.tokens.total, 57);
+        assert_eq!(ledger.tokens.messages, 3);
+        assert_eq!(ledger.tokens.cache_hit_rate(), Some(30.0 / 46.0));
+        assert_eq!(ledger.elapsed_ms, 8_000);
+        let models: Vec<(&str, u64)> = ledger
+            .by_model
+            .iter()
+            .map(|(model, tokens)| (model.as_str(), tokens.total))
+            .collect();
+        assert_eq!(models, [("glm", 47), ("kimi", 10)]);
+        assert_eq!(session_ledger(&dir.join("missing.jsonl")), SessionLedger::default());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1298,5 +1902,109 @@ mod tests {
         restore_usage_archive_root();
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_file(&archive_path);
+    }
+}
+
+#[cfg(test)]
+mod calc_tests {
+    use super::*;
+
+    fn bucket(date: &str, model: &str, provider: &str, project: &str, total: u64) -> UsageBucket {
+        UsageBucket {
+            date: date.to_string(),
+            model: model.to_string(),
+            provider: provider.to_string(),
+            project: project.to_string(),
+            total,
+            ..UsageBucket::default()
+        }
+    }
+
+    #[test]
+    fn 区间过滤与快捷区间() {
+        let buckets = vec![
+            bucket("2026-01-01", "a", "p", "/x", 1),
+            bucket("2026-01-05", "a", "p", "/x", 2),
+            bucket("2026-01-09", "a", "p", "/x", 4),
+        ];
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 9).unwrap();
+        let (from, to) = quick_range(7, today);
+        assert_eq!((from.as_str(), to.as_str()), ("2026-01-03", "2026-01-09"));
+        let scoped = filter_by_range(&buckets, &from, &to);
+        assert_eq!(scoped.iter().map(|b| b.total).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(filter_by_range(&buckets, "", "2026-01-05").len(), 2);
+        assert_eq!(quick_range(0, today).0, "");
+        assert_eq!(quick_range(1, today), ("2026-01-09".into(), "2026-01-09".into()));
+        assert_eq!(day_keys("2026-01-08", "2026-01-09").len(), 2);
+        assert!(day_keys("2026-01-09", "2026-01-08").is_empty());
+        assert_eq!(day_keys("bad", "2026-01-08").len(), 0);
+    }
+
+    #[test]
+    fn 透视降序占比与折叠() {
+        let buckets = vec![
+            bucket("2026-01-01", "a", "p", "F:\\proj", 5),
+            bucket("2026-01-01", "b", "q", "F:\\proj", 3),
+            bucket("2026-01-02", "a", "p", "F:\\proj", 2),
+            bucket("2026-01-02", "", "", "", 0),
+        ];
+        let scoped = filter_by_range(&buckets, "", "2026-12-31");
+        let models = pivot(&scoped, UsageDimension::Model, "未知模型");
+        assert_eq!(models.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(), ["a", "b", "未知模型"]);
+        assert_eq!((models[0].tokens.total, models[0].percent), (7, 70.0));
+        let providers = pivot(&scoped, UsageDimension::Provider, "未知供应商");
+        assert_eq!(providers[0].label, "p");
+        let projects = pivot(&scoped, UsageDimension::Project, "未知项目");
+        assert_eq!(projects[0].label, "proj");
+        assert_eq!(projects[0].hint, "F:\\proj");
+        let folded = fold_pivot_rows(models, 2, "其他");
+        assert_eq!(folded.len(), 3);
+        assert_eq!((folded[2].key.as_str(), folded[2].tokens.total), (USAGE_OTHER_KEY, 0));
+        let split = pivot(&scoped, UsageDimension::ModelProvider, "?");
+        assert_eq!((split[0].label.as_str(), split[0].hint.as_str()), ("a", "p"));
+        assert_eq!(split.iter().map(|row| row.tokens.total).collect::<Vec<_>>(), [7, 3, 0]);
+    }
+
+    #[test]
+    fn 每日序列与峰值连续天数() {
+        let dates = day_keys("2026-01-01", "2026-01-05");
+        let buckets = vec![
+            bucket("2026-01-01", "a", "p", "/x", 1),
+            bucket("2026-01-02", "b", "p", "/x", 2),
+            bucket("2026-01-02", "c", "p", "/x", 3),
+            bucket("2026-01-04", "a", "p", "/x", 4),
+        ];
+        let scoped = filter_by_range(&buckets, "2026-01-01", "2026-01-05");
+        assert_eq!(daily_totals(&scoped, &dates), [1, 5, 0, 4, 0]);
+        assert_eq!(peak_day_total(&scoped), 5);
+        let series = daily_model_series(&scoped, &dates, 2);
+        assert_eq!(series.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["a", "c", USAGE_OTHER_KEY]);
+        assert_eq!(series[2].1, [0, 2, 0, 0, 0]);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 1, 4).unwrap();
+        assert_eq!(streaks_of(&["2026-01-01".into(), "2026-01-02".into(), "2026-01-04".into()], today), (1, 2));
+        assert_eq!(streaks_of(&["2026-01-03".into()], today), (1, 1));
+        assert_eq!(streaks_of(&["2026-01-02".into()], today), (0, 1));
+    }
+
+    #[test]
+    fn 命中率年份列数与文案() {
+        let mut tokens = UsageTokens::default();
+        tokens.cache_read = 3;
+        tokens.input = 1;
+        assert_eq!(tokens.cache_hit_rate(), Some(0.75));
+        assert_eq!(UsageTokens::default().cache_hit_rate(), None);
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 3, 1).unwrap();
+        assert_eq!(usage_years("2024-05-01", today), [2024, 2025, 2026]);
+        assert_eq!(usage_years("", today), [2026]);
+        assert_eq!(usage_years("2030-01-01", today), [2026]);
+        assert_eq!(week_columns("2026-01-01", "2026-12-31"), 53);
+        assert_eq!(week_columns("2027-01-01", "2027-12-31"), 53);
+        assert_eq!(week_columns("2026-01-01", "2026-01-04"), 1);
+        assert_eq!(week_columns("2026-01-05", "2026-01-01"), 0);
+        assert_eq!(cost_text(0.0), "—");
+        assert_eq!(cost_text(0.5), "$0.5000");
+        assert_eq!(cost_text(12.345), "$12.35");
+        assert_eq!(project_label("C:\\work\\app\\"), "app");
+        assert_eq!(model_short_name("zhipu/glm-5.1"), "glm-5.1");
     }
 }

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- viewport-fit=cover + safe-area：iPhone 刘海/底部横条，否则输入框会被遮。
+         不禁用缩放（WCAG 1.4.4）：iOS 聚焦时自动放大整页的问题，改由 ios-input-zoom.scss
+         抬高输入控件的字号下限来解决 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#111114" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>OMP 远程控制</title>
+    <!-- 与桌面壳同一份品牌资产：构建产物根下的 favicon.svg（由 vite.mobile.config.ts
+         的 appMarkPlugin 从 public/favicon.svg 原样发出）。手机端构建关了 publicDir，
+         不显式发这个文件的话 /favicon.svg 会落到 relay 的 SPA 兜底上，
+         侧栏顶排的应用标识与浏览器标签图标都会裂 -->
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

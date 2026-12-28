@@ -34,7 +34,7 @@ impl Render for SessionInfoBar {
         let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
         let workbench = self.workbench.clone();
         let view = cx.entity();
-        let (session, persona, running) = {
+        let (session, persona, running, display_title) = {
             let wb = self.workbench.read(cx);
             let session = wb.active_session().cloned();
             let running = wb
@@ -51,7 +51,12 @@ impl Render for SessionInfoBar {
                     .map(|(_, name)| name)
                     .unwrap_or_else(|| if id.is_empty() { "默认".into() } else { id })
             };
-            (session, persona, running)
+            // 显示名走内存覆盖：自动命名 / 手动改名的结果不会被目录扫描冲掉。
+            let display_title = session
+                .as_ref()
+                .map(|session| wb.session_display_title(session))
+                .unwrap_or_default();
+            (session, persona, running, display_title)
         };
         let Some(session) = session else {
             return div().into_any_element();
@@ -62,18 +67,18 @@ impl Render for SessionInfoBar {
             window.use_keyed_state("session-info-name", cx, |window, cx| {
                 gpui_component::input::InputState::new(window, cx)
             });
-        if !editing && name_input.read(cx).value() != session.title {
+        if !editing && name_input.read(cx).value() != display_title {
             name_input.update(cx, |input, cx| {
-                input.set_value(session.title.clone(), window, cx)
+                input.set_value(display_title.clone(), window, cx)
             });
         }
         let name_read = name_input.clone();
         let id = session.id.clone();
         let cwd = session.cwd.clone();
-        let title = if session.title.is_empty() {
+        let title = if display_title.is_empty() {
             "未命名会话".to_string()
         } else {
-            session.title.clone()
+            display_title
         };
         let mut bar = div()
             .id("session-info-bar")
@@ -90,11 +95,21 @@ impl Render for SessionInfoBar {
             .text_xs()
             .child(
                 div()
+                    .text_color(p.text_tertiary)
+                    .child("会话详情"),
+            )
+            .child(
+                div()
                     .min_w_0()
                     .max_w(px(240.0))
                     .truncate()
                     .text_color(p.text_primary)
                     .child(title.clone()),
+            )
+            .child(
+                div()
+                    .text_color(p.text_tertiary)
+                    .child(format!("ID：{}", id)),
             )
             .child(div().text_color(p.text_tertiary).child(format!(
                 "{}{}",
@@ -117,7 +132,7 @@ impl Render for SessionInfoBar {
                     )
                     .child(
                         my_gpui_kit::MyIconButton::new("session-info-persona-tip", "InfoFilled")
-                            .size(px(12.0))
+                            .size(px(crate::ui_metrics::icon::BUTTON))
                             .accessibility_label("人格说明")
                             .tooltip(
                                 "人格在会话启动时注入系统提示词，会话内不可更改；要换请新建会话。",
@@ -131,7 +146,24 @@ impl Render for SessionInfoBar {
                     .text_color(p.text_tertiary)
                     .child(cwd.clone()),
             )
-            .child(div().flex_1());
+            .child(div().flex_1())
+            .child(
+                my_gpui_kit::MyButton::new("session-info-collapse")
+                    .label("收起")
+                    .ghost()
+                    .small()
+                    .on_click({
+                        let weak = weak.clone();
+                        let id = id.clone();
+                        move |_, cx| {
+                            weak.update(cx, |wb, cx| {
+                                wb.session_ui
+                                    .mutate(&id, |state| state.info_open = false);
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
         bar = bar
             .child(
                 my_gpui_kit::MyButton::new("session-info-copy-id")
@@ -174,12 +206,13 @@ impl Render for SessionInfoBar {
                             let name = name_read.read(cx).value().to_string();
                             view.update(cx, |this, cx| {
                                 this.editing = false;
-                                this.workbench.read(cx).actor.send(
-                                    crate::session_actor::Command::Rename {
-                                        task_id: id.clone(),
-                                        name,
-                                    },
-                                );
+                                // 走 workbench.rename：手动改名也要进内存覆盖，
+                                // 否则目录扫描会把名字冲回「未命名会话」。
+                                let workbench = this.workbench.clone();
+                                workbench.update(cx, |wb, cx| {
+                                    wb.rename(id.clone(), name);
+                                    cx.notify();
+                                });
                                 cx.notify();
                             });
                         }

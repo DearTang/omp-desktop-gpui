@@ -116,9 +116,10 @@ impl SidebarModel {
             .map(|session| session.cwd.clone())
             .collect();
         if let Ok(mut owners) = omp_core::worktree_owners::WorktreeOwners::load(dirs) {
-            if owners.resolve(dirs, &paths).is_ok() {
-                self.worktree_owners = owners;
+            if let Err(error) = owners.resolve(dirs, &paths) {
+                log::warn!("解析 worktree 归属失败：{error}");
             }
+            self.worktree_owners = owners;
         }
     }
 
@@ -134,9 +135,24 @@ impl SidebarModel {
             .projects
             .keys()
             .filter(|path| {
-                !path_archived(&self.state, path) && !self.state.projects[*path].remote.is_some()
+                !path_archived(&self.state, path)
+                    && !self.state.projects[*path].remote.is_some()
+                    && !self.worktree_owners.is_worktree_workspace(path)
             })
             .cloned()
+            .collect();
+        // 已登记项目的原始形态：worktree 归属路径来自 git（正斜杠）或选择框（反斜杠），
+        // 同一目录可能两种写法，分组键对齐到登记表里的那一份，免得侧栏多出一个分组。
+        let registered_by_norm: HashMap<String, String> = self
+            .state
+            .projects
+            .keys()
+            .map(|path| {
+                (
+                    omp_core::worktree_owners::normalize_owner_path(path),
+                    path.clone(),
+                )
+            })
             .collect();
         // 同一 cwd 只查一次 worktree 归属：lookup 每次都要归一化全部账本键，
         // 上千条会话逐条查会在每次渲染里烧掉几百毫秒。
@@ -147,10 +163,18 @@ impl SidebarModel {
                 .or_insert_with(|| self.owner_path(&session.cwd));
         }
         let owner_of = |cwd: &str| -> String {
-            owner_memo
+            let owner = owner_memo
                 .get(cwd)
                 .cloned()
-                .unwrap_or_else(|| cwd.to_string())
+                .unwrap_or_else(|| cwd.to_string());
+            if owner != cwd {
+                if let Some(original) = registered_by_norm
+                    .get(&omp_core::worktree_owners::normalize_owner_path(&owner))
+                {
+                    return original.clone();
+                }
+            }
+            owner
         };
         let tasks_by_path: BTreeMap<String, Vec<SessionMeta>> =
             self.filtered()
@@ -161,43 +185,25 @@ impl SidebarModel {
                         .push((*session).clone());
                     map
                 });
-        let mut groups: Vec<ProjectGroup> = order_projects(
-            &tasks_by_path
-                .iter()
-                .map(|(cwd, tasks)| ProjectGroup {
-                    cwd: cwd.clone(),
-                    project: self.project_name(cwd),
-                    project_type: project_type(&self.state, cwd),
-                    tags: self
-                        .state
-                        .projects
-                        .get(cwd)
-                        .and_then(|meta| meta.tags.clone())
-                        .unwrap_or_default(),
-                    pinned: self.state.pinned_projects.contains_key(cwd),
-                    fresh: false,
-                    remote: false,
-                    tasks: tasks.clone(),
-                })
-                .collect::<Vec<_>>(),
-            &self.state.project_order,
-            Unlisted::First,
-        )
-        .into_owned();
-        if self.state.pinned_projects.values().any(|value| *value) {
-            let mut pinned = Vec::new();
-            let mut rest = Vec::new();
-            for group in groups.iter() {
-                if group.pinned {
-                    pinned.push(group.clone());
-                } else {
-                    rest.push(group.clone());
-                }
-            }
-            pinned.extend(rest);
-            groups = pinned;
-        }
-        let empty = merge_registered_projects(
+        let groups: Vec<ProjectGroup> = tasks_by_path
+            .iter()
+            .map(|(cwd, tasks)| ProjectGroup {
+                cwd: cwd.clone(),
+                project: self.project_name(cwd),
+                project_type: project_type(&self.state, cwd),
+                tags: self
+                    .state
+                    .projects
+                    .get(cwd)
+                    .and_then(|meta| meta.tags.clone())
+                    .unwrap_or_default(),
+                pinned: self.is_project_pinned(cwd),
+                fresh: false,
+                remote: false,
+                tasks: tasks.clone(),
+            })
+            .collect();
+        let merged = merge_registered_projects(
             &groups,
             &registered,
             |path| path_archived(&self.state, path),
@@ -211,7 +217,7 @@ impl SidebarModel {
                     .get(cwd)
                     .and_then(|meta| meta.tags.clone())
                     .unwrap_or_default(),
-                pinned: self.state.pinned_projects.contains_key(cwd),
+                pinned: self.is_project_pinned(cwd),
                 fresh: !self.sessions.iter().any(|session| {
                     !self.archived_ids.contains(&session.id)
                         && owner_of(&session.cwd).as_str() == cwd
@@ -221,8 +227,17 @@ impl SidebarModel {
                 tasks: Vec::new(),
             },
         );
-        groups =
-            order_projects(empty.as_ref(), &self.state.project_order, Unlisted::First).into_owned();
+        // 置顶项目段在前、非置顶段在后；段内仍按项目顺序表排，置顶的先后不改变
+        // 用户拖出来的相对顺序（对齐 Tauri 版 visibleGroups）。
+        let (pinned, rest): (Vec<ProjectGroup>, Vec<ProjectGroup>) = merged
+            .iter()
+            .cloned()
+            .partition(|group| group.pinned);
+        let mut groups =
+            order_projects(&pinned, &self.state.project_order, Unlisted::First).into_owned();
+        groups.extend(
+            order_projects(&rest, &self.state.project_order, Unlisted::First).into_owned(),
+        );
         for group in &mut groups {
             group.tasks.sort_by(|a, b| {
                 self.state
@@ -246,6 +261,14 @@ impl SidebarModel {
 
     pub fn project_name(&self, path: &str) -> String {
         project_name(&self.state, path)
+    }
+
+    pub fn is_project_pinned(&self, cwd: &str) -> bool {
+        self.state
+            .pinned_projects
+            .get(cwd)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn session_title(&self, session: &SessionMeta) -> String {
@@ -485,6 +508,55 @@ mod tests {
     }
 
     #[test]
+    fn worktree_sessions_group_under_registered_source_project() {
+        let mut state = ProjectsState::default();
+        state.projects.insert(
+            r"F:\work\repo".into(),
+            ProjectMeta {
+                path: r"F:\work\repo".into(),
+                r#type: "dev".into(),
+                name: Some("仓库".into()),
+                ..Default::default()
+            },
+        );
+        let mut model = SidebarModel::from_state(
+            state,
+            vec![session(
+                "wt-session",
+                r"C:\Users\x\.omp\wt\feature-one",
+                2.0,
+            )],
+        );
+        let mut entries = indexmap::IndexMap::new();
+        entries.insert(
+            r"C:\Users\x\.omp\wt\feature-one".to_string(),
+            "F:/work/repo".to_string(),
+        );
+        model.worktree_owners.hydrate(&entries);
+        let groups = model.groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].cwd, r"F:\work\repo");
+        assert_eq!(groups[0].project, "仓库");
+        assert_eq!(groups[0].tasks.len(), 1);
+        assert_eq!(groups[0].tasks[0].id, "wt-session");
+    }
+
+    #[test]
+    fn registered_worktree_paths_are_not_listed_as_projects() {
+        let mut state = ProjectsState::default();
+        state.projects.insert(
+            r"C:\Users\x\.omp\wt\feature-one".into(),
+            ProjectMeta {
+                path: r"C:\Users\x\.omp\wt\feature-one".into(),
+                r#type: "dev".into(),
+                ..Default::default()
+            },
+        );
+        let model = SidebarModel::from_state(state, vec![]);
+        assert!(model.groups().is_empty());
+    }
+
+    #[test]
     fn registered_project_without_sessions_is_visible() {
         let mut state = ProjectsState::default();
         state.projects.insert(
@@ -609,10 +681,113 @@ mod tests {
         model.pin_project(&dirs, "F:/demo").unwrap();
         assert!(model.state.pinned_sessions.contains_key("s"));
         assert!(model.state.pinned_projects.contains_key("F:/demo"));
+        let reloaded = ProjectsState::load(&dirs).unwrap();
+        assert!(reloaded.pinned_sessions.contains_key("s"));
+        assert!(reloaded.pinned_projects.contains_key("F:/demo"));
         model.pin_session(&dirs, "s").unwrap();
         model.pin_project(&dirs, "F:/demo").unwrap();
         assert!(!model.state.pinned_sessions.contains_key("s"));
         assert!(!model.state.pinned_projects.contains_key("F:/demo"));
+        let reloaded = ProjectsState::load(&dirs).unwrap();
+        assert!(!reloaded.pinned_sessions.contains_key("s"));
+        assert!(!reloaded.pinned_projects.contains_key("F:/demo"));
+    }
+
+    #[test]
+    fn pinned_projects_render_before_unpinned_keeping_project_order() {
+        let mut state = ProjectsState::default();
+        for path in ["F:/a", "F:/b", "F:/c"] {
+            state.projects.insert(
+                path.into(),
+                ProjectMeta {
+                    path: path.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        state.project_order = vec!["F:/a".into(), "F:/b".into(), "F:/c".into()];
+        state.pinned_projects.insert("F:/c".into(), true);
+        let model = SidebarModel::from_state(state, vec![]);
+        let order: Vec<String> = model
+            .groups()
+            .into_iter()
+            .map(|group| group.cwd)
+            .collect();
+        assert_eq!(order, vec!["F:/c", "F:/a", "F:/b"]);
+
+        let mut state = ProjectsState::default();
+        for path in ["F:/a", "F:/b", "F:/c"] {
+            state.projects.insert(
+                path.into(),
+                ProjectMeta {
+                    path: path.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        state.project_order = vec!["F:/a".into(), "F:/b".into(), "F:/c".into()];
+        state.pinned_projects.insert("F:/c".into(), true);
+        state.pinned_projects.insert("F:/a".into(), true);
+        let model = SidebarModel::from_state(state, vec![]);
+        let order: Vec<String> = model
+            .groups()
+            .into_iter()
+            .map(|group| group.cwd)
+            .collect();
+        assert_eq!(order, vec!["F:/a", "F:/c", "F:/b"]);
+    }
+
+    #[test]
+    fn pinned_sessions_render_first_within_group() {
+        let mut state = ProjectsState::default();
+        state.projects.insert(
+            "F:/p".into(),
+            ProjectMeta {
+                path: "F:/p".into(),
+                ..Default::default()
+            },
+        );
+        state.pinned_sessions.insert("old".into(), true);
+        let model = SidebarModel::from_state(
+            state,
+            vec![
+                session("new", "F:/p", 2.0),
+                session("old", "F:/p", 1.0),
+            ],
+        );
+        let groups = model.groups();
+        let tasks: Vec<String> = groups[0]
+            .tasks
+            .iter()
+            .map(|task| task.id.clone())
+            .collect();
+        assert_eq!(tasks, vec!["old", "new"]);
+    }
+
+    #[test]
+    fn collapsed_group_expand_persists_to_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "sidebar-collapse-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        assert!(omp_core::app_state::initialize(&dirs));
+        let mut model = SidebarModel::default();
+        model.toggle_group(&dirs, "F:/demo").unwrap();
+        assert!(ProjectsState::load(&dirs)
+            .unwrap()
+            .collapsed_groups
+            .get("F:/demo")
+            .copied()
+            .unwrap_or(false));
+        model.toggle_group(&dirs, "F:/demo").unwrap();
+        assert!(!ProjectsState::load(&dirs)
+            .unwrap()
+            .collapsed_groups
+            .contains_key("F:/demo"));
     }
 
     #[test]

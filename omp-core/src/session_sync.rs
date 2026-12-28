@@ -7,6 +7,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -21,6 +22,7 @@ use tokio_tungstenite::{
 };
 
 use crate::file_storage::atomic_write_credential;
+use crate::lock_util::lock;
 use crate::host::AppDirs;
 use crate::omp_bin;
 use crate::proxy;
@@ -247,6 +249,113 @@ fn load_config(dirs: &AppDirs) -> Result<SessionSyncConfig, String> {
     parsed.session_sync_key = parsed.session_sync_key.trim().to_string();
     parsed.enroll_id = parsed.enroll_id.trim().to_string();
     Ok(parsed)
+}
+
+/// 设置页「远程访问」的可编辑配置（凭据字段只返回本地面板，不外发）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RemoteAccessConfig {
+    pub relay_url: String,
+    pub secret: String,
+    pub enroll_id: String,
+    pub code_mode: String,
+    pub room_options: Value,
+    pub models_sync_enabled: bool,
+    pub models_sync_key: String,
+    pub models_sync_last: String,
+    pub session_sync_enabled: bool,
+    pub session_sync_key: String,
+    pub session_sync_auto: bool,
+}
+
+static REMOTE_ACCESS_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn load_remote_access(dirs: &AppDirs) -> Result<RemoteAccessConfig, String> {
+    let value = config(dirs)?;
+    let Some(object) = value.as_object() else {
+        return Ok(RemoteAccessConfig {
+            room_options: Value::Array(Vec::new()),
+            ..RemoteAccessConfig::default()
+        });
+    };
+    let mut out = RemoteAccessConfig {
+        room_options: Value::Array(Vec::new()),
+        ..RemoteAccessConfig::default()
+    };
+    let text = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    out.relay_url = text("relayUrl");
+    out.secret = text("secret");
+    out.enroll_id = text("enrollId");
+    out.code_mode = text("codeMode");
+    if let Some(options) = object.get("roomOptions") {
+        out.room_options = options.clone();
+    }
+    let flag = |key: &str| object.get(key).and_then(Value::as_bool).unwrap_or(false);
+    out.models_sync_enabled = flag("modelsSyncEnabled");
+    out.models_sync_key = text("modelsSyncKey");
+    out.models_sync_last = text("modelsSyncLast");
+    out.session_sync_enabled = flag("sessionSyncEnabled");
+    out.session_sync_key = text("sessionSyncKey");
+    out.session_sync_auto = flag("sessionSyncAuto");
+    Ok(out)
+}
+
+/// 合并写入远程访问配置；保留 `remote.json` 中其它功能拥有的未知键。
+pub fn save_remote_access(
+    dirs: &AppDirs,
+    config: &RemoteAccessConfig,
+) -> Result<RemoteAccessConfig, String> {
+    crate::app_state::require_writer(dirs)?;
+    let _guard = lock(&REMOTE_ACCESS_LOCK);
+    let path = dirs.data_file("remote.json");
+    let mut object = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map_err(|error| format!("解析远程配置失败：{error}"))?
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(format!("读取远程配置失败：{error}")),
+    };
+    let mut normalized = config.clone();
+    normalized.relay_url = normalized.relay_url.trim().to_string();
+    normalized.secret = normalized.secret.trim().to_string();
+    normalized.enroll_id = normalized.enroll_id.trim().to_string();
+    normalized.code_mode = normalized.code_mode.trim().to_string();
+    normalized.models_sync_key = normalized.models_sync_key.trim().to_string();
+    normalized.models_sync_last = normalized.models_sync_last.trim().to_string();
+    normalized.session_sync_key = normalized.session_sync_key.trim().to_string();
+    if normalized.room_options.is_null() {
+        normalized.room_options = Value::Array(Vec::new());
+    }
+    object.insert("relayUrl".into(), Value::String(normalized.relay_url.clone()));
+    object.insert("secret".into(), Value::String(normalized.secret.clone()));
+    object.insert("enrollId".into(), Value::String(normalized.enroll_id.clone()));
+    object.insert("codeMode".into(), Value::String(normalized.code_mode.clone()));
+    object.insert("roomOptions".into(), normalized.room_options.clone());
+    object.insert(
+        "modelsSyncEnabled".into(),
+        Value::Bool(normalized.models_sync_enabled),
+    );
+    object.insert("modelsSyncKey".into(), Value::String(normalized.models_sync_key.clone()));
+    object.insert("modelsSyncLast".into(), Value::String(normalized.models_sync_last.clone()));
+    object.insert(
+        "sessionSyncEnabled".into(),
+        Value::Bool(normalized.session_sync_enabled),
+    );
+    object.insert("sessionSyncKey".into(), Value::String(normalized.session_sync_key.clone()));
+    object.insert(
+        "sessionSyncAuto".into(),
+        Value::Bool(normalized.session_sync_auto),
+    );
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建数据目录失败：{error}"))?;
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(object))
+        .map_err(|error| format!("序列化远程配置失败：{error}"))?;
+    crate::file_storage::atomic_write_credential(&path, text.as_bytes())
+        .map_err(|error| format!("保存远程配置失败：{error}"))?;
+    Ok(normalized)
 }
 
 fn prerequisites(config: &SessionSyncConfig) -> Result<(), String> {
@@ -900,6 +1009,7 @@ fn save_issued_key(dirs: &AppDirs, issued: &str) -> Result<(), String> {
     if issued.trim().is_empty() {
         return Ok(());
     }
+    let _guard = lock(&REMOTE_ACCESS_LOCK);
     let path = dirs.data_file("remote.json");
     let mut value = match fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<Value>(&text)
@@ -1385,6 +1495,7 @@ mod tests {
             Some(temp.path().join("home")),
         );
         fs::create_dir_all(dirs.data_dir()).unwrap();
+        assert!(crate::app_state::initialize(&dirs));
         (temp, dirs)
     }
 
@@ -1420,6 +1531,31 @@ mod tests {
             ("manifest.json", manifest.as_bytes()),
             ("session.jsonl", journal.as_bytes()),
         ])
+    }
+
+    #[test]
+    fn remote_access_roundtrip_preserves_unknown_fields() {
+        let (_temp, dirs) = fixture();
+        let config = load_remote_access(&dirs).unwrap();
+        assert!(config.relay_url.is_empty());
+        assert_eq!(config.room_options, Value::Array(Vec::new()));
+        let mut next = config;
+        next.relay_url = "wss://relay.example/ws".into();
+        next.secret = "secret".into();
+        next.room_options = serde_json::json!([{"id":"room-1"}]);
+        next.session_sync_enabled = true;
+        next.session_sync_key = "key".into();
+        let saved = save_remote_access(&dirs, &next).unwrap();
+        assert_eq!(saved.relay_url, "wss://relay.example/ws");
+        let path = dirs.data_file("remote.json");
+        let mut object: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        object["unknown"] = serde_json::json!({"keep": true});
+        fs::write(&path, serde_json::to_string(&object).unwrap()).unwrap();
+        let loaded = load_remote_access(&dirs).unwrap();
+        assert_eq!(loaded, saved);
+        save_remote_access(&dirs, &loaded).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"unknown\""));
     }
 
     #[test]

@@ -1006,6 +1006,63 @@ fn wait_with_timeout(mut child: std::process::Child) -> Result<std::process::Out
     }
 }
 
+/* ---------- 模型目录落盘缓存 ---------- */
+
+/// `omp models --kind all --json` 实测要十几秒；缓存让首屏和模型下拉立刻有内容，
+/// 后台再跑一次实时目录覆盖。
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ModelsCacheFile {
+    #[serde(default)]
+    updated_at_ms: u64,
+    #[serde(default)]
+    models: Vec<ModelInfo>,
+}
+
+fn models_cache_path(dirs: &AppDirs) -> PathBuf {
+    dirs.data_dir().join("omp-models-cache.json")
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 读落盘模型目录：缺失、损坏或超过 24 小时返回 None。
+pub fn read_models_cache(dirs: &AppDirs) -> Option<Vec<ModelInfo>> {
+    let text = std::fs::read_to_string(models_cache_path(dirs)).ok()?;
+    let cache: ModelsCacheFile = serde_json::from_str(&text).ok()?;
+    if now_ms().saturating_sub(cache.updated_at_ms) > MODELS_CACHE_TTL.as_millis() as u64 {
+        return None;
+    }
+    if cache.models.is_empty() {
+        return None;
+    }
+    Some(cache.models)
+}
+
+/// 写回落盘模型目录；失败不影响本次结果。
+pub fn write_models_cache(dirs: &AppDirs, models: &[ModelInfo]) {
+    if models.is_empty() {
+        return;
+    }
+    let cache = ModelsCacheFile {
+        updated_at_ms: now_ms(),
+        models: models.to_vec(),
+    };
+    let Ok(text) = serde_json::to_string(&cache) else {
+        return;
+    };
+    let path = models_cache_path(dirs);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, text);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1377,5 +1434,61 @@ mod null_cli_fields_tests {
         assert_eq!(model.context_window, 0);
         assert_eq!(model.max_tokens, 0);
         assert!(!model.reasoning);
+    }
+}
+
+#[cfg(test)]
+mod models_cache_tests {
+    use super::*;
+
+    fn dirs() -> (tempfile::TempDir, AppDirs) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        (
+            temp,
+            AppDirs::new(
+                "test",
+                home.join("data"),
+                home.join("config"),
+                home.join("local"),
+                Some(home),
+            ),
+        )
+    }
+
+    #[test]
+    fn cache_roundtrips_and_skips_empty_or_missing() {
+        let (_temp, dirs) = dirs();
+        assert!(read_models_cache(&dirs).is_none());
+        write_models_cache(&dirs, &[]);
+        assert!(read_models_cache(&dirs).is_none(), "空列表不落盘");
+        let model: ModelInfo = serde_json::from_value(serde_json::json!({
+            "id": "demo",
+            "provider": "demo",
+            "name": "演示",
+            "selector": "demo/demo",
+            "kind": "chat"
+        }))
+        .unwrap();
+        write_models_cache(&dirs, &[model]);
+        let cached = read_models_cache(&dirs).expect("缓存可读");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].selector, "demo/demo");
+        assert_eq!(cached[0].name, "演示");
+    }
+
+    #[test]
+    fn stale_or_corrupt_cache_is_ignored() {
+        let (_temp, dirs) = dirs();
+        let path = models_cache_path(&dirs);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "not json").unwrap();
+        assert!(read_models_cache(&dirs).is_none());
+        fs::write(
+            &path,
+            r#"{"updated_at_ms":1,"models":[{"id":"old","provider":"p"}]}"#,
+        )
+        .unwrap();
+        assert!(read_models_cache(&dirs).is_none(), "超过 24 小时的缓存不采用");
     }
 }

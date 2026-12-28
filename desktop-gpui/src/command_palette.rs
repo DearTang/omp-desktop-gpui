@@ -12,7 +12,7 @@ use my_gpui_kit::component::{Sizable as _, Size};
 use my_gpui_kit::prelude::FluentBuilder as _;
 use my_gpui_kit::{
     div, px, AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Global,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render,
     Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     TestSupportExt as _, Window,
 };
@@ -102,6 +102,9 @@ pub struct CommandPalette {
     prompts: Vec<PromptEntry>,
     prompts_loading: bool,
     last_request: Option<Instant>,
+    /// `projects.json` 缓存：外层 `None` 表示尚未读取，`Some(None)` 表示上次读取失败。
+    /// 面板打开或项目列表变更事件到来时置空失效，避免每帧读盘。
+    projects_cache: Option<Option<omp_core::sidebar_state::ProjectsState>>,
     _sub: Subscription,
     _input_sub: Subscription,
 }
@@ -128,8 +131,20 @@ impl CommandPalette {
             &workbench,
             window,
             |this, _, event: &UiEvent, window, cx| {
-                if matches!(event, UiEvent::OpenCommandPalette) {
-                    cx.defer_in(window, |this, window, cx| this.open(window, cx));
+                match event {
+                    UiEvent::OpenCommandPalette => {
+                        cx.defer_in(window, |this, window, cx| this.open(window, cx));
+                    }
+                    UiEvent::ReloadSidebarProjects
+                    | UiEvent::SelectProject(_)
+                    | UiEvent::CreateProject
+                    | UiEvent::OpenRemoteProject => {
+                        this.projects_cache = None;
+                        if this.workbench.read(cx).palette_open {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
                 }
             },
         );
@@ -142,6 +157,7 @@ impl CommandPalette {
             prompts: Vec::new(),
             prompts_loading: false,
             last_request: None,
+            projects_cache: None,
             _sub: sub,
             _input_sub: input_sub,
         }
@@ -151,6 +167,7 @@ impl CommandPalette {
         self.scope = Scope::All;
         self.selected = 0;
         self.last_request = None;
+        self.projects_cache = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.scroll.scroll_to_item(0);
@@ -165,16 +182,8 @@ impl CommandPalette {
     }
 
     pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let composer = self.workbench.update(cx, |wb, cx| {
-            wb.palette_open = false;
-            cx.notify();
-            wb.composer.clone()
-        });
-        if let Some(composer) = composer {
-            let focus = composer.read(cx).focus_handle(cx);
-            window.focus(&focus, cx);
-        }
-        cx.notify();
+        self.workbench
+            .update(cx, |wb, cx| wb.close_command_palette(window, cx));
     }
 
     /// 历史问题在打开面板或切到全部/历史问题域时按需拉取，失败不记时间戳以便重试。
@@ -261,12 +270,21 @@ impl CommandPalette {
         ]
     }
 
-    fn rows(&self, cx: &Context<Self>) -> Vec<PaletteRow> {
+    fn rows(&mut self, cx: &Context<Self>) -> Vec<PaletteRow> {
+        if self.projects_cache.is_none() {
+            let dirs = self.workbench.read(cx).dirs.clone();
+            load_projects_cache(&mut self.projects_cache, &dirs);
+        }
+        let projects = self
+            .projects_cache
+            .as_ref()
+            .and_then(|loaded| loaded.as_ref());
         let wb = self.workbench.read(cx);
         let query = self.input.read(cx).value().to_lowercase();
-        let projects = omp_core::sidebar_state::ProjectsState::load(&wb.dirs).ok();
-        let project_of =
-            |path: &str| crate::workbench::project_display_name(projects.as_ref(), path);
+        let project_of = |path: &str| {
+            let home = wb.project_home(path);
+            crate::workbench::project_display_name(projects, &home)
+        };
         let mut rows = Vec::new();
         if matches!(self.scope, Scope::All | Scope::Actions) {
             for (id, icon, label, shortcut, event) in self.actions() {
@@ -394,30 +412,8 @@ impl CommandPalette {
                 timestamp,
             } => {
                 self.workbench.update(cx, |wb, cx| {
-                    wb.open_session_by_id(&session_id, cx);
-                    if let Some(id) = wb.active_id.clone() {
-                        if let Some(transcript) = wb.transcripts.get(&id) {
-                            let hit = transcript
-                                .messages
-                                .iter()
-                                .find(|message| {
-                                    message.role == "user"
-                                        && (message.created_at - timestamp).abs() <= 1000
-                                })
-                                .map(|message| message.id.clone());
-                            match hit {
-                                Some(message_id) => cx.emit(UiEvent::JumpToMessage(message_id)),
-                                None => my_gpui_kit::services::toast(
-                                    cx,
-                                    "未能在当前消息流里定位该提问",
-                                    my_gpui_kit::ToastOptions {
-                                        kind: Some(my_gpui_kit::FeedbackKind::Warning),
-                                        ..Default::default()
-                                    },
-                                ),
-                            }
-                        }
-                    }
+                    wb.request_prompt_jump(session_id, timestamp, cx);
+                    cx.notify();
                 });
             }
         }
@@ -441,6 +437,21 @@ fn session_title(title: &str) -> String {
         "未命名会话".to_string()
     } else {
         title.to_string()
+    }
+}
+
+/// IME 组合输入期间禁用面板快捷键（Enter/Esc/上下与 Ctrl+K/Ctrl+N）。
+fn palette_shortcut_enabled(is_composing: bool) -> bool {
+    !is_composing
+}
+
+/// 惰性读取项目列表并缓存；面板打开或项目变更时把缓存置 `None` 触发重读。
+fn load_projects_cache(
+    cache: &mut Option<Option<omp_core::sidebar_state::ProjectsState>>,
+    dirs: &omp_core::host::AppDirs,
+) {
+    if cache.is_none() {
+        *cache = Some(omp_core::sidebar_state::ProjectsState::load(dirs).ok());
     }
 }
 
@@ -542,7 +553,7 @@ impl Render for CommandPalette {
                     })
                     .child(
                         my_gpui_kit::MyIcon::new(row.icon)
-                            .size(px(16.0))
+                            .size(px(crate::ui_metrics::icon::ROW))
                             .color(p.text_secondary),
                     )
                     .child(
@@ -609,17 +620,30 @@ impl Render for CommandPalette {
             .px(px(12.0))
             .bg(my_gpui_kit::with_alpha(p.scrim, 0.55))
             .occlude()
-            .on_mouse_down(MouseButton::Left, {
-                let view = cx.entity();
-                move |_, window, cx| {
-                    view.update(cx, |this, cx| this.close(window, cx));
-                }
-            })
             .child(
                 div()
                     .id("command-palette-panel")
                     .test_support()
                     .key_context(CONTEXT)
+                    .on_key_down({
+                        let view = cx.entity();
+                        move |event: &my_gpui_kit::KeyDownEvent, window, cx| {
+                            let ctrl = event.keystroke.modifiers.control;
+                            let key = event.keystroke.key.as_str();
+                            if !(ctrl && matches!(key, "k" | "n")) {
+                                return;
+                            }
+                            // 面板打开时快捷键不穿透到工作台；IME 组合输入中不触发关闭。
+                            cx.stop_propagation();
+                            let composing = view.read(cx).input.read(cx).is_composing();
+                            if !palette_shortcut_enabled(composing) {
+                                return;
+                            }
+                            if key == "k" {
+                                view.update(cx, |this, cx| this.close(window, cx));
+                            }
+                        }
+                    })
                     .on_action({
                         let view = cx.entity();
                         move |_: &SelectUp, _, cx| {
@@ -657,11 +681,8 @@ impl Render for CommandPalette {
                         let view = cx.entity();
                         move |_: &Cancel, window, cx| {
                             cx.stop_propagation();
-                            view.update(cx, |this, cx| {
-                                if !this.input.read(cx).is_composing() {
-                                    this.close(window, cx);
-                                }
-                            });
+                            // Escape 始终关闭：输入法组合态也允许用户先退出面板。
+                            view.update(cx, |this, cx| this.close(window, cx));
                         }
                     })
                     .w(px(620.0))
@@ -672,7 +693,14 @@ impl Render for CommandPalette {
                     .bg(p.bg_elevated)
                     .overflow_hidden()
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down_out({
+                        let view = cx.entity();
+                        move |_, window, cx| {
+                            // 外点只负责关闭，不把同一次点击穿透到侧栏按钮或会话行。
+                            cx.stop_propagation();
+                            view.update(cx, |this, cx| this.close(window, cx));
+                        }
+                    })
                     .child(
                         div()
                             .px_3()
@@ -688,7 +716,7 @@ impl Render for CommandPalette {
                                         .aria_label(PLACEHOLDER)
                                         .prefix(
                                             my_gpui_kit::MyIcon::new("Search")
-                                                .size(px(16.0))
+                                                .size(px(crate::ui_metrics::icon::BUTTON))
                                                 .color(p.text_tertiary),
                                         )
                                         .appearance(false)
@@ -760,6 +788,61 @@ mod tests {
     }
 
     #[test]
+    fn palette_shortcut_guard_respects_ime_composition() {
+        assert!(palette_shortcut_enabled(false));
+        assert!(!palette_shortcut_enabled(true));
+    }
+
+    #[test]
+    fn projects_cache_is_lazy_and_invalidated() {
+        use omp_core::host::AppDirs;
+        use omp_core::sidebar_state::{ProjectMeta, ProjectsState};
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::new(
+            "palette-cache-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        let proj = temp.path().join("proj");
+        let mut state = ProjectsState::default();
+        state.projects.insert(
+            proj.to_string_lossy().into_owned(),
+            ProjectMeta {
+                path: proj.to_string_lossy().into_owned(),
+                name: Some("旧项目名".into()),
+                ..Default::default()
+            },
+        );
+        let path = omp_core::app_state::domain_path(&dirs, "projects").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        let mut cache = None;
+        load_projects_cache(&mut cache, &dirs);
+        let cached = cache.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(cached.projects.len(), 1);
+        // 磁盘改写后未失效前仍读缓存。
+        state.projects.get_mut(&proj.to_string_lossy().into_owned()).unwrap().name =
+            Some("新项目名".into());
+        std::fs::write(&path, serde_json::to_string(&state).unwrap()).unwrap();
+        load_projects_cache(&mut cache, &dirs);
+        let stale = cache.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            stale.projects.values().next().and_then(|meta| meta.name.as_deref()),
+            Some("旧项目名")
+        );
+        // 打开面板 / 项目变更时清空缓存，重新读盘。
+        cache = None;
+        load_projects_cache(&mut cache, &dirs);
+        let fresh = cache.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(
+            fresh.projects.values().next().and_then(|meta| meta.name.as_deref()),
+            Some("新项目名")
+        );
+    }
+
+    #[test]
     fn child_indices_count_group_headings() {
         let row = |group: &'static str| PaletteRow {
             id: SharedString::from("row"),
@@ -806,6 +889,9 @@ mod tests {
             omp_version: "test".into(),
             omp_executable: Some("omp.exe".into()),
             install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
             data_dir: dirs.data_dir().to_path_buf(),
             log_dir: dirs.log_dir().to_path_buf(),
             architecture: "x86_64",
@@ -949,6 +1035,9 @@ mod tests {
             omp_version: "test".into(),
             omp_executable: Some("omp.exe".into()),
             install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
             data_dir: dirs.data_dir().to_path_buf(),
             log_dir: dirs.log_dir().to_path_buf(),
             architecture: "x86_64",
@@ -1024,7 +1113,20 @@ mod tests {
             window.press("ctrl-enter", cx);
             window.render_frame(cx);
             assert!(window.try_find("command-palette-panel").is_some());
-            // 点击遮罩关闭。
+            // Ctrl+K 关闭面板。
+            window.press("ctrl-k", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("command-palette-panel").is_none());
+        })
+        .unwrap();
+        // 重新打开后点击遮罩关闭。
+        cx.update(|cx| {
+            workbench.update(cx, |_, cx| cx.emit(UiEvent::OpenCommandPalette));
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("command-palette-panel").is_some());
             window.click_at("command-palette", my_gpui_kit::point(px(20.0), px(20.0)), cx);
             window.render_frame(cx);
             assert!(window.try_find("command-palette-panel").is_none());
@@ -1040,5 +1142,175 @@ mod tests {
             );
             assert!(wb.error.is_none(), "面板打开时 Ctrl+Enter 不应发送消息");
         });
+    }
+
+    #[my_gpui_kit::test]
+    fn jump_prompt_rows_delegate_to_workbench_request_prompt_jump(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{size, AnyWindowHandle, AppContext as _};
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-palette-jump-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        let bucket = dirs.omp_dir().unwrap().join("sessions/bucket");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let pending_ts = 1_700_000_100_000i64;
+        let ready_ts = 1_700_000_200_000i64;
+        for (id, ts, text) in [
+            ("prompt-pending", pending_ts, "跨会话挂起提问"),
+            ("ready-session", ready_ts, "已就绪提问"),
+        ] {
+            std::fs::write(
+                bucket.join(format!("{id}.jsonl")),
+                format!(
+                    "{{\"type\":\"session\",\"id\":\"{id}\"}}\n{{\"type\":\"message\",\"timestamp\":{ts},\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: None,
+            install_state: crate::app::InstallState::Missing,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+                let wb = cx.new(|_| crate::workbench::Workbench::new(dirs_for_window, status));
+                *workbench_build.borrow_mut() = Some(wb.clone());
+                my_gpui_kit::component::Root::new(wb, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let jumps: std::rc::Rc<std::cell::RefCell<Vec<String>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = jumps.clone();
+        let _sub = cx.update(|app| {
+            app.subscribe(&workbench, move |_, event: &UiEvent, _| {
+                if let UiEvent::JumpToMessage(id) = event {
+                    captured.borrow_mut().push(id.clone());
+                }
+            })
+        });
+
+        // 目标会话尚未加载转录，cwd 故意不存在以免真的拉起 omp 子进程。
+        workbench.update(cx, |wb, cx| {
+            wb.sessions.push(SessionMeta {
+                id: "prompt-pending".into(),
+                title: "待恢复任务".into(),
+                cwd: temp
+                    .path()
+                    .join("missing-cwd")
+                    .to_string_lossy()
+                    .into_owned(),
+                modified: crate::workbench::now_ms() as f64 / 1000.0,
+                model: "test-model".into(),
+                ..Default::default()
+            });
+            wb.active_id = Some("other".into());
+            wb.transcripts.insert("other".into(), Transcript::default());
+            cx.emit(UiEvent::OpenCommandPalette);
+        });
+        cx.run_until_parked();
+        let pending_row = SharedString::from(format!("prompt-prompt-pending-{pending_ts}"));
+        let mut loaded = false;
+        for _ in 0..200 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                loaded = window.try_find(pending_row.clone()).is_some();
+            })
+            .unwrap();
+            if loaded {
+                break;
+            }
+        }
+        assert!(loaded, "面板应加载历史问题行");
+        cx.update_window(window, |_, window, cx| {
+            window.click("palette-scope-prompts", cx);
+            window.render_frame(cx);
+            window.click(pending_row.clone(), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("command-palette-panel").is_none(),
+                "执行历史问题行后应关闭面板"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let wb = workbench.read(cx);
+            assert!(!wb.palette_open);
+            assert_eq!(
+                wb.active_id.as_deref(),
+                Some("prompt-pending"),
+                "JumpPrompt 应委托 request_prompt_jump 切到目标会话"
+            );
+        });
+        assert!(
+            jumps.borrow().is_empty(),
+            "目标转录未就绪时应挂起，不立即派发 JumpToMessage"
+        );
+
+        // 当前会话转录已就绪且时间命中：立即派发 JumpToMessage。
+        workbench.update(cx, |wb, cx| {
+            wb.active_id = Some("ready-session".into());
+            let mut transcript = Transcript::default();
+            transcript.messages = vec![TranscriptMessage {
+                id: "u-hit".into(),
+                role: "user".into(),
+                text: "已就绪提问".into(),
+                created_at: ready_ts,
+                ..Default::default()
+            }];
+            wb.transcripts.insert("ready-session".into(), transcript);
+            cx.emit(UiEvent::OpenCommandPalette);
+        });
+        cx.run_until_parked();
+        let ready_row = SharedString::from(format!("prompt-ready-session-{ready_ts}"));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("palette-scope-prompts", cx);
+            window.render_frame(cx);
+            window.click(ready_row.clone(), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(jumps.borrow().as_slice(), ["u-hit"]);
     }
 }

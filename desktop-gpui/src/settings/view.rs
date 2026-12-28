@@ -98,6 +98,25 @@ pub fn render_field(
                 }
             })
             .into_any_element(),
+        "appearance.typography.sessionFontSize" => {
+            my_gpui_kit::MySlider::new("setting-session-font-size")
+                .min(10.0)
+                .max(32.0)
+                .step(1.0)
+                .value(state.values.session_font_size)
+                .suffix("px")
+                .on_change({
+                    let entity = entity.clone();
+                    move |value, _, cx| {
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.on_event(SettingsEvent::SessionFontSize(value), cx)
+                            });
+                        }
+                    }
+                })
+                .into_any_element()
+        }
         "appearance.typography.motion" => my_gpui_kit::MyToggle::new("setting-motion")
             .checked(state.values.motion)
             .label("启用界面动效")
@@ -114,17 +133,17 @@ pub fn render_field(
             .into_any_element(),
         "appearance.layout.split" => {
             let split = my_gpui_kit::MySlider::new("setting-split")
-                .min(25.0)
-                .max(75.0)
+                .min(20.0)
+                .max(60.0)
                 .step(1.0)
-                .value(state.values.split_ratio * 100.0)
+                .value(state.values.side_window_split)
                 .suffix("%")
                 .on_change({
                     let entity = entity.clone();
                     move |value, _, cx| {
                         if let Some(entity) = entity.upgrade() {
                             entity.update(cx, |this, cx| {
-                                this.on_event(SettingsEvent::Split(value / 100.0), cx)
+                                this.on_event(SettingsEvent::SideWindowSplit(value), cx)
                             });
                         }
                     }
@@ -167,6 +186,20 @@ pub fn render_field(
                 })
                 .into_any_element()
         }
+        "model.context.memoryTools" => my_gpui_kit::MyToggle::new("setting-memory-tools")
+            .checked(state.values.memory_tools_disabled)
+            .label("禁用记忆工具")
+            .on_change({
+                let entity = entity.clone();
+                move |value, _, cx| {
+                    if let Some(entity) = entity.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.on_event(SettingsEvent::MemoryToolsDisabled(value), cx)
+                        });
+                    }
+                }
+            })
+            .into_any_element(),
         "model.defaults.chatMode" => {
             let modes = ["plan", "confirm", "edit", "full"];
             let index = modes
@@ -369,7 +402,34 @@ pub fn render_field(
         | "model.reliability.switchTime"
         | "model.reliability.switchWeekdays"
         | "model.reliability.switchFrom"
-        | "model.reliability.switchTo" => div().into_any_element(),
+        | "model.reliability.switchTo" => {
+            let text = match state.autoswitch.rules.first() {
+                None => "尚未配置自动切换规则".to_string(),
+                Some(rule) => match id {
+                    "model.reliability.switchKind" => match rule.kind {
+                        crate::settings::reliability::AutoSwitchKind::QuotaDrain => "配额耗尽",
+                        crate::settings::reliability::AutoSwitchKind::Schedule => "定时",
+                        crate::settings::reliability::AutoSwitchKind::AppStart => "应用启动",
+                    }
+                    .to_string(),
+                    "model.reliability.switchTime" => rule.time.clone(),
+                    "model.reliability.switchWeekdays" => {
+                        if rule.weekdays.is_empty() {
+                            "每天".to_string()
+                        } else {
+                            rule.weekdays
+                                .iter()
+                                .map(u8::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                    }
+                    "model.reliability.switchFrom" => rule.from_selector.clone(),
+                    _ => rule.to_selector.clone(),
+                },
+            };
+            div().text_sm().child(text).into_any_element()
+        }
         "general.runtime.desktopOnly" => {
             my_gpui_kit::MyToggle::new("setting-desktop-sessions-only")
                 .checked(state.only_desktop_sessions)
@@ -464,9 +524,383 @@ pub fn render_field(
                 }
             })
             .into_any_element(),
+        // ---- S4 通用 ----
+        "general.language.ui" => select_control(
+            state,
+            &entity,
+            id,
+            &["zh", "en"],
+            &["中文", "English"],
+            &state.values.language,
+            true,
+        ),
+        "general.language.output" => select_control(
+            state,
+            &entity,
+            id,
+            &["auto", "zh", "en"],
+            &["跟随界面", "中文", "English"],
+            &state.values.output_language,
+            true,
+        ),
+        "general.startup.autostart" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.autostart,
+            "登录系统后自动启动",
+        ),
+        "general.startup.picker" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.startup_picker,
+            "启动时显示工作区选择",
+        ),
+        "general.runtime.idleExit" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.idle_exit,
+            "启用空闲退出",
+        ),
+        "general.runtime.idleExitMinutes" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.idle_exit_minutes as f64,
+            1.0,
+            1440.0,
+            1.0,
+            " 分钟",
+        ),
+        "general.runtime.crossSession" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.cross_session,
+            "允许跨会话协作",
+        ),
+        "general.runtime.crossSessionMode" => select_control(
+            state,
+            &entity,
+            id,
+            &["default", "full"],
+            &["默认（需确认）", "完全访问"],
+            &state.values.cross_session_mode,
+            false,
+        ),
+        "general.runtime.maxSessions" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.max_sessions as f64,
+            1.0,
+            64.0,
+            1.0,
+            " 个",
+        ),
+        "general.runtime.memoryThreshold" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.memory_threshold as f64,
+            10.0,
+            100.0,
+            5.0,
+            "%",
+        ),
+        "general.shortcuts.search"
+        | "general.shortcuts.newSession"
+        | "general.shortcuts.fontIncrease"
+        | "general.shortcuts.fontDecrease"
+        | "general.shortcuts.fontReset" => {
+            let key = id.trim_start_matches("general.shortcuts.");
+            let binding = state
+                .values
+                .shortcuts
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| default_shortcut(key).to_string());
+            div()
+                .id(format!("setting-shortcut-{key}"))
+                .test_support()
+                .px_3()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_strong)
+                .text_xs()
+                .child(binding)
+                .into_any_element()
+        }
+        "general.privacy.telemetry" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.telemetry_enabled,
+            "启用匿名遥测",
+        ),
+        "general.diagnostics.logRetention" => select_control(
+            state,
+            &entity,
+            id,
+            &["3d", "7d", "14d", "30d"],
+            &["3 天", "7 天", "14 天", "30 天"],
+            &state.values.log_retention,
+            false,
+        ),
+        "general.diagnostics.gcScope" => select_control(
+            state,
+            &entity,
+            id,
+            &["all", "sessions", "logs"],
+            &["全部", "仅会话", "仅日志"],
+            &state.values.gc_scope,
+            false,
+        ),
+        "general.diagnostics.gcPreview" => my_gpui_kit::MyButton::new("setting-gc-preview")
+            .label("预览可清理内容")
+            .on_click({
+                let entity = entity.clone();
+                move |_, cx| {
+                    if let Some(entity) = entity.upgrade() {
+                        entity.update(cx, |this, cx| this.on_event(SettingsEvent::GcPreview, cx));
+                    }
+                }
+            })
+            .into_any_element(),
+        // ---- S4 外观 ----
+        "appearance.theme.accent" => select_control(
+            state,
+            &entity,
+            id,
+            &["teal", "blue", "violet", "amber", "rose"],
+            &["青绿", "湖蓝", "紫罗兰", "琥珀", "玫红"],
+            &state.values.accent,
+            false,
+        ),
+        "appearance.theme.prose" => select_control(
+            state,
+            &entity,
+            id,
+            &["default", "serif", "sans", "mono"],
+            &["默认", "衬线", "无衬线", "等宽"],
+            &state.values.prose_theme,
+            false,
+        ),
+        "appearance.typography.opacity" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.opacity as f64,
+            0.3,
+            1.0,
+            0.05,
+            "×",
+        ),
+        "appearance.typography.popupOpacity" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.popup_opacity as f64,
+            0.3,
+            1.0,
+            0.05,
+            "×",
+        ),
+        "appearance.layout.infoBar" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.info_bar,
+            "显示信息栏",
+        ),
+        "appearance.window.material" => select_control(
+            state,
+            &entity,
+            id,
+            &["none", "mica", "acrylic", "vibrancy"],
+            &["无", "Mica", "Acrylic", "Vibrancy"],
+            &state.values.window_material,
+            false,
+        ),
+        "appearance.window.frost" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.frost as f64,
+            0.0,
+            100.0,
+            5.0,
+            "%",
+        ),
+        "appearance.window.backgroundMode" => select_control(
+            state,
+            &entity,
+            id,
+            &["none", "color", "image", "url"],
+            &["无", "纯色", "本地图片", "网络图片"],
+            &state.values.background_mode,
+            false,
+        ),
+        "appearance.window.backgroundUrl" => state
+            .input("setting-background-url")
+            .map(|input| {
+                my_gpui_kit::MyInput::new(input)
+                    .id("setting-input-background-url")
+                    .accessibility_label(label.clone())
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| div().into_any_element()),
+        "appearance.window.backgroundIntensity" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.background_intensity as f64,
+            0.0,
+            100.0,
+            5.0,
+            "%",
+        ),
+        "appearance.floating.ball" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.floating_ball,
+            "显示悬浮球",
+        ),
+        "appearance.floating.quotaDisplay" => {
+            let field_id = id.to_string();
+            my_gpui_kit::MySegmented::new("setting-floating-quota-display", ["已用", "剩余", "百分比"])
+                .selected(match state.values.floating_quota_display.as_str() {
+                    "used" => 0,
+                    "remaining" => 1,
+                    _ => 2,
+                })
+                .on_change({
+                    let entity = entity.clone();
+                    move |index, _, cx| {
+                        let value = ["used", "remaining", "percent"][index];
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.on_event(
+                                    SettingsEvent::SetString(field_id.clone(), value.to_string()),
+                                    cx,
+                                )
+                            });
+                        }
+                    }
+                })
+                .into_any_element()
+        }
         _ => unavailable(id).into_any_element(),
     };
     field_row(id, label, description, body, p, selected)
+}
+
+/// 默认应用级快捷键（GPUI 固定注册；Tauri ShortcutsPanel 只读展示同款）。
+pub(super) fn default_shortcut(key: &str) -> &'static str {
+    match key {
+        "search" => "Ctrl+K",
+        "newSession" => "Ctrl+N",
+        "fontIncrease" => "Ctrl+=",
+        "fontDecrease" => "Ctrl+-",
+        "fontReset" => "Ctrl+0",
+        _ => "",
+    }
+}
+
+fn select_control(
+    state: &SettingsState,
+    entity: &my_gpui_kit::WeakEntity<SettingsState>,
+    id: &str,
+    values: &'static [&'static str],
+    labels: &'static [&'static str],
+    current: &str,
+    _text: bool,
+) -> my_gpui_kit::AnyElement {
+    let mut select = my_gpui_kit::MySelect::new(format!("setting-select-{id}"));
+    for (value, label) in values.iter().zip(labels.iter()) {
+        select = select.option(*value, *label);
+    }
+    let selected = values.iter().position(|value| *value == current).unwrap_or(0);
+    let field_id = id.to_string();
+    let entity = entity.clone();
+    let _ = state;
+    select
+        .selected(Some(selected))
+        .on_change(move |index, _, cx| {
+            let Some(value) = values.get(index) else {
+                return;
+            };
+            if let Some(entity) = entity.upgrade() {
+                entity.update(cx, |this, cx| {
+                    this.on_event(
+                        SettingsEvent::SetString(field_id.clone(), (*value).to_string()),
+                        cx,
+                    )
+                });
+            }
+        })
+        .into_any_element()
+}
+
+fn toggle_control(
+    _state: &SettingsState,
+    entity: &my_gpui_kit::WeakEntity<SettingsState>,
+    id: &str,
+    checked: bool,
+    label: &'static str,
+) -> my_gpui_kit::AnyElement {
+    let field_id = id.to_string();
+    my_gpui_kit::MyToggle::new(format!("setting-toggle-{id}"))
+        .checked(checked)
+        .label(label)
+        .on_change({
+            let entity = entity.clone();
+            move |value, _, cx| {
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.on_event(SettingsEvent::SetBool(field_id.clone(), value), cx)
+                    });
+                }
+            }
+        })
+        .into_any_element()
+}
+
+fn slider_control(
+    _state: &SettingsState,
+    entity: &my_gpui_kit::WeakEntity<SettingsState>,
+    id: &str,
+    value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    suffix: &'static str,
+) -> my_gpui_kit::AnyElement {
+    let field_id = id.to_string();
+    my_gpui_kit::MySlider::new(format!("setting-slider-{id}"))
+        .min(min as f32)
+        .max(max as f32)
+        .step(step as f32)
+        .value(value as f32)
+        .suffix(suffix)
+        .on_change({
+            let entity = entity.clone();
+            move |value, _, cx| {
+                if let Some(entity) = entity.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.on_event(
+                            SettingsEvent::SetNumber(field_id.clone(), value as f64),
+                            cx,
+                        )
+                    });
+                }
+            }
+        })
+        .into_any_element()
 }
 
 fn reliability_toggle(
@@ -512,7 +946,7 @@ fn reliability_lines(
         .into_any_element()
 }
 
-fn button(
+pub(super) fn button(
     entity: &my_gpui_kit::WeakEntity<SettingsState>,
     id: String,
     label: &'static str,
@@ -837,7 +1271,7 @@ fn autoswitch_editor(
     .into_any_element()
 }
 
-fn field_row(
+pub(super) fn field_row(
     id: &str,
     label: String,
     description: Option<String>,
@@ -870,9 +1304,15 @@ fn field_row(
         .border_color(if selected { p.accent } else { p.border_subtle })
         .child(block)
         .child(
+            // 控件区必须有确定宽度：MyInput/MySlider 内部用 w_full/size_full，
+            // 在 flex 行的 auto 宽度容器里会按 0 宽测量，输入框与滑杆会塌成小方块。
             div()
                 .id(format!("setting-control-{}", id))
                 .test_support()
+                .w(px(240.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
                 .child(body),
         )
         .id(format!("setting-{id}"))
@@ -880,7 +1320,7 @@ fn field_row(
         .into_any_element()
 }
 
-fn unavailable(id: &str) -> impl IntoElement {
+pub(super) fn unavailable(id: &str) -> impl IntoElement {
     div()
         .px_3()
         .py_2()
@@ -890,18 +1330,18 @@ fn unavailable(id: &str) -> impl IntoElement {
         .child(format!("未迁移：{id} 尚无 GPUI 生效路径"))
 }
 
-fn field_label(state: &SettingsState, id: &str) -> String {
+pub(super) fn field_label(state: &SettingsState, id: &str) -> String {
     state.language.text(&field(state, id).label).to_string()
 }
 
-fn field_description(state: &SettingsState, id: &str) -> Option<String> {
+pub(super) fn field_description(state: &SettingsState, id: &str) -> Option<String> {
     field(state, id)
         .desc
         .as_ref()
         .map(|label| state.language.text(label).to_string())
 }
 
-fn field<'a>(_state: &'a SettingsState, id: &'a str) -> &'a super::model::Field {
+pub(super) fn field<'a>(_state: &'a SettingsState, id: &'a str) -> &'a super::model::Field {
     Catalog::get()
         .fields
         .iter()

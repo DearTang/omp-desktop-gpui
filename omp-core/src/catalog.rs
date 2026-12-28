@@ -45,11 +45,107 @@ impl crate::sidebar_order::TimedTask for SessionMeta {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct SessionIndex {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    updated_at: f64,
     #[serde(default)]
     sessions: Vec<SessionMeta>,
 }
+
+/// 会话文件里的一条用户提问（历史问题面板用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserQuestion {
+    pub id: String,
+    pub text: String,
+    pub created_at: i64,
+}
+
+/// 直接从会话 JSONL 逐行扫出用户提问（时间升序）。
+///
+/// 不走 `get_tree` RPC：会话树是近似线性的深链（长会话嵌套数千层），整帧解析
+/// 超过 serde_json 递归上限，25MB 的响应在 debug 构建里会直接爆栈；JSONL 每行
+/// 是浅层 JSON，流式读取几十毫秒即可，长会话也不会卡界面。
+pub fn user_questions(file: &str, cap: usize) -> Result<Vec<UserQuestion>, String> {
+    use std::io::BufRead as _;
+    let path = std::path::Path::new(file);
+    let handle = File::open(path)
+        .map_err(|error| format!("读取会话文件失败 {}：{error}", path.display()))?;
+    let mut reader = std::io::BufReader::new(handle);
+    let mut line = String::new();
+    let mut out = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("读取会话文件失败 {}：{error}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        // 先做便宜的子串过滤，绝大多数行（工具结果、自定义条目）不进入 JSON 解析。
+        if !line.contains("\"user\"") || !line.contains("\"message\"") {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim_end()) else {
+            continue;
+        };
+        if value.get("type").and_then(|kind| kind.as_str()) != Some("message") {
+            continue;
+        }
+        let Some(message) = value.get("message") else {
+            continue;
+        };
+        if message.get("role").and_then(|role| role.as_str()) != Some("user") {
+            continue;
+        }
+        let text = content_text_flat(message.get("content"));
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let created_at = value
+            .get("timestamp")
+            .and_then(|value| value.as_str())
+            .or_else(|| message.get("timestamp").and_then(|value| value.as_str()))
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .map(|time| time.timestamp_millis())
+            .unwrap_or_default();
+        out.push(UserQuestion {
+            id: value
+                .get("id")
+                .and_then(|id| id.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            text: text.to_owned(),
+            created_at,
+        });
+        if cap > 0 && out.len() >= cap {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn content_text_flat(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(|text| text.as_str())
+                    .or_else(|| part.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// 与 Tauri 版共用的索引版本号；写回时保持同格式，两边可互读。
+const SESSION_INDEX_VERSION: u32 = 7;
 
 #[derive(Deserialize)]
 struct SessionHeader {
@@ -103,16 +199,98 @@ pub fn list_sessions(
         let path = sessions_index_path(dirs)?;
         let text = fs::read_to_string(&path)
             .map_err(|error| format!("读取会话索引失败：{}：{error}", path.display()))?;
-        // 索引只是缓存，损坏时退回真实目录扫描，不让缓存阻断启动。
+        // 索引只是缓存，损坏或过期时退回真实目录扫描，不让缓存阻断启动。
         if let Ok(index) = serde_json::from_str::<SessionIndex>(&text) {
-            let mut sessions = index.sessions;
-            sort_sessions(&mut sessions);
-            sessions.truncate(cap);
-            crate::desktop_sessions::annotate(dirs, &mut sessions);
-            return Ok(sessions);
+            if index_is_fresh(dirs, index.updated_at) {
+                let mut sessions = index.sessions;
+                sort_sessions(&mut sessions);
+                sessions.truncate(cap);
+                crate::desktop_sessions::annotate(dirs, &mut sessions);
+                resolve_workspace_aliases(dirs, &mut sessions);
+                return Ok(sessions);
+            }
         }
     }
-    scan_sessions(dirs, cap)
+    let mut sessions = scan_sessions(dirs, cap)?;
+    // 只在未触及 cap 时写回索引，避免把截断结果固化成完整缓存。
+    if sessions.len() < cap {
+        write_sessions_index(dirs, &sessions);
+    }
+    resolve_workspace_aliases(dirs, &mut sessions);
+    Ok(sessions)
+}
+
+/// 项目改地址后，会话文件里的 cwd 仍是旧路径；在读取出口统一换算成新路径，
+/// 侧栏分组、归档过滤与 resume 的 `--cwd` 才能跟随新地址。
+fn resolve_workspace_aliases(dirs: &AppDirs, sessions: &mut [SessionMeta]) {
+    let Ok(state) = crate::sidebar_state::ProjectsState::load(dirs) else {
+        return;
+    };
+    if state.workspace_aliases.is_empty() {
+        return;
+    }
+    for session in sessions.iter_mut() {
+        session.cwd = state.resolve_workspace_path(&session.cwd);
+    }
+}
+
+/// 索引是否仍然新鲜：任何会话桶目录在索引写盘之后有新增或删除文件时，
+/// 桶目录 mtime 会晚于 `updated_at`，视为过期并退回全量扫描。
+/// 只 stat 桶目录、不读会话文件，冷启动开销很小。
+fn index_is_fresh(dirs: &AppDirs, updated_at: f64) -> bool {
+    let Ok(root) = dirs.omp_dir().map(|dir| dir.join("sessions")) else {
+        return false;
+    };
+    let buckets = match fs::read_dir(&root) {
+        Ok(buckets) => buckets,
+        // 没有 sessions 目录就没有会话桶可变化，现有索引视为新鲜。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    for bucket in buckets.flatten() {
+        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(metadata) = bucket.metadata() else {
+            return false;
+        };
+        if modified_of(&metadata) >= updated_at {
+            return false;
+        }
+    }
+    true
+}
+
+/// 写回 `sessions-index.json`；失败不影响本次结果，下次冷启动退化为全量扫描。
+fn write_sessions_index(dirs: &AppDirs, sessions: &[SessionMeta]) {
+    let Ok(path) = sessions_index_path(dirs) else {
+        return;
+    };
+    let sanitized: Vec<SessionMeta> = sessions
+        .iter()
+        .cloned()
+        .map(|mut session| {
+            // owned / lean 是运行期标记，落盘清零，读回后由 annotate 重算。
+            session.owned = false;
+            session.lean = false;
+            session
+        })
+        .collect();
+    let index = SessionIndex {
+        version: SESSION_INDEX_VERSION,
+        updated_at: std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0),
+        sessions: sanitized,
+    };
+    let Ok(text) = serde_json::to_string(&index) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&path, text);
 }
 
 fn sort_sessions(sessions: &mut [SessionMeta]) {
@@ -381,5 +559,75 @@ mod tests {
             sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["a", "b"]
         );
+    }
+
+    #[test]
+    fn scan_writes_index_for_next_fast_load() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        write_session(&root, "bucket", "a.jsonl", "a", "标题A", 10, "");
+        assert!(!has_sessions_index(&dirs));
+        let scanned = list_sessions(&dirs, 10, true).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert!(has_sessions_index(&dirs), "扫描后必须写回索引供下次快启动");
+        // 索引快路径读回同样内容，且运行期标记不落盘。
+        let fast = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(
+            fast.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(fast[0].title, "标题A");
+        assert!(!fast[0].owned);
+        assert!(!fast[0].lean);
+    }
+
+    #[test]
+    fn stale_index_is_rescanned_when_a_bucket_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        write_session(&root, "bucket", "a.jsonl", "a", "A", 10, "");
+        assert_eq!(list_sessions(&dirs, 10, false).unwrap().len(), 1);
+        // 同一桶里新增会话文件会刷新桶目录 mtime，索引应判定过期并重扫。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_session(&root, "bucket", "b.jsonl", "b", "B", 20, "");
+        let sessions = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        // 新建桶目录同样触发重扫。
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_session(&root, "bucket2", "c.jsonl", "c", "C", 30, "");
+        let sessions = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["c", "b", "a"]
+        );
+    }
+
+    #[test]
+    fn user_questions_streams_jsonl_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"session\",\"id\":\"s\",\"timestamp\":\"2026-12-21T03:11:15.000Z\",\"cwd\":\"F:/demo\"}\n",
+                "{\"type\":\"message\",\"id\":\"u1\",\"timestamp\":\"2026-12-21T03:11:24.392Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"第一个问题\"}]}}\n",
+                "{\"type\":\"message\",\"id\":\"a1\",\"timestamp\":\"2026-12-21T03:11:25.000Z\",\"message\":{\"role\":\"assistant\",\"content\":\"回答\"}}\n",
+                "{\"type\":\"message\",\"id\":\"u2\",\"timestamp\":\"2026-12-21T03:12:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"第二个问题\"}}\n",
+                "{\"type\":\"custom_message\",\"customType\":\"mem0-recall\",\"content\":\"user 记忆注入\"}\n"
+            ),
+        )
+        .unwrap();
+        let questions = user_questions(path.to_str().unwrap(), 10).unwrap();
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].id, "u1");
+        assert_eq!(questions[0].text, "第一个问题");
+        assert!(questions[0].created_at > 0);
+        assert_eq!(questions[1].text, "第二个问题");
+        assert_eq!(user_questions(path.to_str().unwrap(), 1).unwrap().len(), 1);
     }
 }

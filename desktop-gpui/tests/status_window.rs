@@ -21,6 +21,9 @@ fn status(executable: Option<&str>, probe: &str, data: &str, log: &str) -> Statu
         } else {
             InstallState::Missing
         },
+        omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+        omp_recommended_version: None,
+        omp_minimum_version: None,
         data_dir: PathBuf::from(data),
         log_dir: PathBuf::from(log),
         architecture: "x86_64",
@@ -62,6 +65,7 @@ fn host() -> &'static tempfile::TempDir {
             Some(temp.path().to_path_buf()),
         );
         desktop_gpui::install_runtime(dirs.clone());
+        let _ = omp_core::telemetry::acknowledge_consent(&dirs, false);
         let _ = omp_core::sidebar_state::ProjectsState::default().save(&dirs);
         temp
     })
@@ -74,6 +78,23 @@ fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
         .unwrap();
 }
 
+fn dismiss_startup_dialogs(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        for id in [
+            "dialog-cancel-omp-install-guide",
+            "dialog-cancel-telemetry-consent",
+            "dialog-cancel-abnormal-sessions",
+        ] {
+            if window.try_find(id).is_some() {
+                window.click(id, cx);
+            }
+        }
+    })
+    .unwrap();
+    cx.executor().advance_clock(std::time::Duration::from_millis(200));
+    render(cx, window);
+}
+
 fn open_window(
     cx: &mut TestAppContext,
     status: StatusSnapshot,
@@ -81,10 +102,14 @@ fn open_window(
 ) -> AnyWindowHandle {
     host();
     cx.update(|app| my_gpui_kit::init(app));
-    cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
-        OmpDesktopApp::new(window, cx, status)
-    })
-    .into()
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            OmpDesktopApp::new(window, cx, status)
+        })
+        .into();
+    render(cx, window);
+    dismiss_startup_dialogs(cx, window);
+    window
 }
 
 #[my_gpui_kit::test]
@@ -152,23 +177,55 @@ fn home_window_renders_sidebar_and_welcome_with_real_project(cx: &mut TestAppCon
             px(26.0)
         );
         let frame = window.find("workbench-content-frame").bounds();
-        // Tauri 排版：内容宽度 70%，最小 960，居中于主区。
+        // Tauri 排版：欢迎态内容框铺满主区（会话态才收窄到 70%、最小 960）。
         let main = (window.viewport_size().width - sidebar.size.width).as_f32();
-        let expected_width = px((main * 0.70).max(960.0).min(main));
+        let expected_width = px(main);
         assert_eq!(frame.size.width, expected_width);
         assert_eq!(
             frame.origin.x,
-            sidebar.origin.x + sidebar.size.width + px((main - expected_width.as_f32()) / 2.0)
+            sidebar.origin.x + sidebar.size.width
         );
         assert!(frame.origin.x >= sidebar.origin.x + sidebar.size.width);
         assert!(frame.origin.x + frame.size.width <= window.viewport_size().width);
         let min = window.find("main-window-min").bounds();
         let max = window.find("main-window-max").bounds();
         let close = window.find("main-window-close").bounds();
-        assert_eq!((min.size.width, min.size.height), (px(44.0), px(44.0)));
-        assert_eq!((max.size.width, max.size.height), (px(44.0), px(44.0)));
-        assert_eq!((close.size.width, close.size.height), (px(44.0), px(44.0)));
+        assert_eq!((min.size.width, min.size.height), (px(46.0), px(44.0)));
+        assert_eq!((max.size.width, max.size.height), (px(46.0), px(44.0)));
+        assert_eq!((close.size.width, close.size.height), (px(46.0), px(44.0)));
         assert!(min.origin.x < max.origin.x && max.origin.x < close.origin.x);
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn footer_perf_readings_fit_default_sidebar_width(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("footer-perf.json"));
+    let window = open_window(
+        cx,
+        status(Some("omp.exe"), "1.2.3-test", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let sidebar = window.find("sidebar-shell").bounds();
+        let right = sidebar.origin.x + sidebar.size.width;
+        for id in [
+            "footer-release",
+            "footer-usage",
+            "footer-remote",
+            "sidebar-feedback",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!(
+                bounds.origin.x + bounds.size.width <= right,
+                "{id} 溢出侧栏右缘"
+            );
+        }
+        let perf = window.find("footer-perf").bounds();
+        assert!(perf.origin.x + perf.size.width <= right);
     })
     .unwrap();
 }
@@ -224,8 +281,8 @@ fn missing_omp_diagnostics_open_from_the_footer(cx: &mut TestAppContext) {
     render(cx, window);
     cx.update_window(window, |_, window, _| {
         assert!(
-            window.try_find("dialog-diagnostics").is_some(),
-            "诊断按钮必须打开包含 omp 缺失错误的对话框"
+            window.try_find("about-dialog").is_some(),
+            "版本按钮必须打开关于对话框"
         );
         assert!(window
             .elements()
@@ -270,6 +327,140 @@ fn settings_state_renders_navigation_and_fields(cx: &mut TestAppContext) {
         assert!(window
             .try_find("setting-control-appearance.theme.mode")
             .is_some());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn settings_controls_have_width_and_extension_rows_stay_inside_panel(
+    cx: &mut TestAppContext,
+) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    assert!(omp_core::app_state::initialize(&dirs));
+    desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    )
+    .unwrap();
+    let omp_dir = dirs.omp_dir().unwrap();
+    std::fs::create_dir_all(&omp_dir).unwrap();
+    std::fs::write(
+        omp_dir.join("mcp.json"),
+        r#"{
+            "mcpServers": {
+                "chrome-devtools": {
+                    "type": "stdio",
+                    "command": "chrome-devtools-mcp",
+                    "args": [
+                        "--executable-path",
+                        "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+                    ]
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    cx.update(|app| my_gpui_kit::init(app));
+    cx.update(|cx| {
+        desktop_gpui::settings::view::apply_kit(
+            &desktop_gpui::settings::store::SettingsValues::default(),
+            cx,
+        )
+    });
+    let settings = cx.update(|cx| {
+        cx.new(|_| {
+            desktop_gpui::settings::state::SettingsState::new(
+                dirs.clone(),
+                status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+            )
+        })
+    });
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(720.0), px(760.0)), |window, cx| {
+            Root::new(settings.clone(), window, cx)
+        })
+        .into();
+    render(cx, window);
+    settings.update(cx, |settings, cx| {
+        settings.domain = "appearance".into();
+        settings.page = "appearance.window".into();
+        cx.notify();
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let control = window.find("setting-control-appearance.window.backgroundUrl");
+        assert!(
+            control.bounds().size.width >= px(200.0),
+            "背景图字段控件区宽度塌陷：{:?}",
+            control.bounds()
+        );
+        let slider = window.find("setting-control-appearance.window.backgroundIntensity");
+        assert!(
+            slider.bounds().size.width >= px(200.0),
+            "滑杆字段控件区宽度塌陷：{:?}",
+            slider.bounds()
+        );
+        window.click("setting-input-background-url", cx);
+        window.input("https://example.com/bg.png", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    let saved = desktop_gpui::settings::store::load(&dirs).unwrap();
+    assert_eq!(saved.background_url, "https://example.com/bg.png");
+
+    settings.update(cx, |settings, cx| {
+        settings.domain = "extensions".into();
+        settings.page = "extensions.mcp".into();
+        cx.notify();
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let panel = window.find("settings-mcp-panel");
+        let delete = window.find("mcp-delete-chrome-devtools");
+        let panel_right = panel.bounds().origin.x + panel.bounds().size.width;
+        let delete_right = delete.bounds().origin.x + delete.bounds().size.width;
+        assert!(
+            delete_right <= panel_right + px(1.0),
+            "MCP 行操作按钮溢出面板：button_right={delete_right:?}, panel_right={panel_right:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn global_shortcuts_work_without_focus_and_palette_closes_with_escape(
+    cx: &mut TestAppContext,
+) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-shortcuts.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.simulate_keystrokes(window, "ctrl-k");
+    cx.run_until_parked();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("command-palette").is_some(), "无焦点时 Ctrl+K 应打开命令面板");
+    })
+    .unwrap();
+    cx.simulate_keystrokes(window, "escape");
+    cx.run_until_parked();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("command-palette").is_none(), "Esc 应关闭命令面板");
     })
     .unwrap();
 }
@@ -896,6 +1087,7 @@ fn welcome_layout_fits_narrow_main_area_and_opens_prompts(cx: &mut TestAppContex
         })
         .into();
     render(cx, window);
+    dismiss_startup_dialogs(cx, window);
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("sidebar-shell").is_none());
         let frame = window.find("workbench-content-frame").bounds();
@@ -1114,4 +1306,220 @@ fn recycle_bin_filters_by_query_and_restores_sessions(cx: &mut TestAppContext) {
     let _ = std::fs::remove_file(&alpha_file);
     let _ = std::fs::remove_file(&beta_file);
     let _ = omp_core::sidebar_state::ProjectsState::default().save(&dirs);
+}
+
+#[my_gpui_kit::test]
+fn dialog_close_button_closes_flow_library(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-flow.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    cx.update_window(window, |_, window, cx| window.click("sidebar-flows", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("workflow-panel-dialog").is_some());
+        window.click("dialog-close-workflow-panel-dialog", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(
+            window.try_find("workflow-panel-dialog").is_none(),
+            "点击右上角 X 应关闭流程库弹窗"
+        );
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn workflow_graph_editor_connects_steps_and_compiles(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-flow-graph.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    cx.update_window(window, |_, window, cx| window.click("sidebar-flows", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("workflow-panel-dialog").is_some());
+        window.click("dialog-confirm-workflow-panel-dialog", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("flow-editor-dialog").is_some());
+        assert!(window.try_find("flow-graph-canvas").is_some());
+        assert!(window.try_find("flow-node-research").is_some());
+        assert!(window.try_find("flow-inspector").is_some());
+        window.click("flow-add-report", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("flow-node-step-1").is_some());
+        window.click("flow-node-out-research", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("flow-connect-cancel").is_some());
+        window.click("flow-node-step-1", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let dep = window
+            .try_find("flow-dep-step-1-research")
+            .expect("连线后属性面板应出现依赖勾选框");
+        assert_eq!(dep.checked(), Some(true), "画布连线应写入 dependsOn");
+        window.click("flow-name-field", cx);
+        window.input("gpui-dag-test-flow", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("flow-compile-preview", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("flow-compile-dialog").is_some());
+        assert!(window.try_find("flow-compile-script").is_some());
+        window.click("dialog-close-flow-compile-dialog", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("dialog-confirm-flow-editor-dialog", cx);
+    })
+    .unwrap();
+    render(cx, window);
+
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    let dir = omp_core::flow_library::workflow_dir(
+        &dirs,
+        omp_core::flow_library::FlowScope::User,
+        "",
+    )
+    .unwrap();
+    let path = dir.join("gpui-dag-test-flow.json");
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("保存后应写入流程文件"))
+            .unwrap();
+    let step = saved["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"] == "step-1")
+        .expect("应保存新增步骤");
+    assert_eq!(step["kind"], "report");
+    assert_eq!(step["dependsOn"], serde_json::json!(["research"]));
+    assert_eq!(saved["name"], "gpui-dag-test-flow");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// 侧问对话框：必须有可输入的多行输入框、附件入口、起草注入勾选与发送按钮。
+///
+/// 此前侧问只有一条只读输入 + 单行输入框，用户无法输入多行、无法插附件，
+/// 也无法把回答整理回主会话（见 docs/gpui-feature-status.json 的 BtwPanel 登记）。
+#[my_gpui_kit::test]
+fn btw_dialog_renders_editable_composer_with_attach_and_inject_actions(
+    cx: &mut TestAppContext,
+) {
+    use my_gpui_kit::test::TestWindowExt as _;
+    use my_gpui_kit::{size, AnyWindowHandle, AppContext as _};
+
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    desktop_gpui::install_runtime(dirs.clone());
+    assert!(omp_core::app_state::initialize(&dirs));
+    cx.update(|app| my_gpui_kit::init(app));
+    let status = desktop_gpui::StatusSnapshot {
+        app_version: "9.8.7-test",
+        omp_version: "19.8.0-test".into(),
+        omp_executable: Some("omp.exe".into()),
+        install_state: desktop_gpui::InstallState::Ready,
+        omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+        omp_recommended_version: None,
+        omp_minimum_version: None,
+        data_dir: dirs.data_dir().to_path_buf(),
+        log_dir: dirs.log_dir().to_path_buf(),
+        architecture: "x86_64".into(),
+        runtime_arch: "x86_64".into(),
+        runtime_error: None,
+    };
+    let workbench_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let workbench_build = workbench_cell.clone();
+    let dirs_for_window = dirs.clone();
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            let wb = cx.new(|_| desktop_gpui::workbench::Workbench::new(dirs_for_window, status));
+            *workbench_build.borrow_mut() = Some(wb.clone());
+            my_gpui_kit::component::Root::new(wb, window, cx)
+        })
+        .into();
+    let workbench = workbench_cell.borrow().clone().unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+    })
+    .unwrap();
+    // 打开侧问对话框。
+    workbench.update(cx, |wb, cx| {
+        wb.btw_open = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        window.activate_window();
+        window.render_frame(cx);
+        assert!(
+            window.try_find("btw-dialog").is_some(),
+            "侧问对话框应打开"
+        );
+        // 输入框：多行文本域容器。
+        assert!(
+            window.try_find("btw-input").is_some(),
+            "侧问必须有可输入的输入框"
+        );
+        // 操作面：附件 / 起草注入 / 发送。
+        assert!(
+            window.try_find("btw-attach").is_some(),
+            "侧问必须能添加附件（含图片，按路径交给 omp 读取）"
+        );
+        assert!(
+            window.try_find("btw-inject-draft").is_some(),
+            "侧问必须能勾选「起草可注入主会话的指令」"
+        );
+        assert!(
+            window.try_find("btw-ask").is_some(),
+            "侧问必须有发送按钮"
+        );
+    })
+    .unwrap();
 }

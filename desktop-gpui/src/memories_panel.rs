@@ -379,8 +379,9 @@ impl Render for MemoriesPanel {
                                     SharedString::from(format!("memories-edit-{}", entry.id)),
                                     "Edit",
                                 )
-                                .size(px(18.0))
+                                .size(px(crate::ui_metrics::icon::BUTTON))
                                 .accessibility_label("编辑")
+                                .tooltip("编辑")
                                 .on_click(move |_, cx| {
                                     let id = entry_id.clone();
                                     view_edit.update(cx, |this, cx| {
@@ -394,8 +395,9 @@ impl Render for MemoriesPanel {
                                     SharedString::from(format!("memories-delete-{}", entry.id)),
                                     "Delete",
                                 )
-                                .size(px(18.0))
+                                .size(px(crate::ui_metrics::icon::BUTTON))
                                 .accessibility_label("删除")
+                                .tooltip("删除")
                                 .on_click(move |_, cx| {
                                     let id = id_delete.clone();
                                     view_delete.update(cx, |this, cx| this.remove(&id, cx));

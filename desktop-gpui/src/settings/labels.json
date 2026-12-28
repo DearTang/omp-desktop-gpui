@@ -1,152 +1,598 @@
 {
-  "general.language.ui": ["界面语言", "Interface language"],
-  "general.language.output": ["AI 回复语言", "AI response language"],
-  "general.startup.autostart": ["开机自启动", "Launch at startup"],
-  "general.startup.picker": ["启动时显示项目选择器", "Show project picker at startup"],
-  "general.runtime.desktopOnly": ["只显示桌面端会话", "Desktop sessions only"],
-  "general.runtime.idleExit": ["空闲时退出会话进程", "Exit idle session processes"],
-  "general.runtime.idleExitMinutes": ["空闲退出时间（分钟）", "Idle exit time (minutes)"],
-  "general.runtime.askTimeout": ["提问超时自动按推荐项作答", "Answer timed-out questions with recommendations"],
-  "general.runtime.askTimeoutMinutes": ["提问超时时间（分钟）", "Question timeout (minutes)"],
-  "general.runtime.crossSession": ["允许跨会话上下文", "Allow cross-session context"],
-  "general.runtime.crossSessionMode": ["跨会话默认模式", "Default cross-session mode"],
-  "general.runtime.maxSessions": ["最大同时运行会话数", "Maximum concurrent sessions"],
-  "general.runtime.memoryThreshold": ["会话内存阈值（MB）", "Session memory threshold (MB)"],
-  "general.network.enabled": ["启用网络代理", "Enable network proxy"],
-  "general.network.scheme": ["代理协议", "Proxy scheme"],
-  "general.network.host": ["代理主机", "Proxy host"],
-  "general.network.port": ["代理端口", "Proxy port"],
-  "general.network.username": ["代理用户名", "Proxy username"],
-  "general.network.password": ["代理密码", "Proxy password"],
-  "general.network.test": ["测试代理连接", "Test proxy connection"],
-  "general.notifications.done": ["完成提醒", "Completion notifications"],
-  "general.shortcuts.search": ["打开快捷面板", "Open quick panel"],
-  "general.shortcuts.newSession": ["新建会话", "New session"],
-  "general.shortcuts.fontIncrease": ["增大界面字号", "Increase interface font size"],
-  "general.shortcuts.fontDecrease": ["减小界面字号", "Decrease interface font size"],
-  "general.shortcuts.fontReset": ["重置界面字号", "Reset interface font size"],
-  "general.privacy.telemetry": ["匿名使用统计", "Anonymous usage statistics"],
-  "general.diagnostics.logRetention": ["日志保留天数", "Log retention (days)"],
-  "general.diagnostics.gcScope": ["会话清理范围", "Session cleanup scope"],
-  "general.diagnostics.gcPreview": ["预览可清理会话", "Preview session cleanup"],
-  "appearance.theme.mode": ["主题模式", "Theme mode"],
-  "appearance.theme.accent": ["强调色", "Accent color"],
-  "appearance.theme.accentHue": ["强调色色相", "Accent hue"],
-  "appearance.theme.prose": ["阅读主题", "Reading theme"],
-  "appearance.typography.opacity": ["界面不透明度", "Interface opacity"],
-  "appearance.typography.popupOpacity": ["弹层不透明度", "Popup opacity"],
-  "appearance.typography.fontSize": ["界面字号", "Interface font size"],
-  "appearance.typography.motion": ["界面动效", "Interface motion"],
-  "appearance.layout.split": ["侧窗口分栏", "Side window split"],
-  "appearance.layout.infoBar": ["会话信息栏", "Session information bar"],
-  "appearance.layout.usageWidget": ["今日用量", "Today usage"],
-  "appearance.layout.usageTheme": ["用量显示样式", "Usage display style"],
-  "appearance.window.material": ["窗口材质", "Window material"],
-  "appearance.window.frost": ["磨砂强度", "Frost intensity"],
-  "appearance.window.backgroundMode": ["窗口背景模式", "Window background mode"],
-  "appearance.window.backgroundUrl": ["背景图片地址", "Background image URL"],
-  "appearance.window.backgroundIntensity": ["背景强度", "Background intensity"],
-  "appearance.floating.ball": ["悬浮球", "Floating ball"],
-  "appearance.floating.quotaDisplay": ["配额显示", "Quota display"],
-  "appearance.floating.pet": ["桌面宠物", "Desktop pet"],
-  "appearance.floating.petPick": ["选择宠物", "Choose pet"],
-  "model.providers.id": ["供应商 ID", "Provider ID"],
-  "model.providers.alias": ["供应商别名", "Provider alias"],
-  "model.providers.api": ["接口协议", "API protocol"],
-  "model.providers.baseUrl": ["服务地址", "Base URL"],
-  "model.providers.apiKey": ["API Key", "API key"],
-  "model.providers.channel": ["套餐通道", "Plan channel"],
-  "model.providers.quota": ["配额查询", "Quota query"],
-  "model.defaults.chatMode": ["对话模式", "Chat mode"],
-  "model.defaults.smartPlan": ["智能计划", "Smart planning"],
-  "model.defaults.fastMode": ["极速模式功能", "Fast mode feature"],
-  "model.reliability.retryEnabled": ["模型报错时自动重试", "Auto-retry when the model errors"],
-  "model.reliability.emptyTurn": ["空回合自动继续", "Continue empty turns"],
-  "model.reliability.retryCodes": ["重试错误码", "Retry error codes"],
-  "model.reliability.blockKeywords": ["不重试的关键词", "Do-not-retry keywords"],
-  "model.reliability.retryAttempts": ["最大重试次数", "Maximum retry attempts"],
-  "model.reliability.retryInterval": ["重试间隔（秒）", "Retry interval (seconds)"],
-  "model.reliability.fallbackEnabled": ["启用模型降级", "Enable model fallback"],
-  "model.reliability.fallbackMode": ["降级模式", "Fallback mode"],
-  "model.reliability.fallbackRecover": ["恢复原模型", "Recover original model"],
-  "model.reliability.switchRuleName": ["自动切换规则名称", "Auto-switch rule name"],
-  "model.reliability.switchKind": ["切换条件类型", "Switch condition type"],
-  "model.reliability.switchTime": ["切换时间", "Switch time"],
-  "model.reliability.switchWeekdays": ["切换星期", "Switch weekdays"],
-  "model.reliability.switchFrom": ["起始模型", "From model"],
-  "model.reliability.switchTo": ["目标模型", "To model"],
-  "model.context.memoryTools": ["启用记忆工具", "Enable memory tools"],
-  "model.context.files": ["上下文文件", "Context files"],
-  "model.prompts.prompts": ["提示词管理", "Prompt management"],
-  "model.prompts.personas": ["人格管理", "Persona management"],
-  "model.compaction.thresholds": ["压缩阈值", "Compaction thresholds"],
-  "extensions.mcp.servers": ["MCP 服务", "MCP servers"],
-  "extensions.skills.list": ["技能", "Skills"],
-  "extensions.plugins.list": ["插件", "Plugins"],
-  "extensions.commands.list": ["命令", "Commands"],
-  "extensions.commands.hooks": ["命令钩子", "Command hooks"],
-  "extensions.tools.list": ["工具", "Tools"],
-  "extensions.subagents.list": ["子智能体", "Subagents"],
-  "workspace.projects.list": ["项目管理", "Projects"],
-  "workspace.terminal.fontAuto": ["终端字号自适应", "Automatic terminal font size"],
-  "workspace.terminal.fontFamily": ["终端字体", "Terminal font"],
-  "workspace.terminal.fontSize": ["终端字号", "Terminal font size"],
-  "workspace.terminal.cursorStyle": ["终端光标样式", "Terminal cursor style"],
-  "workspace.terminal.cursorBlink": ["终端光标闪烁", "Terminal cursor blink"],
-  "workspace.terminal.lineHeight": ["终端行高", "Terminal line height"],
-  "workspace.terminal.letterSpacing": ["终端字距", "Terminal letter spacing"],
-  "workspace.terminal.bgOpacity": ["终端背景不透明度", "Terminal background opacity"],
-  "workspace.terminal.scrollback": ["终端回滚行数", "Terminal scrollback lines"],
-  "workspace.terminal.shell": ["终端 Shell", "Terminal shell"],
-  "workspace.remoteDev.host": ["远程主机", "Remote host"],
-  "workspace.remoteDev.importSsh": ["导入 SSH 配置", "Import SSH config"],
-  "workspace.remoteDev.name": ["连接名称", "Connection name"],
-  "workspace.remoteDev.address": ["主机地址", "Host address"],
-  "workspace.remoteDev.port": ["端口", "Port"],
-  "workspace.remoteDev.user": ["用户名", "Username"],
-  "workspace.remoteDev.key": ["私钥", "Private key"],
-  "workspace.ompConfig.file": ["全局配置", "Global config"],
-  "workspace.ompConfig.project": ["项目配置", "Project config"],
-  "workspace.ompConfig.roleStorage": ["角色存储", "Role storage"],
-  "workspace.ompConfig.themeDark": ["深色主题", "Dark theme"],
-  "workspace.ompConfig.themeLight": ["浅色主题", "Light theme"],
-  "workspace.ompConfig.symbolPreset": ["符号预设", "Symbol preset"],
-  "workspace.ompConfig.memoryBackend": ["记忆后端", "Memory backend"],
-  "workspace.ompConfig.approvalMode": ["审批模式", "Approval mode"],
-  "workspace.ompConfig.marketAutoUpdate": ["市场自动更新", "Marketplace auto-update"],
-  "workspace.ompConfig.startupQuiet": ["安静启动", "Quiet startup"],
-  "workspace.ompConfig.startupSplash": ["启动画面", "Startup splash"],
-  "workspace.ompConfig.updateAuto": ["自动更新", "Automatic updates"],
-  "workspace.ompConfig.taskConcurrency": ["任务并发数", "Task concurrency"],
-  "workspace.ompConfig.taskPerCallModel": ["单次任务模型", "Per-task model"],
-  "workspace.ompConfig.taskMaxEffort": ["最大思考等级", "Maximum thinking effort"],
-  "workspace.ompConfig.hindsightScope": ["记忆范围", "Memory scope"],
-  "workspace.ompConfig.btwInject": ["注入旁白", "Inject aside"],
-  "workspace.ompConfig.predictionAlternatives": ["预测备选项", "Prediction alternatives"],
-  "workspace.ompConfig.webSearch": ["网页搜索", "Web search"],
-  "workspace.remoteAccess.relayUrl": ["Relay 地址", "Relay URL"],
-  "workspace.remoteAccess.secret": ["设备密钥", "Device secret"],
-  "workspace.remoteAccess.enroll": ["注册码", "Enrollment code"],
-  "workspace.remoteAccess.codeMode": ["配对码模式", "Pairing code mode"],
-  "workspace.remoteAccess.roomOptions": ["房间选项", "Room options"],
-  "workspace.remoteAccess.modelsSync": ["同步模型", "Sync models"],
-  "workspace.remoteAccess.modelsSyncKey": ["模型同步密钥", "Model sync key"],
-  "workspace.remoteAccess.modelsSyncLast": ["模型同步时间", "Last model sync"],
-  "workspace.remoteAccess.sessionSync": ["同步会话", "Sync sessions"],
-  "workspace.remoteAccess.sessionSyncKey": ["会话同步密钥", "Session sync key"],
-  "workspace.remoteAccess.sessionSyncAuto": ["自动同步会话", "Automatic session sync"],
-  "workspace.remoteAccess.sessionSyncNow": ["立即同步会话", "Sync sessions now"],
-  "data.usage.overview": ["用量统计", "Usage statistics"],
-  "data.recycle.enabled": ["启用回收站", "Enable recycle bin"],
-  "data.recycle.retention": ["回收站保留天数", "Recycle retention (days)"],
-  "data.recycle.autoArchive": ["自动归档", "Automatic archive"],
-  "data.recycle.autoArchiveIdle": ["自动归档空闲天数", "Auto-archive idle days"],
-  "data.recycle.promptHistory": ["提示词历史", "Prompt history"],
-  "data.configDir.location": ["配置目录", "Config directory"],
-  "data.appControl.enabled": ["启用应用控制", "Enable app control"],
-  "data.appControl.write": ["允许写操作", "Allow writes"],
-  "data.appControl.admin": ["管理权限", "Admin access"],
-  "data.appControl.source": ["控制来源", "Control source"],
-  "data.appControl.dir": ["控制目录", "Control directory"],
-  "data.about.framework": ["框架版本", "Framework version"]
+  "general.language.ui": [
+    "界面语言",
+    "Interface language"
+  ],
+  "general.language.output": [
+    "AI 回复语言",
+    "AI response language"
+  ],
+  "general.startup.autostart": [
+    "开机自启动",
+    "Launch at startup"
+  ],
+  "general.startup.picker": [
+    "启动时显示项目选择器",
+    "Show project picker at startup"
+  ],
+  "general.runtime.desktopOnly": [
+    "只显示桌面端会话",
+    "Desktop sessions only"
+  ],
+  "general.runtime.idleExit": [
+    "空闲时退出会话进程",
+    "Exit idle session processes"
+  ],
+  "general.runtime.idleExitMinutes": [
+    "空闲退出时间（分钟）",
+    "Idle exit time (minutes)"
+  ],
+  "general.runtime.askTimeout": [
+    "提问超时自动按推荐项作答",
+    "Answer timed-out questions with recommendations"
+  ],
+  "general.runtime.askTimeoutMinutes": [
+    "提问超时时间（分钟）",
+    "Question timeout (minutes)"
+  ],
+  "general.runtime.crossSession": [
+    "允许跨会话上下文",
+    "Allow cross-session context"
+  ],
+  "general.runtime.crossSessionMode": [
+    "跨会话默认模式",
+    "Default cross-session mode"
+  ],
+  "general.runtime.maxSessions": [
+    "最大同时运行会话数",
+    "Maximum concurrent sessions"
+  ],
+  "general.runtime.memoryThreshold": [
+    "会话内存阈值（MB）",
+    "Session memory threshold (MB)"
+  ],
+  "general.network.enabled": [
+    "启用网络代理",
+    "Enable network proxy"
+  ],
+  "general.network.scheme": [
+    "代理协议",
+    "Proxy scheme"
+  ],
+  "general.network.host": [
+    "代理主机",
+    "Proxy host"
+  ],
+  "general.network.port": [
+    "代理端口",
+    "Proxy port"
+  ],
+  "general.network.username": [
+    "代理用户名",
+    "Proxy username"
+  ],
+  "general.network.password": [
+    "代理密码",
+    "Proxy password"
+  ],
+  "general.network.test": [
+    "测试代理连接",
+    "Test proxy connection"
+  ],
+  "general.notifications.done": [
+    "完成提醒",
+    "Completion notifications"
+  ],
+  "general.shortcuts.search": [
+    "打开快捷面板",
+    "Open quick panel"
+  ],
+  "general.shortcuts.newSession": [
+    "新建会话",
+    "New session"
+  ],
+  "general.shortcuts.fontIncrease": [
+    "增大界面字号",
+    "Increase interface font size"
+  ],
+  "general.shortcuts.fontDecrease": [
+    "减小界面字号",
+    "Decrease interface font size"
+  ],
+  "general.shortcuts.fontReset": [
+    "重置界面字号",
+    "Reset interface font size"
+  ],
+  "general.privacy.telemetry": [
+    "匿名使用统计",
+    "Anonymous usage statistics"
+  ],
+  "general.diagnostics.logRetention": [
+    "日志保留天数",
+    "Log retention (days)"
+  ],
+  "general.diagnostics.gcScope": [
+    "会话清理范围",
+    "Session cleanup scope"
+  ],
+  "general.diagnostics.gcPreview": [
+    "预览可清理会话",
+    "Preview session cleanup"
+  ],
+  "appearance.theme.mode": [
+    "主题模式",
+    "Theme mode"
+  ],
+  "appearance.theme.accent": [
+    "强调色",
+    "Accent color"
+  ],
+  "appearance.theme.accentHue": [
+    "强调色色相",
+    "Accent hue"
+  ],
+  "appearance.theme.prose": [
+    "阅读主题",
+    "Reading theme"
+  ],
+  "appearance.typography.opacity": [
+    "界面不透明度",
+    "Interface opacity"
+  ],
+  "appearance.typography.popupOpacity": [
+    "弹层不透明度",
+    "Popup opacity"
+  ],
+  "appearance.typography.fontSize": [
+    "界面字号",
+    "Interface font size"
+  ],
+  "appearance.typography.sessionFontSize": [
+    "会话字号",
+    "Session font size"
+  ],
+  "appearance.typography.motion": [
+    "界面动效",
+    "Interface motion"
+  ],
+  "appearance.layout.split": [
+    "主副窗口占比",
+    "Main / side window split"
+  ],
+  "appearance.layout.infoBar": [
+    "会话信息栏",
+    "Session information bar"
+  ],
+  "appearance.layout.usageWidget": [
+    "今日用量",
+    "Today usage"
+  ],
+  "appearance.layout.usageTheme": [
+    "用量显示样式",
+    "Usage display style"
+  ],
+  "appearance.window.material": [
+    "窗口材质",
+    "Window material"
+  ],
+  "appearance.window.frost": [
+    "磨砂强度",
+    "Frost intensity"
+  ],
+  "appearance.window.backgroundMode": [
+    "窗口背景模式",
+    "Window background mode"
+  ],
+  "appearance.window.backgroundUrl": [
+    "背景图片地址",
+    "Background image URL"
+  ],
+  "appearance.window.backgroundIntensity": [
+    "背景强度",
+    "Background intensity"
+  ],
+  "appearance.floating.ball": [
+    "悬浮球",
+    "Floating ball"
+  ],
+  "appearance.floating.quotaDisplay": [
+    "配额显示",
+    "Quota display"
+  ],
+  "model.providers.id": [
+    "供应商 ID",
+    "Provider ID"
+  ],
+  "model.providers.alias": [
+    "供应商别名",
+    "Provider alias"
+  ],
+  "model.providers.api": [
+    "接口协议",
+    "API protocol"
+  ],
+  "model.providers.baseUrl": [
+    "服务地址",
+    "Base URL"
+  ],
+  "model.providers.apiKey": [
+    "API Key",
+    "API key"
+  ],
+  "model.providers.channel": [
+    "套餐通道",
+    "Plan channel"
+  ],
+  "model.providers.quota": [
+    "配额查询",
+    "Quota query"
+  ],
+  "model.defaults.chatMode": [
+    "对话模式",
+    "Chat mode"
+  ],
+  "model.defaults.smartPlan": [
+    "智能计划",
+    "Smart planning"
+  ],
+  "model.defaults.fastMode": [
+    "极速模式功能",
+    "Fast mode feature"
+  ],
+  "model.reliability.retryEnabled": [
+    "模型报错时自动重试",
+    "Auto-retry when the model errors"
+  ],
+  "model.reliability.emptyTurn": [
+    "空回合自动继续",
+    "Continue empty turns"
+  ],
+  "model.reliability.retryCodes": [
+    "重试错误码",
+    "Retry error codes"
+  ],
+  "model.reliability.blockKeywords": [
+    "不重试的关键词",
+    "Do-not-retry keywords"
+  ],
+  "model.reliability.retryAttempts": [
+    "最大重试次数",
+    "Maximum retry attempts"
+  ],
+  "model.reliability.retryInterval": [
+    "重试间隔（秒）",
+    "Retry interval (seconds)"
+  ],
+  "model.reliability.fallbackEnabled": [
+    "启用模型降级",
+    "Enable model fallback"
+  ],
+  "model.reliability.fallbackMode": [
+    "降级模式",
+    "Fallback mode"
+  ],
+  "model.reliability.fallbackRecover": [
+    "恢复原模型",
+    "Recover original model"
+  ],
+  "model.reliability.switchRuleName": [
+    "自动切换规则名称",
+    "Auto-switch rule name"
+  ],
+  "model.reliability.switchKind": [
+    "切换条件类型",
+    "Switch condition type"
+  ],
+  "model.reliability.switchTime": [
+    "切换时间",
+    "Switch time"
+  ],
+  "model.reliability.switchWeekdays": [
+    "切换星期",
+    "Switch weekdays"
+  ],
+  "model.reliability.switchFrom": [
+    "起始模型",
+    "From model"
+  ],
+  "model.reliability.switchTo": [
+    "目标模型",
+    "To model"
+  ],
+  "model.context.memoryTools": [
+    "启用记忆工具",
+    "Enable memory tools"
+  ],
+  "model.context.files": [
+    "上下文文件",
+    "Context files"
+  ],
+  "model.prompts.prompts": [
+    "提示词管理",
+    "Prompt management"
+  ],
+  "model.prompts.personas": [
+    "人格管理",
+    "Persona management"
+  ],
+  "model.compaction.thresholds": [
+    "压缩阈值",
+    "Compaction thresholds"
+  ],
+  "extensions.mcp.servers": [
+    "MCP 服务",
+    "MCP servers"
+  ],
+  "extensions.skills.list": [
+    "技能",
+    "Skills"
+  ],
+  "extensions.plugins.list": [
+    "插件",
+    "Plugins"
+  ],
+  "extensions.commands.list": [
+    "命令",
+    "Commands"
+  ],
+  "extensions.commands.hooks": [
+    "命令钩子",
+    "Command hooks"
+  ],
+  "extensions.tools.list": [
+    "工具",
+    "Tools"
+  ],
+  "extensions.subagents.list": [
+    "子智能体",
+    "Subagents"
+  ],
+  "workspace.projects.list": [
+    "项目管理",
+    "Projects"
+  ],
+  "workspace.terminal.fontAuto": [
+    "终端字号自适应",
+    "Automatic terminal font size"
+  ],
+  "workspace.terminal.fontFamily": [
+    "终端字体",
+    "Terminal font"
+  ],
+  "workspace.terminal.fontSize": [
+    "终端字号",
+    "Terminal font size"
+  ],
+  "workspace.terminal.cursorStyle": [
+    "终端光标样式",
+    "Terminal cursor style"
+  ],
+  "workspace.terminal.cursorBlink": [
+    "终端光标闪烁",
+    "Terminal cursor blink"
+  ],
+  "workspace.terminal.lineHeight": [
+    "终端行高",
+    "Terminal line height"
+  ],
+  "workspace.terminal.letterSpacing": [
+    "终端字距",
+    "Terminal letter spacing"
+  ],
+  "workspace.terminal.bgOpacity": [
+    "终端背景不透明度",
+    "Terminal background opacity"
+  ],
+  "workspace.terminal.scrollback": [
+    "终端回滚行数",
+    "Terminal scrollback lines"
+  ],
+  "workspace.terminal.shell": [
+    "终端 Shell",
+    "Terminal shell"
+  ],
+  "workspace.remoteDev.host": [
+    "远程主机",
+    "Remote host"
+  ],
+  "workspace.remoteDev.importSsh": [
+    "导入 SSH 配置",
+    "Import SSH config"
+  ],
+  "workspace.remoteDev.name": [
+    "连接名称",
+    "Connection name"
+  ],
+  "workspace.remoteDev.address": [
+    "主机地址",
+    "Host address"
+  ],
+  "workspace.remoteDev.port": [
+    "端口",
+    "Port"
+  ],
+  "workspace.remoteDev.user": [
+    "用户名",
+    "Username"
+  ],
+  "workspace.remoteDev.key": [
+    "私钥",
+    "Private key"
+  ],
+  "workspace.ompConfig.file": [
+    "全局配置",
+    "Global config"
+  ],
+  "workspace.ompConfig.project": [
+    "项目配置",
+    "Project config"
+  ],
+  "workspace.ompConfig.roleStorage": [
+    "角色存储",
+    "Role storage"
+  ],
+  "workspace.ompConfig.themeDark": [
+    "深色主题",
+    "Dark theme"
+  ],
+  "workspace.ompConfig.themeLight": [
+    "浅色主题",
+    "Light theme"
+  ],
+  "workspace.ompConfig.symbolPreset": [
+    "符号预设",
+    "Symbol preset"
+  ],
+  "workspace.ompConfig.memoryBackend": [
+    "记忆后端",
+    "Memory backend"
+  ],
+  "workspace.ompConfig.approvalMode": [
+    "审批模式",
+    "Approval mode"
+  ],
+  "workspace.ompConfig.marketAutoUpdate": [
+    "市场自动更新",
+    "Marketplace auto-update"
+  ],
+  "workspace.ompConfig.startupQuiet": [
+    "安静启动",
+    "Quiet startup"
+  ],
+  "workspace.ompConfig.startupSplash": [
+    "启动画面",
+    "Startup splash"
+  ],
+  "workspace.ompConfig.updateAuto": [
+    "自动更新",
+    "Automatic updates"
+  ],
+  "workspace.ompConfig.taskConcurrency": [
+    "任务并发数",
+    "Task concurrency"
+  ],
+  "workspace.ompConfig.taskPerCallModel": [
+    "单次任务模型",
+    "Per-task model"
+  ],
+  "workspace.ompConfig.taskMaxEffort": [
+    "最大思考等级",
+    "Maximum thinking effort"
+  ],
+  "workspace.ompConfig.hindsightScope": [
+    "记忆范围",
+    "Memory scope"
+  ],
+  "workspace.ompConfig.btwInject": [
+    "注入旁白",
+    "Inject aside"
+  ],
+  "workspace.ompConfig.predictionAlternatives": [
+    "预测备选项",
+    "Prediction alternatives"
+  ],
+  "workspace.ompConfig.webSearch": [
+    "网页搜索",
+    "Web search"
+  ],
+  "workspace.remoteAccess.relayUrl": [
+    "Relay 地址",
+    "Relay URL"
+  ],
+  "workspace.remoteAccess.secret": [
+    "设备密钥",
+    "Device secret"
+  ],
+  "workspace.remoteAccess.enroll": [
+    "注册码",
+    "Enrollment code"
+  ],
+  "workspace.remoteAccess.codeMode": [
+    "配对码模式",
+    "Pairing code mode"
+  ],
+  "workspace.remoteAccess.roomOptions": [
+    "房间选项",
+    "Room options"
+  ],
+  "workspace.remoteAccess.modelsSync": [
+    "同步模型",
+    "Sync models"
+  ],
+  "workspace.remoteAccess.modelsSyncKey": [
+    "模型同步密钥",
+    "Model sync key"
+  ],
+  "workspace.remoteAccess.modelsSyncLast": [
+    "模型同步时间",
+    "Last model sync"
+  ],
+  "workspace.remoteAccess.sessionSync": [
+    "同步会话",
+    "Sync sessions"
+  ],
+  "workspace.remoteAccess.sessionSyncKey": [
+    "会话同步密钥",
+    "Session sync key"
+  ],
+  "workspace.remoteAccess.sessionSyncAuto": [
+    "自动同步会话",
+    "Automatic session sync"
+  ],
+  "workspace.remoteAccess.sessionSyncNow": [
+    "立即同步会话",
+    "Sync sessions now"
+  ],
+  "data.usage.overview": [
+    "用量统计",
+    "Usage statistics"
+  ],
+  "data.recycle.enabled": [
+    "启用回收站",
+    "Enable recycle bin"
+  ],
+  "data.recycle.retention": [
+    "回收站保留天数",
+    "Recycle retention (days)"
+  ],
+  "data.recycle.autoArchive": [
+    "自动归档",
+    "Automatic archive"
+  ],
+  "data.recycle.autoArchiveIdle": [
+    "自动归档空闲天数",
+    "Auto-archive idle days"
+  ],
+  "data.recycle.promptHistory": [
+    "提示词历史",
+    "Prompt history"
+  ],
+  "data.configDir.location": [
+    "配置目录",
+    "Config directory"
+  ],
+  "data.appControl.enabled": [
+    "启用应用控制",
+    "Enable app control"
+  ],
+  "data.appControl.write": [
+    "允许写操作",
+    "Allow writes"
+  ],
+  "data.appControl.admin": [
+    "管理权限",
+    "Admin access"
+  ],
+  "data.appControl.source": [
+    "控制来源",
+    "Control source"
+  ],
+  "data.appControl.dir": [
+    "控制目录",
+    "Control directory"
+  ],
+  "data.about.framework": [
+    "框架版本",
+    "Framework version"
+  ]
 }

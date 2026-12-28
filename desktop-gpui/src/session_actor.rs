@@ -2,6 +2,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -156,7 +157,14 @@ pub enum Command {
     Refresh {
         task_id: String,
     },
+    /// 重新加载当前会话历史：full=true 全量（查看完整会话），full=false 失败重试。
+    ReloadHistory {
+        task_id: String,
+        full: bool,
+    },
     LoadCatalog,
+    /// 后台全量扫描会话目录并写回索引；启动时先读索引出首屏，再靠它补齐最新会话。
+    RescanCatalog,
     RespondUi {
         task_id: String,
         request_id: String,
@@ -171,6 +179,10 @@ pub enum Command {
         mode: String,
     },
     SetFastMode {
+        task_id: String,
+        enabled: bool,
+    },
+    SetSlowMode {
         task_id: String,
         enabled: bool,
     },
@@ -196,6 +208,38 @@ pub enum Command {
         params: Value,
         tag: String,
     },
+    /// 事件唤醒：让 actor 及时处理已到达的引擎帧；不改变状态。
+    Wake,
+}
+
+impl Command {
+    /// 命令作用的任务 id（没有会话维度的命令返回 None）。
+    fn task_id(&self) -> Option<&str> {
+        match self {
+            Command::Open { task_id, .. }
+            | Command::Prompt { task_id, .. }
+            | Command::AbortAndPrompt { task_id, .. }
+            | Command::Stop { task_id }
+            | Command::Shutdown { task_id }
+            | Command::Rename { task_id, .. }
+            | Command::Refresh { task_id }
+            | Command::ReloadHistory { task_id, .. }
+            | Command::RespondUi { task_id, .. }
+            | Command::CancelUi { task_id, .. }
+            | Command::SetMode { task_id, .. }
+            | Command::SetFastMode { task_id, .. }
+            | Command::SetSlowMode { task_id, .. }
+            | Command::Goal { task_id, .. }
+            | Command::SetModel { task_id, .. }
+            | Command::Rpc { task_id, .. } => Some(task_id),
+            Command::LoadCatalog
+            | Command::RescanCatalog
+            | Command::SyncReliability { .. }
+            | Command::RecordModelChoice(_)
+            | Command::RunAutoSwitch(_)
+            | Command::Wake => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +265,11 @@ pub enum Update {
     Closed {
         task_id: String,
     },
+    /// 会话进程存活态变化：只用于侧栏三档徽标的存活过滤。
+    SessionAlive {
+        task_id: String,
+        alive: bool,
+    },
     Approval {
         task_id: String,
         request: Value,
@@ -240,6 +289,13 @@ pub enum Update {
         task_id: String,
         enabled: bool,
         supported: bool,
+        error: Option<String>,
+    },
+    SlowMode {
+        task_id: String,
+        enabled: bool,
+        supported: bool,
+        scope: String,
         error: Option<String>,
     },
     ManagementChanged,
@@ -262,6 +318,53 @@ pub enum Update {
         task_id: String,
         state: Value,
     },
+    /// RPC 初始化诊断：协商到的协议版本与降级项（诊断抽屉展示）。
+    RpcDiagnostics {
+        protocol_version: Option<u64>,
+        degraded: Vec<String>,
+    },
+    ExtensionWidget {
+        task_id: String,
+        widget: Value,
+    },
+    /// 扩展 `setStatus` 单行状态请求，原样转发给界面层入账。
+    ExtensionStatus {
+        task_id: String,
+        request: Value,
+    },
+    /// 扩展 `notify` 提示：只出 info 级提示，不计入失败横幅。
+    ExtensionNotice {
+        task_id: String,
+        text: String,
+    },
+    /// 主窗动作弹窗请求（app-control-ui-request）。
+    AppControlRequest {
+        request: omp_core::app_control::AppControlUiRequest,
+    },
+    /// 跨会话会话启动：需要把远端会话镜像进本地侧栏。
+    CrossSessionStarted {
+        event: omp_core::cross_session::CrossSessionEvent,
+    },
+    /// 跨会话等待界面确认：通知并允许打开会话。
+    CrossSessionAwaitingUi {
+        event: omp_core::cross_session::CrossSessionEvent,
+    },
+    /// 远程会话进程退出：保留会话条目与历史，标记连接丢失供告警条展示。
+    ConnectionLost {
+        task_id: String,
+    },
+    /// 退出回退结果：界面更新会话列表模型并记录一次回退标记。
+    SessionFallback {
+        task_id: String,
+        kind: String,
+        model: Option<String>,
+        resume: bool,
+        text: String,
+    },
+    /// 自动恢复判定需要重启会话：界面执行关闭后按原会话恢复。
+    RecoveryRestart {
+        task_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -274,6 +377,14 @@ struct DeferredPrompt {
     task_id: String,
     payload: Value,
     thinking: Option<String>,
+}
+
+struct RecoveryRequest {
+    tab_id: String,
+    kind: crate::reliability::TurnStallKind,
+    had_response: bool,
+    attempt: u32,
+    deadline: Instant,
 }
 
 struct PendingRequest {
@@ -310,9 +421,14 @@ struct Actor {
     history_done: HashSet<String>,
     history_cursors: HashMap<String, Option<String>>,
     expecting_history: HashSet<String>,
+    history_loaded: HashMap<String, u32>,
+    history_total: HashMap<String, u32>,
+    history_full: HashSet<String>,
     model_options: HashMap<String, Vec<(String, String)>>,
     pending_fast_mode: HashMap<String, (String, bool)>,
     fast_mode_latest: HashMap<String, String>,
+    pending_slow_mode: HashMap<String, (String, bool)>,
+    slow_mode_latest: HashMap<String, String>,
     after_response: HashMap<String, DeferredPrompt>,
     lean_tabs: HashSet<String>,
     pending_goals: HashMap<String, PendingGoal>,
@@ -321,6 +437,26 @@ struct Actor {
     reliability: crate::settings::reliability::ReliabilitySettings,
     autoswitch: crate::settings::reliability::AutoSwitchData,
     retry_states: HashMap<String, crate::reliability::RetryState>,
+    /// 桌面层接管中的引擎重试（auto_retry_start 起、auto_retry_end/agent_start 止）。
+    retry_takeover: HashSet<String>,
+    /// 安装 / 运行时修复引导已展示记录（每进程生命周期一次）。
+    exit_guides: crate::session_exit_reason::ExitGuideState,
+    /// 退出回退每类只触发一次。
+    fallback_fired: HashMap<String, std::collections::BTreeSet<crate::session_exit_reason::SessionFallback>>,
+    /// 每个模型的 max_tokens 自动修复次数。
+    max_tokens_repairs: HashMap<String, u32>,
+    /// 发 /retry 后等待回合启动的截止时间与预算快照。
+    nudge_deadlines: HashMap<String, (u64, u32, Option<i64>)>,
+    /// 活跃回合活动记录（自动恢复判定）。
+    turn_activities: HashMap<String, crate::reliability::TurnActivity>,
+    /// 自动恢复尝试次数。
+    recovery_attempts: HashMap<String, u32>,
+    /// 正在等待中止队列应答的恢复请求：request_id → 上下文。
+    recovery_requests: HashMap<String, RecoveryRequest>,
+    /// 重启恢复完成后待补发「继续」的标签。
+    recovery_continue: HashSet<String>,
+    /// 最近一次恢复检查时间。
+    last_recovery_check: i64,
     session_models: HashMap<String, String>,
     selected_models: HashMap<String, String>,
     model_choice_stats: std::collections::BTreeMap<String, (u64, i64)>,
@@ -339,8 +475,15 @@ struct Actor {
     saved_plans: HashMap<String, (String, String)>,
     /// 恢复历史完成后需要注入计划提示的会话。
     resume_plan_tabs: HashSet<String>,
+    /// 各会话 `negotiate_protocol` 成功协商到的协议版本。
+    protocol_versions: HashMap<String, u64>,
+    /// 各会话 RPC 初始化失败降级项（command 失败：原因）。
+    init_degraded: HashMap<String, Vec<String>>,
     last_autoswitch_tick: i64,
     autoswitch_started: bool,
+    /// 最近一次已经回填给界面的命令失败：(task_id, error)。
+    /// 用来避免同一失败被推送两次（handle 内部已回填时 run 不再重复回填）。
+    last_failure: Option<(String, String)>,
 }
 
 impl Actor {
@@ -372,9 +515,14 @@ impl Actor {
             history_done: HashSet::new(),
             history_cursors: HashMap::new(),
             expecting_history: HashSet::new(),
+            history_loaded: HashMap::new(),
+            history_total: HashMap::new(),
+            history_full: HashSet::new(),
             model_options: HashMap::new(),
             pending_fast_mode: HashMap::new(),
             fast_mode_latest: HashMap::new(),
+            pending_slow_mode: HashMap::new(),
+            slow_mode_latest: HashMap::new(),
             after_response: HashMap::new(),
             lean_tabs: HashSet::new(),
             pending_goals: HashMap::new(),
@@ -384,6 +532,16 @@ impl Actor {
                 .unwrap_or_default(),
             autoswitch: crate::settings::store::load_autoswitch(&dirs).unwrap_or_default(),
             retry_states: HashMap::new(),
+            retry_takeover: HashSet::new(),
+            exit_guides: crate::session_exit_reason::ExitGuideState::default(),
+            fallback_fired: HashMap::new(),
+            max_tokens_repairs: HashMap::new(),
+            nudge_deadlines: HashMap::new(),
+            turn_activities: HashMap::new(),
+            recovery_attempts: HashMap::new(),
+            recovery_requests: HashMap::new(),
+            recovery_continue: HashSet::new(),
+            last_recovery_check: 0,
             session_models: HashMap::new(),
             selected_models: HashMap::new(),
             model_choice_stats: crate::settings::store::load(&dirs)
@@ -396,8 +554,11 @@ impl Actor {
             rpc_waiters: HashMap::new(),
             saved_plans: HashMap::new(),
             resume_plan_tabs: HashSet::new(),
+            protocol_versions: HashMap::new(),
+            init_degraded: HashMap::new(),
             last_autoswitch_tick: 0,
             autoswitch_started: false,
+            last_failure: None,
         }
     }
 
@@ -408,8 +569,16 @@ impl Actor {
             self.expire_ready_tabs();
             match self.commands.recv_timeout(Duration::from_millis(200)) {
                 Ok(command) => {
+                    let task_id = command.task_id().map(str::to_owned);
+                    // 清掉上一条命令的失败标记：本轮 handle 是否已回填只看这一次。
+                    self.last_failure = None;
                     if let Err(error) = self.handle(command) {
                         log::warn!("会话命令失败：{error}");
+                        // 命令失败必须让界面看见：否则发送态残留在界面上，
+                        // 会话被永久判忙，后续输入全进队列，看起来像界面卡死。
+                        if self.last_failure.is_none() {
+                            self.report_failure(task_id.as_deref(), &error);
+                        }
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -417,6 +586,24 @@ impl Actor {
             }
             self.drain_events();
         }
+    }
+
+    /// 命令失败时把错误回填给界面：界面靠 RunState 清理发送态并还原草稿。
+    ///
+    /// 不这么做的话，界面仍以为提示词已发出去：`sent_prompts` 非空 → 会话恒忙 →
+    /// 后续输入只进队列，用户看到的就是「输入没反应、界面卡死」。
+    fn report_failure(&mut self, task_id: Option<&str>, error: &str) {
+        let Some(task_id) = task_id else {
+            // 没有会话维度的失败：全局提示即可。
+            let _ = self.updates.send(Update::ReliabilityNotice {
+                task_id: String::new(),
+                text: error.to_owned(),
+            });
+            return;
+        };
+        self.set_error(task_id, error.to_owned());
+        self.set_run_state(task_id, false, Some(error.to_owned()));
+        self.finish_management_run(task_id, false, error);
     }
 
     fn drain_events(&mut self) {
@@ -505,6 +692,12 @@ impl Actor {
                 self.apply_reliability_action(&tab_id, action);
             }
         }
+        self.check_nudge_deadlines(now);
+        if now - self.last_recovery_check >= crate::reliability::RECOVERY_CHECK_INTERVAL_MS as i64 {
+            self.last_recovery_check = now;
+            self.check_turn_recovery(now);
+        }
+        self.expire_recovery_requests();
         if now - self.last_autoswitch_tick >= 1000 {
             self.last_autoswitch_tick = now;
             self.tick_autoswitch(now);
@@ -519,10 +712,28 @@ impl Actor {
         use crate::reliability::ReliabilityAction;
         match action {
             ReliabilityAction::RetryNow => {
+                if let Some(transcript) = self.transcripts.get_mut(tab_id) {
+                    transcript.set_retry_in_flight(true);
+                    self.publish(tab_id);
+                }
                 let _ = self.send(
                     tab_id,
                     "prompt",
                     serde_json::json!({"message": "/retry", "streamingBehavior": "followUp"}),
+                );
+                let (attempts, handled) = self
+                    .retry_states
+                    .get(tab_id)
+                    .map(|state| (state.attempts, state.handled_failure_at))
+                    .unwrap_or((0, None));
+                self.nudge_deadlines.insert(
+                    tab_id.to_string(),
+                    (
+                        crate::workbench::now_ms().max(0) as u64
+                            + crate::reliability::TURN_START_TIMEOUT_MS,
+                        attempts,
+                        handled,
+                    ),
                 );
             }
             ReliabilityAction::NudgeEmptyTurn { .. } => {
@@ -531,7 +742,10 @@ impl Actor {
                     "prompt",
                     serde_json::json!({"message": "继续", "streamingBehavior": "followUp"}),
                 );
-                self.notice(tab_id, "模型返回空回合，已自动催促继续（每会话最多 1 次）");
+                self.notice(
+                    tab_id,
+                    &crate::reliability::empty_turn_resume(1, crate::reliability::EMPTY_TURN_RESUME_LIMIT),
+                );
             }
             ReliabilityAction::SwitchModel { selector } => {
                 let recovery = (self.reliability.model_fallback_enabled
@@ -539,7 +753,7 @@ impl Actor {
                     && !self.current_model(tab_id).is_empty())
                 .then(|| self.current_model(tab_id));
                 if let Err(error) = self.switch_model(tab_id, &selector, recovery, false) {
-                    self.notice(tab_id, &format!("自动切换模型失败：{error}"));
+                    self.notice(tab_id, &crate::reliability::auto_retry_fallback_failed(&error));
                 }
             }
             ReliabilityAction::ProbeRecovery { original } => {
@@ -564,6 +778,245 @@ impl Actor {
         }
     }
 
+    /// 超时未等到回合启动（agent_start）：改发一次「继续」，同一预算快照只触发一次。
+    fn check_nudge_deadlines(&mut self, now: i64) {
+        let now = now.max(0) as u64;
+        let due = self
+            .nudge_deadlines
+            .iter()
+            .filter_map(|(tab_id, (deadline, attempts, handled))| {
+                (now >= *deadline).then(|| (tab_id.clone(), *attempts, *handled))
+            })
+            .collect::<Vec<_>>();
+        for (tab_id, attempts, handled) in due {
+            self.nudge_deadlines.remove(&tab_id);
+            if !self.running.get(&tab_id).copied().unwrap_or(false)
+                || self.active_turns.contains(&tab_id)
+                || !self.tabs.contains_key(&tab_id)
+            {
+                continue;
+            }
+            let same = self.retry_states.get(&tab_id).is_some_and(|state| {
+                state.attempts == attempts && state.handled_failure_at == handled
+            });
+            if !same {
+                continue;
+            }
+            let _ = self.send(
+                &tab_id,
+                "prompt",
+                serde_json::json!({
+                    "message": crate::reliability::recovery_continue_prompt(),
+                    "streamingBehavior": "followUp"
+                }),
+            );
+            if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                transcript.awaiting_response = false;
+                transcript.push_system_line(
+                    "retry",
+                    crate::reliability::retry_not_started_fallback_text(),
+                );
+                self.publish(&tab_id);
+            }
+        }
+    }
+
+    /// 自动恢复定时检查：首响应超时或回合停滞时发起中止恢复（每会话最多 MAX_RECOVERY_ATTEMPTS 次）。
+    fn check_turn_recovery(&mut self, now: i64) {
+        let now = now.max(0) as u64;
+        let tabs = self.tabs.keys().cloned().collect::<Vec<_>>();
+        for tab_id in tabs {
+            if !self.running.get(&tab_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(transcript) = self.transcripts.get(&tab_id) else {
+                continue;
+            };
+            if transcript.recovery_phase.as_deref() == Some("recovering") {
+                continue;
+            }
+            let attempts = self.recovery_attempts.get(&tab_id).copied().unwrap_or(0);
+            let activity = self
+                .turn_activities
+                .get(&tab_id)
+                .cloned()
+                .unwrap_or_default();
+            let recent_aux = (transcript.advisor_catchup
+                || transcript.background_jobs > 0
+                || transcript.has_pending_async_work == Some(true))
+                && activity.last_progress_at > 0
+                && now.saturating_sub(activity.last_progress_at)
+                    < crate::reliability::TURN_STALL_TIMEOUT_MS;
+            let input = crate::reliability::TurnStallInput {
+                attempts,
+                exited: false,
+                streaming: transcript.busy,
+                awaiting_response: transcript.awaiting_response,
+                retrying: transcript.retrying,
+                compacting: transcript.compacting,
+                recent_aux_activity: recent_aux,
+            };
+            let Some(kind) = crate::reliability::diagnose_turn_stall(&activity, input, now)
+            else {
+                continue;
+            };
+            let attempt = attempts + 1;
+            self.recovery_attempts.insert(tab_id.clone(), attempt);
+            let kind_text = match kind {
+                crate::reliability::TurnStallKind::FirstResponse => "长时间未开始回应",
+                crate::reliability::TurnStallKind::Streaming => "长时间无进展",
+            };
+            let started = crate::reliability::auto_recovery_started(
+                kind_text,
+                attempt,
+                crate::reliability::MAX_RECOVERY_ATTEMPTS,
+            );
+            let had_response = activity.responded;
+            if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                transcript.set_recovery_phase(Some("recovering"));
+                transcript.push_system_line("recovery", started);
+                self.publish(&tab_id);
+            }
+            self.notice(
+                &tab_id,
+                &crate::reliability::auto_recovery_in_progress(attempt),
+            );
+            match self.send_request(
+                &tab_id,
+                "abort_and_restore_queue",
+                serde_json::json!({
+                    "timeoutMs": crate::reliability::RECOVERY_ABORT_TIMEOUT_MS,
+                    "preserveRecovery": true
+                }),
+            ) {
+                Ok(request_id) => {
+                    self.recovery_requests.insert(
+                        request_id,
+                        RecoveryRequest {
+                            tab_id,
+                            kind,
+                            had_response,
+                            attempt,
+                            deadline: Instant::now()
+                                + Duration::from_millis(
+                                    crate::reliability::RECOVERY_ABORT_TIMEOUT_MS,
+                                ),
+                        },
+                    );
+                }
+                Err(_) => self.finish_recovery_restart(&tab_id),
+            }
+        }
+    }
+
+    /// 中止请求超时未应答：按重启路径恢复，避免卡在 recovering 阶段。
+    fn expire_recovery_requests(&mut self) {
+        let now = Instant::now();
+        let expired = self
+            .recovery_requests
+            .iter()
+            .filter_map(|(id, request)| (now >= request.deadline).then(|| (id.clone(), request.tab_id.clone())))
+            .collect::<Vec<_>>();
+        for (id, tab_id) in expired {
+            self.recovery_requests.remove(&id);
+            self.finish_recovery_restart(&tab_id);
+        }
+    }
+
+    fn finish_recovery_continue(&mut self, recovery: &RecoveryRequest) {
+        let tab_id = recovery.tab_id.clone();
+        let _ = self.send(
+            &tab_id,
+            "prompt",
+            serde_json::json!({
+                "message": crate::reliability::recovery_continue_prompt(),
+                "streamingBehavior": "followUp"
+            }),
+        );
+        self.mark_recovery_done(&tab_id);
+    }
+
+    fn finish_recovery_restart(&mut self, tab_id: &str) {
+        let task_id = self
+            .identities
+            .get(tab_id)
+            .cloned()
+            .unwrap_or_else(|| tab_id.to_string());
+        let _ = self.updates.send(Update::RecoveryRestart { task_id });
+        self.recovery_continue.insert(tab_id.to_string());
+        self.mark_recovery_done(tab_id);
+    }
+
+    fn mark_recovery_done(&mut self, tab_id: &str) {
+        self.recovery_attempts.insert(tab_id.to_string(), 0);
+        let text = crate::reliability::auto_recovery_done_text();
+        if let Some(transcript) = self.transcripts.get_mut(tab_id) {
+            transcript.set_recovery_phase(Some("idle"));
+            transcript.push_system_line("recovery", text);
+            self.publish(tab_id);
+        }
+        self.notice(tab_id, text);
+    }
+
+    /// 失败详情带上游 max_tokens 上限时，按 98% 上限修正模型配置并回执（不重启会话）。
+    fn maybe_repair_max_tokens(&mut self, tab_id: &str, error_text: &str, selector: &str) {
+        let Some(ceiling) = crate::reliability::parse_max_tokens_ceiling(error_text) else {
+            return;
+        };
+        let Some((provider_hint, model_id)) = crate::reliability::split_selector(selector) else {
+            return;
+        };
+        let applied = crate::reliability::repair_value_for(ceiling);
+        if applied == 0 || self.max_tokens_repairs.get(selector).copied().unwrap_or(0) > 0 {
+            return;
+        }
+        let Ok(providers) = omp_core::model_catalog::load_providers(&self.dirs) else {
+            return;
+        };
+        let candidates = providers
+            .iter()
+            .filter(|provider| provider_hint.is_empty() || provider.id == provider_hint)
+            .filter(|provider| provider.models.iter().any(|model| model.id == model_id))
+            .collect::<Vec<_>>();
+        if candidates.len() != 1 {
+            return;
+        }
+        let mut provider = candidates[0].clone();
+        let display = provider.alias.clone();
+        let Some(model) = provider
+            .models
+            .iter_mut()
+            .find(|model| model.id == model_id)
+        else {
+            return;
+        };
+        if !crate::reliability::should_repair_max_tokens(model.max_tokens, ceiling) {
+            return;
+        }
+        model.max_tokens = applied;
+        let label = if !display.trim().is_empty() {
+            display
+        } else {
+            selector.to_string()
+        };
+        if omp_core::model_catalog::save_provider(&self.dirs, provider).is_err() {
+            return;
+        }
+        *self
+            .max_tokens_repairs
+            .entry(selector.to_string())
+            .or_default() += 1;
+        let line = crate::reliability::max_tokens_repaired_text(&label, applied);
+        if let Some(transcript) = self.transcripts.get_mut(tab_id) {
+            transcript.push_system_line("max-tokens", line);
+            self.publish(tab_id);
+        }
+        self.notice(
+            tab_id,
+            &crate::reliability::max_tokens_repaired_toast(applied),
+        );
+    }
+
     fn notice(&self, tab_id: &str, text: &str) {
         let _ = self.updates.send(Update::ReliabilityNotice {
             task_id: self
@@ -572,6 +1025,30 @@ impl Actor {
                 .cloned()
                 .unwrap_or_else(|| tab_id.into()),
             text: text.into(),
+        });
+    }
+
+    /// 记录一条 RPC 初始化降级项并推给诊断抽屉（同一项不重复记）。
+    fn record_init_degraded(&mut self, tab_id: &str, item: &str) {
+        let entry = self.init_degraded.entry(tab_id.to_owned()).or_default();
+        if !entry.iter().any(|existing| existing == item) {
+            entry.push(item.to_owned());
+        }
+        self.emit_rpc_diagnostics();
+    }
+
+    fn emit_rpc_diagnostics(&self) {
+        let mut degraded: Vec<String> = Vec::new();
+        for items in self.init_degraded.values() {
+            for item in items {
+                if !degraded.contains(item) {
+                    degraded.push(item.clone());
+                }
+            }
+        }
+        let _ = self.updates.send(Update::RpcDiagnostics {
+            protocol_version: self.protocol_versions.values().next().copied(),
+            degraded,
         });
     }
 
@@ -730,7 +1207,11 @@ impl Actor {
         for (task_id, selector) in plan.live_switches {
             let tab = live.get(&task_id).cloned().unwrap_or(task_id);
             match self.switch_model(&tab, &selector, None, false) {
-                Ok(()) => switched += 1,
+                Ok(()) => {
+                    switched += 1;
+                    let text = crate::reliability::auto_switched(&rule.name, &selector);
+                    self.notice(&tab, &text);
+                }
                 Err(error) => self.notice(&tab, &format!("自动切换失败：{error}")),
             }
         }
@@ -797,17 +1278,22 @@ impl Actor {
             .map(|session| session.cwd.clone())
             .collect::<Vec<_>>();
         if let Ok(mut owners) = omp_core::worktree_owners::WorktreeOwners::load(&self.dirs) {
-            if owners.resolve(&self.dirs, &paths).is_ok() {
-                let _ = self
-                    .updates
-                    .send(Update::WorktreeOwners(owners.entries().clone()));
+            if let Err(error) = owners.resolve(&self.dirs, &paths) {
+                log::warn!("解析 worktree 归属失败：{error}");
             }
+            let _ = self
+                .updates
+                .send(Update::WorktreeOwners(owners.entries().clone()));
         }
         let _ = self.updates.send(Update::Sessions(sessions));
         Ok(())
     }
 
     fn set_run_state(&mut self, task_id: &str, running: bool, error: Option<String>) {
+        if let Some(error) = error.as_ref() {
+            // 记下本次失败：run() 靠它判断这条错误是否已经回填给界面。
+            self.last_failure = Some((task_id.to_owned(), error.clone()));
+        }
         self.running.insert(task_id.into(), running);
         if !running {
             if let Some(original) = self.restoring_models.take(task_id) {
@@ -856,6 +1342,19 @@ impl Actor {
         Ok(())
     }
 
+    /// 界面已先把请求出队；进程写入失败时重新发回 UI 队列，避免请求丢失。
+    fn respond_ui_or_requeue(&mut self, task_id: &str, request_id: &str, fields: &Value) {
+        if let Err(error) = self.respond_ui(task_id, request_id, fields) {
+            log::warn!("扩展 UI 应答发送失败，重新排队 request_id={request_id}: {error}");
+            if let Some(pending) = self.approvals.get(request_id).cloned() {
+                let _ = self.updates.send(Update::Approval {
+                    task_id: pending.task_id,
+                    request: pending.request,
+                });
+            }
+        }
+    }
+
     fn send(&mut self, task_id: &str, command_type: &str, payload: Value) -> Result<(), String> {
         self.send_request(task_id, command_type, payload)
             .map(|_| ())
@@ -879,7 +1378,8 @@ impl Actor {
             omp_core::agent::shared_registry(),
             &tab_id,
             &request.to_string(),
-        )?;
+        )
+        .map_err(|error| format!("发送 {command_type} 失败：{error}"))?;
         self.pending.insert(
             id.clone(),
             PendingRequest {
@@ -904,7 +1404,9 @@ impl Actor {
         for (id, tab_id, command) in expired {
             self.pending.remove(&id);
             let error = format!("请求超时：{command}（180 秒）");
-            self.after_response.remove(&id);
+            // 记住被丢弃的延迟提示词：超时后它再也不会被投递，
+            // 必须把失败回填到界面，否则用户输入静默消失。
+            let deferred = self.after_response.remove(&id);
             if let Some((tab_id, rpc_command, tag)) = self.rpc_waiters.remove(&id) {
                 let task_id = self.identities.get(&tab_id).cloned().unwrap_or(tab_id);
                 let _ = self.updates.send(Update::RpcResult {
@@ -936,6 +1438,9 @@ impl Actor {
                 }
             }
             if command == "get_messages_page" {
+                if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                    transcript.set_history_error(Some(format!("加载历史超时：{error}")));
+                }
                 self.finish_history(&tab_id);
             }
             if matches!(command.as_str(), "prompt" | "get_messages_page" | "goal") {
@@ -946,6 +1451,17 @@ impl Actor {
                 self.finish_management_run(&tab_id, false, &error);
             } else if matches!(command.as_str(), "set_model" | "set_thinking_level") {
                 self.notice(&tab_id, &error);
+                if let Some(deferred) = deferred {
+                    // 切模型/思考等级超时不代表提示词本身发不出去：
+                    // 降级为「按当前设置继续发」，只有连提示词都投不出去才报失败。
+                    if let Err(send_error) =
+                        self.queue_or_send(&deferred.task_id, deferred.payload)
+                    {
+                        let message = format!("{error}，提示词未送达：{send_error}");
+                        self.set_error(&deferred.task_id, message.clone());
+                        self.set_run_state(&deferred.task_id, false, Some(message));
+                    }
+                }
             } else if command != "set_event_filter" {
                 self.notice(&tab_id, &error);
             }
@@ -988,6 +1504,9 @@ impl Actor {
             .retain(|_, prompt| prompt.task_id != task_id && prompt.task_id != tab_id);
         self.pending_fast_mode
             .retain(|_, (tab, _)| tab != &task_id && tab != &tab_id);
+        self.pending_slow_mode
+            .retain(|_, (tab, _)| tab != &task_id && tab != &tab_id);
+        self.slow_mode_latest.remove(&tab_id);
         self.pending_model_switch
             .retain(|_, (tab, _, _)| tab != &tab_id);
         self.fast_mode_latest.remove(&tab_id);
@@ -1036,6 +1555,9 @@ impl Actor {
                 .entry(task_id.into())
                 .or_default()
                 .push((task_id.into(), payload));
+            // 会话还没就绪时提示词只是排队：告诉用户它没丢，
+            // 否则界面看起来像「输入没反应」。
+            self.notice(task_id, "会话尚未就绪，提示词已排队等待发送");
         }
         Ok(())
     }
@@ -1045,6 +1567,9 @@ impl Actor {
         self.expecting_history.insert(task_id.into());
         self.history_done.remove(task_id);
         self.history_cursors.insert(task_id.into(), None);
+        self.history_loaded.insert(task_id.into(), 0);
+        self.history_total.remove(task_id);
+        self.history_full.remove(task_id);
         let ready = self
             .tab_id(task_id)
             .is_some_and(|tab| self.ready_tabs.contains(&tab));
@@ -1061,7 +1586,22 @@ impl Actor {
         if let Some(Some(cursor)) = self.history_cursors.get(task_id) {
             payload["cursor"] = serde_json::Value::String(cursor.clone());
         }
+        // 「查看完整会话」跳过 retained 截断，请求全部页。
+        if self.history_full.contains(task_id) {
+            payload["retainAll"] = serde_json::Value::Bool(true);
+        }
+        self.sync_history_progress(task_id, true);
         self.send(task_id, "get_messages_page", payload)
+    }
+
+    /// 把 actor 累积的已载条数 / 总数写回转录并发布。
+    fn sync_history_progress(&mut self, task_id: &str, loading: bool) {
+        let loaded = self.history_loaded.get(task_id).copied();
+        let total = self.history_total.get(task_id).copied();
+        if let Some(transcript) = self.transcripts.get_mut(task_id) {
+            transcript.set_history_progress(loading, loaded, total);
+        }
+        self.publish(task_id);
     }
 
     fn mark_ready(&mut self, tab_id: &str) {
@@ -1078,16 +1618,19 @@ impl Actor {
             ("set_ask_dialog", serde_json::json!({"enabled": true})),
         ] {
             if let Err(error) = self.send(tab_id, command, payload) {
+                self.record_init_degraded(tab_id, &format!("{command} 失败：{error}"));
                 self.notice(tab_id, &format!("RPC 初始化 {command} 失败：{error}"));
             }
         }
         if let Err(error) = self.send(tab_id, "set_event_filter", serde_json::json!({
-            "events": ["agent_start", "agent_end", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end", "session_info_update", "model_changed", "thinking_level_changed", "extension_ui_request", "prompt_result", "session_settled", "notice", "command_output", "btw_delta", "btw_record", "subagent_lifecycle", "subagent_progress", "goal_updated", "queue_update", "auto_retry_start", "auto_retry_end", "auto_compaction_start", "auto_compaction_end", "manual_compaction_start", "manual_compaction_end", "retry_fallback_applied", "retry_fallback_succeeded", "todo_auto_clear", "config_warnings_changed", "advisor_yielded", "advisor_catchup_start", "advisor_catchup_end", "ttsr_triggered"],
+            "events": EVENT_FILTER,
             "messageUpdates": "full"
         })) {
+            self.record_init_degraded(tab_id, &format!("set_event_filter 失败：{error}"));
             self.notice(tab_id, &format!("事件订阅失败，已降级使用默认事件流：{error}"));
         }
         if let Err(error) = self.send(tab_id, "get_state", serde_json::json!({})) {
+            self.record_init_degraded(tab_id, &format!("get_state 失败：{error}"));
             self.notice(tab_id, &format!("读取会话状态失败：{error}"));
         }
         let history = std::mem::take(&mut self.queued_history);
@@ -1102,7 +1645,8 @@ impl Actor {
             if self.history_done.contains(&task_id) || !self.expecting_history.contains(&task_id) {
                 for (id, payload) in prompts {
                     if let Err(error) = self.send(&id, "prompt", payload) {
-                        self.set_error(&id, error);
+                        self.set_error(&id, error.clone());
+                        self.set_run_state(&id, false, Some(error));
                     }
                 }
             } else {
@@ -1115,10 +1659,12 @@ impl Actor {
     fn finish_history(&mut self, task_id: &str) {
         self.history_done.insert(task_id.into());
         self.expecting_history.remove(task_id);
+        self.sync_history_progress(task_id, false);
         if let Some(prompts) = self.history_waiters.remove(task_id) {
             for (id, payload) in prompts {
                 if let Err(error) = self.send(&id, "prompt", payload) {
-                    self.set_error(&id, error);
+                    self.set_error(&id, error.clone());
+                    self.set_run_state(&id, false, Some(error));
                 }
             }
         }
@@ -1211,6 +1757,18 @@ impl Actor {
                 }
                 self.publish(task_id);
             }
+            let page_len = messages.len() as u32;
+            let loaded = self.history_loaded.entry(task_id.into()).or_insert(0);
+            *loaded = loaded.saturating_add(page_len);
+            if let Some(total) = payload
+                .get("totalMessages")
+                .or_else(|| payload.get("total_messages"))
+                .or_else(|| payload.get("total"))
+                .and_then(Value::as_u64)
+            {
+                self.history_total.insert(task_id.into(), total as u32);
+            }
+            self.sync_history_progress(task_id, true);
         }
         let next = payload
             .get("nextCursor")
@@ -1252,6 +1810,7 @@ impl Actor {
 
     fn handle(&mut self, command: Command) -> Result<(), String> {
         match command {
+            Command::Wake => {}
             Command::Rpc {
                 task_id,
                 command,
@@ -1307,27 +1866,46 @@ impl Actor {
                     self.session_modes.insert(task_id.clone(), mode.clone());
                 }
                 if self.tabs.contains_key(&task_id) || self.alias_of(&task_id).is_some() {
+                    // 预热复用时会对同一临时 id 再发一次 Open：新会话无需重放历史，
+                    // 直接保留已启动的进程，等 Prompt 走正常排队/发送链路即可。
+                    if resume.is_empty() {
+                        return Ok(());
+                    }
                     return self.restore_history(&task_id);
                 }
-                let session_model = omp_core::catalog::list_sessions(&self.dirs, 1000, false)
-                    .ok()
-                    .and_then(|sessions| sessions.into_iter().find(|session| session.id == task_id))
-                    .map(|session| session.model)
-                    .unwrap_or_default();
                 let running = omp_core::agent::shared_registry()
                     .processes()
                     .contains_key(&task_id);
                 self.tabs.insert(task_id.clone(), task_id.clone());
                 self.workspaces.insert(task_id.clone(), cwd.clone());
                 self.transcripts.entry(task_id.clone()).or_default();
+                if resume.is_empty() {
+                    self.fallback_fired.remove(&task_id);
+                }
                 self.publish(&task_id);
                 if running {
                     self.ready_started.insert(task_id.clone(), Instant::now());
                     self.set_run_state(&task_id, false, None);
+                    let _ = self.updates.send(Update::SessionAlive {
+                        task_id: task_id.clone(),
+                        alive: true,
+                    });
                     return self.restore_history(&task_id);
                 }
                 let has_resume = !resume.is_empty();
+                let session_model = if has_resume {
+                    omp_core::catalog::list_sessions(&self.dirs, 1000, false)
+                        .ok()
+                        .and_then(|sessions| {
+                            sessions.into_iter().find(|session| session.id == task_id)
+                        })
+                        .map(|session| session.model)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let result = (|| {
+                    let remote = remote_target_for_project(&self.dirs, &cwd)?;
                     if !has_resume && !self.management_runs.contains_key(&task_id) {
                         crate::session_prompt::claim_pending_bindings(&self.dirs, &task_id, &cwd)?;
                     }
@@ -1360,14 +1938,37 @@ impl Actor {
                             max_cost,
                             cli_flags: lean.then(|| lean_cli_flags()),
                             allowed_tools: lean.then(|| lean_allowed_tools()),
+                            excluded_tools: crate::settings::store::load(&self.dirs)
+                                .ok()
+                                .filter(|values| values.memory_tools_disabled)
+                                .map(|_| {
+                                    omp_core::agent::memory_tool_names()
+                                        .iter()
+                                        .map(|name| (*name).to_owned())
+                                        .collect()
+                                }),
                             mcp_allowed: lean.then(Vec::new),
                             append_system_prompt: trim_lean_injections(
                                 prompt.append_system_prompt.as_deref().unwrap_or_default(),
                             ),
                             guard_paths: prompt.guard_paths,
+                            remote_host_id: remote.as_ref().map(|(host_id, _)| host_id.clone()),
+                            remote_workspace: remote.as_ref().map(|(_, workspace)| workspace.clone()),
                             ..Default::default()
                         },
-                        AgentObservers::default(),
+                        AgentObservers {
+                            on_notice: Some(std::sync::Arc::new({
+                                let updates = self.updates.clone();
+                                let task_id = task_id.clone();
+                                move |text: String| {
+                                    let _ = updates.send(Update::ReliabilityNotice {
+                                        task_id: task_id.clone(),
+                                        text,
+                                    });
+                                }
+                            })),
+                            ..Default::default()
+                        },
                     )
                     .map(|_| ())
                 })();
@@ -1375,6 +1976,10 @@ impl Actor {
                     Ok(()) => {
                         self.ready_started.insert(task_id.clone(), Instant::now());
                         self.set_run_state(&task_id, false, None);
+                        let _ = self.updates.send(Update::SessionAlive {
+                            task_id: task_id.clone(),
+                            alive: true,
+                        });
                         self.history_done.insert(task_id.clone());
                         if has_resume {
                             self.resume_plan_tabs.insert(task_id.clone());
@@ -1523,6 +2128,10 @@ impl Actor {
                     &task_id,
                 );
                 self.set_run_state(&task_id, false, None);
+                let _ = self.updates.send(Update::SessionAlive {
+                    task_id: task_id.clone(),
+                    alive: false,
+                });
                 if let Some(transcript) = self.transcripts.get_mut(&task_id) {
                     transcript.busy = false;
                     transcript.awaiting_response = false;
@@ -1536,6 +2145,37 @@ impl Actor {
                     serde_json::json!({"name": name}),
                 )?;
             }
+            Command::ReloadHistory { task_id, full } => {
+                if full {
+                    self.history_full.insert(task_id.clone());
+                } else {
+                    self.history_full.remove(&task_id);
+                }
+                self.restored.insert(task_id.clone());
+                self.expecting_history.insert(task_id.clone());
+                self.history_done.remove(&task_id);
+                self.history_cursors.insert(task_id.clone(), None);
+                self.history_loaded.insert(task_id.clone(), 0);
+                if let Some(transcript) = self.transcripts.get_mut(&task_id) {
+                    transcript.set_history_error(None);
+                    transcript.set_history_progress(true, Some(0), None);
+                    if full {
+                        transcript.restore_messages(&[]);
+                    }
+                }
+                self.publish(&task_id);
+                let ready = self
+                    .tab_id(&task_id)
+                    .is_some_and(|tab| self.ready_tabs.contains(&tab));
+                if ready {
+                    if let Err(error) = self.request_history_page(&task_id) {
+                        self.set_error(&task_id, error);
+                        self.finish_history(&task_id);
+                    }
+                } else {
+                    self.queued_history.insert(task_id);
+                }
+            }
             Command::Refresh { task_id } => {
                 self.restored.insert(task_id.clone());
                 self.send(
@@ -1545,21 +2185,20 @@ impl Actor {
                 )?;
             }
             Command::LoadCatalog => self.refresh_catalog(false)?,
+            Command::RescanCatalog => self.refresh_catalog(true)?,
             Command::RespondUi {
                 task_id,
                 request_id,
                 fields,
-            } => self.respond_ui(&task_id, &request_id, &fields)?,
+            } => self.respond_ui_or_requeue(&task_id, &request_id, &fields),
             Command::CancelUi {
                 task_id,
                 request_id,
-            } => {
-                self.respond_ui(
-                    &task_id,
-                    &request_id,
-                    &serde_json::json!({"cancelled": true}),
-                )?;
-            }
+            } => self.respond_ui_or_requeue(
+                &task_id,
+                &request_id,
+                &serde_json::json!({"cancelled": true}),
+            ),
             Command::SetMode { task_id, mode } => {
                 let tab_id = self.tab_id(&task_id).ok_or("会话尚未连接")?;
                 omp_core::approval_overlay::set_approval_mode(&tab_id, &mode)?;
@@ -1645,6 +2284,19 @@ impl Actor {
                     .insert(tab_id.clone(), request_id.clone());
                 let task_id = self.identities.get(&tab_id).cloned().unwrap_or(task_id);
                 self.pending_fast_mode
+                    .insert(request_id, (task_id, enabled));
+            }
+            Command::SetSlowMode { task_id, enabled } => {
+                let tab_id = self.tab_id(&task_id).ok_or("会话尚未连接")?;
+                let request_id = self.send_request(
+                    &tab_id,
+                    "set_slow_mode",
+                    serde_json::json!({"enabled": enabled}),
+                )?;
+                self.slow_mode_latest
+                    .insert(tab_id.clone(), request_id.clone());
+                let task_id = self.identities.get(&tab_id).cloned().unwrap_or(task_id);
+                self.pending_slow_mode
                     .insert(request_id, (task_id, enabled));
             }
         }
@@ -1780,7 +2432,7 @@ impl Actor {
             if let Err(error) =
                 omp_core::session_lean::set_lean(&self.dirs, &[real_id.clone()], true)
             {
-                self.set_error(tab_id, format!("登记简洁模式失败：{error}"));
+                self.set_error(tab_id, format!("登记精简模式失败：{error}"));
             }
         }
         if let Err(error) =
@@ -1801,7 +2453,7 @@ impl Actor {
             .unwrap_or("新会话");
         let lean = self.lean_tabs.contains(tab_id);
         let session = SessionMeta {
-            id: real_id.into(),
+            id: real_id.clone(),
             title: title.into(),
             cwd: self.workspaces.get(tab_id).cloned().unwrap_or_default(),
             file,
@@ -1810,11 +2462,19 @@ impl Actor {
             ..Default::default()
         };
         self.register_goal(tab_id);
+        let alive = omp_core::agent::shared_registry()
+            .processes()
+            .contains_key(tab_id);
+        let _ = self.updates.send(Update::SessionAlive {
+            task_id: real_id.clone(),
+            alive,
+        });
         let _ = self.updates.send(Update::SessionCreated {
             task_id: tab_id.into(),
             session,
         });
         self.sync_fast_mode_state(tab_id, value);
+        self.sync_slow_mode_state(tab_id, value);
     }
 
     fn sync_fast_mode_state(&mut self, tab_id: &str, value: &Value) {
@@ -1835,6 +2495,29 @@ impl Actor {
             task_id,
             enabled,
             supported: state.get("fastModeSupported").and_then(Value::as_bool) == Some(true),
+            error: None,
+        });
+    }
+
+    fn sync_slow_mode_state(&mut self, tab_id: &str, value: &Value) {
+        let state = value.get("state").unwrap_or(value);
+        let Some(supported) = state.get("slowModeSupported").and_then(Value::as_bool) else {
+            return;
+        };
+        let task_id = self
+            .identities
+            .get(tab_id)
+            .cloned()
+            .unwrap_or_else(|| tab_id.into());
+        let _ = self.updates.send(Update::SlowMode {
+            task_id,
+            enabled: state.get("slowModeEnabled").and_then(Value::as_bool) == Some(true),
+            supported,
+            scope: state
+                .get("slowModeScope")
+                .and_then(Value::as_str)
+                .unwrap_or("session")
+                .to_string(),
             error: None,
         });
     }
@@ -1909,6 +2592,13 @@ impl Actor {
                                     transcript.awaiting_response = false;
                                 }
                                 self.publish(&tab_id);
+                                if let Some(recovery) = self.recovery_requests.remove(id) {
+                                    if response_failed(&value) {
+                                        self.finish_recovery_restart(&recovery.tab_id);
+                                    } else {
+                                        self.finish_recovery_continue(&recovery);
+                                    }
+                                }
                             }
                             if command == "goal" {
                                 self.sync_goal_state(
@@ -1951,6 +2641,21 @@ impl Actor {
                                 {
                                     self.sync_model_state(&tab_id, payload);
                                     self.session_created(&tab_id, payload);
+                                }
+                            }
+                            if command == "negotiate_protocol" && response_succeeded(&value) {
+                                let payload = value
+                                    .get("payload")
+                                    .or_else(|| value.get("data"))
+                                    .unwrap_or(&value);
+                                let version = payload
+                                    .get("protocolVersion")
+                                    .or_else(|| payload.get("protocol_version"))
+                                    .or_else(|| value.get("protocolVersion"))
+                                    .and_then(Value::as_u64);
+                                if let Some(version) = version {
+                                    self.protocol_versions.insert(tab_id.clone(), version);
+                                    self.emit_rpc_diagnostics();
                                 }
                             }
                             if command == "set_model" {
@@ -2029,6 +2734,37 @@ impl Actor {
                                     });
                                 }
                             }
+                            if command == "set_slow_mode"
+                                && self.slow_mode_latest.get(&tab_id).map(String::as_str)
+                                    == Some(id)
+                            {
+                                if let Some((task_id, enabled)) = self.pending_slow_mode.remove(id)
+                                {
+                                    self.slow_mode_latest.remove(&tab_id);
+                                    let task_id =
+                                        self.identities.get(&tab_id).cloned().unwrap_or(task_id);
+                                    let error = if response_succeeded(&value) {
+                                        None
+                                    } else {
+                                        Some(
+                                            value
+                                                .get("error")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("低优先级模式切换失败")
+                                                .to_string(),
+                                        )
+                                    };
+                                    // omp 回的是生效后的真实值，以它为准；scope 由状态帧 sync_slow_mode_state 维护。
+                                    let applied = value.as_bool().unwrap_or(enabled);
+                                    let _ = self.updates.send(Update::SlowMode {
+                                        task_id,
+                                        enabled: error.is_none() && applied,
+                                        supported: true,
+                                        scope: String::new(),
+                                        error,
+                                    });
+                                }
+                            }
                             if command == "get_available_models" {
                                 if let Some(payload) =
                                     value.get("payload").or_else(|| value.get("data"))
@@ -2094,9 +2830,26 @@ impl Actor {
                             if let Some(mut deferred) = self.after_response.remove(id) {
                                 let failed = response_failed(&value);
                                 if failed {
+                                    // 切模型/思考等级失败不应该吃掉用户的消息：
+                                    // 记一条提示后继续把提示词发出去。
                                     let error = response_error(&value, "切换模型或思考等级失败");
-                                    self.set_error(&deferred.task_id, error.clone());
-                                    self.set_run_state(&deferred.task_id, false, Some(error));
+                                    self.notice(
+                                        &deferred.task_id,
+                                        &format!("{error}，已按当前设置继续发送"),
+                                    );
+                                }
+                                if failed {
+                                    // 直接把提示词发出去，不再等下一层 after_response。
+                                    if let Err(error) =
+                                        self.queue_or_send(&deferred.task_id, deferred.payload)
+                                    {
+                                        self.set_error(&deferred.task_id, error.clone());
+                                        self.set_run_state(
+                                            &deferred.task_id,
+                                            false,
+                                            Some(error),
+                                        );
+                                    }
                                 } else if let Some(level) = deferred.thinking.take() {
                                     match self.send_request(
                                         &deferred.task_id,
@@ -2106,12 +2859,31 @@ impl Actor {
                                         Ok(id) => {
                                             self.after_response.insert(id, deferred);
                                         }
-                                        Err(error) => self.set_error(&deferred.task_id, error),
+                                        Err(error) => {
+                                            // 发送思考等级失败：提示词照样发出去，
+                                            // 不能因为它没送达就把用户输入丢掉。
+                                            self.notice(
+                                                &deferred.task_id,
+                                                &format!("{error}，已按当前设置继续发送"),
+                                            );
+                                            if let Err(error) = self.queue_or_send(
+                                                &deferred.task_id,
+                                                deferred.payload,
+                                            ) {
+                                                self.set_error(&deferred.task_id, error.clone());
+                                                self.set_run_state(
+                                                    &deferred.task_id,
+                                                    false,
+                                                    Some(error),
+                                                );
+                                            }
+                                        }
                                     }
                                 } else if let Err(error) =
                                     self.queue_or_send(&deferred.task_id, deferred.payload)
                                 {
-                                    self.set_error(&deferred.task_id, error);
+                                    self.set_error(&deferred.task_id, error.clone());
+                                    self.set_run_state(&deferred.task_id, false, Some(error));
                                 }
                             }
                             if response_failed(&value) {
@@ -2126,6 +2898,10 @@ impl Actor {
                                         | "set_ask_dialog"
                                         | "get_state"
                                 ) {
+                                    self.record_init_degraded(
+                                        &tab_id,
+                                        &format!("{command} 失败：{error}"),
+                                    );
                                     self.notice(
                                         &tab_id,
                                         &format!("RPC 初始化 {command} 失败，已降级：{error}"),
@@ -2134,6 +2910,11 @@ impl Actor {
                                     self.set_error(&tab_id, error.clone());
                                 }
                                 if command == "get_messages_page" {
+                                    if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                                        transcript.set_history_error(Some(format!(
+                                            "加载历史失败：{error}"
+                                        )));
+                                    }
                                     self.finish_history(&tab_id);
                                 }
                                 if command == "prompt" {
@@ -2150,9 +2931,39 @@ impl Actor {
                         }
                     }
                 }
+                let remote_tab = self
+                    .workspaces
+                    .get(&tab_id)
+                    .is_some_and(|cwd| cwd.starts_with(omp_core::sidebar_state::REMOTE_PROJECT_PREFIX));
+                let owns_engine_retry = kind == "auto_retry_start" && {
+                    let code = self
+                        .transcripts
+                        .get(&tab_id)
+                        .and_then(|transcript| transcript.last_error_status)
+                        .unwrap_or(0);
+                    let retry_enabled = self.reliability.retry_enabled;
+                    let codes = self.reliability.retry_error_codes.clone();
+                    crate::reliability::desktop_owns_engine_retry(
+                        retry_enabled,
+                        code,
+                        &codes,
+                        remote_tab,
+                    )
+                };
+                if owns_engine_retry {
+                    // 桌面层接管引擎重试：中止引擎自己的退避，退避文案与状态位静音。
+                    self.retry_takeover.insert(tab_id.clone());
+                    let _ = self.send(&tab_id, "abort_retry", serde_json::json!({}));
+                }
+                let retry_takeover = self.retry_takeover.contains(&tab_id)
+                    && matches!(kind.as_str(), "auto_retry_start" | "auto_retry_end");
                 if matches!(
                     kind.as_str(),
-                    "btw_delta" | "btw_record" | "subagent_lifecycle" | "subagent_progress"
+                    "btw_delta"
+                        | "btw_record"
+                        | "subagent_lifecycle"
+                        | "subagent_progress"
+                        | "todo_auto_clear"
                 ) {
                     let task_id = self
                         .identities
@@ -2201,6 +3012,7 @@ impl Actor {
                         let fields = match method {
                             "ask" => crate::workbench::automatic_ask_fields(&value),
                             "form" => crate::workbench::automatic_form_fields(&value),
+                            "select" => crate::ui_request::automatic_approval_fields(&value),
                             _ => None,
                         };
                         if let Some(fields) = fields {
@@ -2209,11 +3021,27 @@ impl Actor {
                         }
                     }
                     if matches!(method, "setStatus" | "setWidget") {
+                        if method == "setStatus" {
+                            let _ = self.updates.send(Update::ExtensionStatus {
+                                task_id: task_id.clone(),
+                                request: value.clone(),
+                            });
+                        }
+                        if method == "setWidget" {
+                            let _ = self.updates.send(Update::ExtensionWidget {
+                                task_id: task_id.clone(),
+                                widget: value.clone(),
+                            });
+                        }
                         let _ = self.respond_ui(&tab_id, &request_id, &serde_json::json!({}));
                         return;
                     }
                     if matches!(method, "notify" | "open_url") {
                         let fields = if method == "notify" {
+                            let _ = self.updates.send(Update::ExtensionNotice {
+                                text: crate::extension_widgets::notify_text(&value),
+                                task_id: task_id.clone(),
+                            });
                             serde_json::json!({"confirmed": true})
                         } else {
                             if let Some(url) = value.get("url").and_then(Value::as_str) {
@@ -2241,6 +3069,16 @@ impl Actor {
                 }
                 if kind == "ready" {
                     self.mark_ready(&tab_id);
+                    if self.recovery_continue.remove(&tab_id) {
+                        let _ = self.send(
+                            &tab_id,
+                            "prompt",
+                            serde_json::json!({
+                                "message": crate::reliability::recovery_continue_prompt(),
+                                "streamingBehavior": "followUp"
+                            }),
+                        );
+                    }
                     return;
                 }
                 if kind == "goal_updated" {
@@ -2271,8 +3109,34 @@ impl Actor {
                         && value.get("isTerminal").and_then(Value::as_bool) != Some(false));
                 let restoring_history =
                     self.restored.contains(&tab_id) || self.expecting_history.contains(&tab_id);
+                let now_ms = crate::workbench::now_ms().max(0) as u64;
                 if kind == "agent_start" && !restoring_history {
                     self.active_turns.insert(tab_id.clone());
+                    self.retry_takeover.remove(&tab_id);
+                    self.nudge_deadlines.remove(&tab_id);
+                    self.turn_activities
+                        .entry(tab_id.clone())
+                        .or_default()
+                        .note_turn_start(now_ms);
+                } else {
+                    let activity = self.turn_activities.entry(tab_id.clone()).or_default();
+                    activity.note_turn_progress(&kind, now_ms);
+                    if kind == "agent_end" && terminal && !restoring_history {
+                        activity.mark_inactive();
+                    }
+                }
+                if kind == "message_update" {
+                    if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                        transcript.set_recovery_phase(Some("idle"));
+                    }
+                }
+                if self.recovery_attempts.get(&tab_id).copied().unwrap_or(0) > 0
+                    && self
+                        .turn_activities
+                        .get(&tab_id)
+                        .is_some_and(|activity| activity.responded)
+                {
+                    self.recovery_attempts.insert(tab_id.clone(), 0);
                 }
                 if matches!(kind.as_str(), "agent_start" | "agent_end") {
                     self.set_run_state(&tab_id, kind == "agent_start" || !terminal, None);
@@ -2289,11 +3153,22 @@ impl Actor {
                         .unwrap_or_else(|| tab_id.clone());
                     let _ = self.updates.send(Update::TurnFinished { task_id });
                 }
+                let system_line = crate::reliability::frame_system_line(&kind, &value, retry_takeover);
                 if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
                     transcript.apply_frame(&value);
+                    if let Some((line_kind, text)) = system_line {
+                        transcript.push_system_line(line_kind, text);
+                    }
                     self.publish(&tab_id);
                 }
+                if kind == "auto_retry_end" {
+                    self.retry_takeover.remove(&tab_id);
+                }
                 if kind == "agent_end" && terminal && !restoring_history {
+                    if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                        transcript.set_retry_in_flight(false);
+                    }
+                    self.retry_takeover.remove(&tab_id);
                     let task_id = self
                         .identities
                         .get(&tab_id)
@@ -2346,10 +3221,24 @@ impl Actor {
                         {
                             let actions =
                                 state.on_empty_turn(&turn_key, settings.empty_turn_resume_enabled);
+                            if actions.is_empty()
+                                && state.empty_turn_attempts
+                                    >= crate::reliability::EMPTY_TURN_RESUME_LIMIT
+                                && state.handled_turn_key.as_deref() != Some(turn_key.as_str())
+                            {
+                                let text = crate::reliability::empty_turn_gave_up(
+                                    state.empty_turn_attempts,
+                                );
+                                self.notice(&tab_id, &text);
+                            }
                             for action in actions {
                                 self.apply_reliability_action(&tab_id, action);
                             }
                         }
+                    }
+                    self.nudge_deadlines.remove(&tab_id);
+                    if failed {
+                        self.maybe_repair_max_tokens(&tab_id, &error_text, &current);
                     }
                     self.finish_management_run(&tab_id, !failed, &error_text);
                     let _ = task_id;
@@ -2360,6 +3249,114 @@ impl Actor {
                 code,
                 detail,
             } => {
+                let remote_tab = self
+                    .workspaces
+                    .get(&tab_id)
+                    .is_some_and(|cwd| cwd.starts_with(omp_core::sidebar_state::REMOTE_PROJECT_PREFIX));
+                if remote_tab {
+                    // 远程会话进程退出：保留会话条目与历史，标记连接丢失供告警条展示。
+                    self.running.insert(tab_id.clone(), false);
+                    self.active_turns.remove(&tab_id);
+                    self.retry_takeover.remove(&tab_id);
+                    if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
+                        transcript.busy = false;
+                        transcript.awaiting_response = false;
+                        transcript.last_error =
+                            Some(crate::connection_banner::DISCONNECTED_TEXT.to_string());
+                        self.publish(&tab_id);
+                    }
+                    let task_id = self
+                        .identities
+                        .get(&tab_id)
+                        .cloned()
+                        .unwrap_or_else(|| tab_id.clone());
+                    let _ = self.updates.send(Update::ConnectionLost {
+                        task_id: task_id.clone(),
+                    });
+                    let _ = self.updates.send(Update::ReliabilityNotice {
+                        task_id,
+                        text: crate::connection_banner::DISCONNECTED_TEXT.to_string(),
+                    });
+                    return;
+                }
+                let stderr = detail.clone().unwrap_or_default();
+                let reason = crate::session_exit_reason::classify_omp_exit(&stderr);
+                if let Some(reason) = reason {
+                    if self.exit_guides.should_show(reason) {
+                        if let Some(guidance) = crate::session_exit_reason::exit_guidance(reason) {
+                            self.notice(&tab_id, guidance);
+                        }
+                    }
+                }
+                let fallback_model = crate::settings::store::load(&self.dirs)
+                    .map(|values| values.default_model)
+                    .unwrap_or_default();
+                let recorded = crate::session_exit_reason::restore_failed_model(&stderr);
+                let usable_recorded = (!recorded.is_empty()
+                    && self
+                        .model_candidates(&tab_id)
+                        .iter()
+                        .any(|candidate| candidate.selector == recorded))
+                .then_some(recorded.as_str())
+                .unwrap_or("");
+                let tried = self.fallback_fired.entry(tab_id.clone()).or_default();
+                if let Some(fallback) = crate::session_exit_reason::pick_session_fallback(
+                    reason,
+                    tried,
+                    &fallback_model,
+                    usable_recorded,
+                ) {
+                    tried.insert(fallback);
+                    use crate::session_exit_reason::SessionFallback;
+                    let (kind, model, resume, text) = match fallback {
+                        SessionFallback::Model => {
+                            let label = if fallback_model.trim().is_empty() {
+                                "默认模型".to_string()
+                            } else {
+                                fallback_model.clone()
+                            };
+                            (
+                                "model",
+                                (!fallback_model.trim().is_empty()).then(|| fallback_model.clone()),
+                                false,
+                                format!("模型 {label} 不可用，已回退 omp 默认模型并重开会话"),
+                            )
+                        }
+                        SessionFallback::SessionModel => {
+                            let model = if fallback_model.trim().is_empty() {
+                                usable_recorded.to_string()
+                            } else {
+                                fallback_model.clone()
+                            };
+                            (
+                                "session-model",
+                                Some(model.clone()),
+                                false,
+                                format!(
+                                    "该会话记录的模型已失效，已改用 {model} 重新打开（对话记录不丢）"
+                                ),
+                            )
+                        }
+                        SessionFallback::Resume => (
+                            "resume",
+                            None,
+                            true,
+                            "原历史会话不存在（可能已被删除），已自动新建会话".to_string(),
+                        ),
+                    };
+                    let task_id = self
+                        .identities
+                        .get(&tab_id)
+                        .cloned()
+                        .unwrap_or_else(|| tab_id.clone());
+                    let _ = self.updates.send(Update::SessionFallback {
+                        task_id,
+                        kind: kind.to_string(),
+                        model,
+                        resume,
+                        text,
+                    });
+                }
                 self.tabs.remove(&tab_id);
                 self.clear_task_state(&tab_id);
                 self.goal_states.remove(&tab_id);
@@ -2376,13 +3373,20 @@ impl Actor {
                 self.lean_tabs.remove(&tab_id);
                 self.pending_goals.remove(&tab_id);
                 self.max_costs.remove(&tab_id);
+                // 进程没了但界面可能还挂着「已发送」的提示词：
+                // 把失败显式回填，界面才会清掉发送态并把草稿还原回来。
+                let exit_error = detail
+                    .clone()
+                    .or_else(|| code.map(|code| format!("omp 退出（{code}）")))
+                    .unwrap_or_else(|| "会话进程已退出".to_string());
                 if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
                     transcript.busy = false;
                     transcript.awaiting_response = false;
-                    transcript.last_error =
-                        detail.or_else(|| code.map(|code| format!("omp 退出（{code}）")));
+                    transcript.last_error = Some(exit_error.clone());
                     self.publish(&tab_id);
                 }
+                self.set_run_state(&tab_id, false, Some(exit_error.clone()));
+                self.set_error(&tab_id, exit_error);
                 let _ = self.updates.send(Update::Closed {
                     task_id: tab_id.clone(),
                 });
@@ -2395,12 +3399,100 @@ impl Actor {
                     let _ = self.refresh_catalog(false);
                 }
             }
+            omp_core::host::Event::Other { name, payload } => {
+                if name == "app-control-ui-request" {
+                    if let Some(request) = omp_core::app_control::parse_ui_request(&payload) {
+                        omp_core::app_control::enqueue_ui_request(request.clone());
+                        let _ = self.updates.send(Update::AppControlRequest { request });
+                    }
+                } else if name == omp_core::cross_session::EVENT_STARTED {
+                    if let Some(event) = omp_core::cross_session::parse_event(&payload) {
+                        let _ = self.updates.send(Update::CrossSessionStarted { event });
+                    }
+                } else if name == omp_core::cross_session::EVENT_AWAITING_UI {
+                    if let Some(event) = omp_core::cross_session::parse_event(&payload) {
+                        let _ = self.updates.send(Update::CrossSessionAwaitingUi { event });
+                    }
+                }
+            }
             _ => {}
         }
     }
 }
 
+/// `set_event_filter` 订阅的事件白名单：缺哪类帧就收不到（对齐 Tauri session-events.ts）。
+pub(crate) const EVENT_FILTER: &[&str] = &[
+    "agent_start",
+    "agent_end",
+    "turn_end",
+    "message_start",
+    "message_update",
+    "message_end",
+    "tool_execution_start",
+    "tool_execution_update",
+    "tool_execution_end",
+    "session_info_update",
+    "model_changed",
+    "thinking_level_changed",
+    "extension_ui_request",
+    "prompt_result",
+    "session_settled",
+    "notice",
+    "command_output",
+    "btw_delta",
+    "btw_record",
+    "subagent_lifecycle",
+    "subagent_progress",
+    "goal_updated",
+    "queue_update",
+    "auto_retry_start",
+    "auto_retry_end",
+    "auto_compaction_start",
+    "auto_compaction_end",
+    "manual_compaction_start",
+    "manual_compaction_end",
+    "retry_fallback_applied",
+    "retry_fallback_succeeded",
+    "todo_auto_clear",
+    "config_warnings_changed",
+    "advisor_yielded",
+    "advisor_catchup_start",
+    "advisor_catchup_end",
+    "ttsr_triggered",
+    "extension_error",
+];
+
 pub(crate) const LEAN_CLI_FLAGS: &[&str] = &["--no-skills", "--no-extensions", "--no-lsp"];
+
+/// 解析远程项目键 `remote:<hostId>:<workspace>` 为主机与远端工作区；本机项目返回 `Ok(None)`。
+pub(crate) fn remote_target_for_project(
+    dirs: &omp_core::host::AppDirs,
+    cwd: &str,
+) -> Result<Option<(String, String)>, String> {
+    let Some(rest) = cwd.strip_prefix(omp_core::sidebar_state::REMOTE_PROJECT_PREFIX) else {
+        return Ok(None);
+    };
+    let Some((host_id, workspace)) = rest.split_once(':') else {
+        return Err(format!("远程项目键格式不正确：{cwd}"));
+    };
+    if host_id.trim().is_empty() || !omp_core::sidebar_state::is_remote_path_like(workspace) {
+        return Err(format!("远程项目键缺少主机或远端路径：{cwd}"));
+    }
+    let backend = omp_core::sidebar_state::ProjectsState::load(dirs)
+        .ok()
+        .and_then(|state| {
+            state
+                .projects
+                .get(cwd)
+                .and_then(|meta| meta.remote.as_ref())
+                .map(|remote| remote.backend.clone())
+        })
+        .unwrap_or_else(|| "omp".into());
+    if !backend.eq_ignore_ascii_case("omp") {
+        return Err(format!("暂不支持 {backend} 远程项目会话"));
+    }
+    Ok(Some((host_id.to_string(), workspace.to_string())))
+}
 
 pub(crate) fn lean_cli_flags() -> Vec<String> {
     LEAN_CLI_FLAGS
@@ -2432,8 +3524,18 @@ pub(crate) fn trim_lean_injections(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+// 唤醒回调只弱持有发送端：SessionActor 释放后通道断开，worker 可正常退出。
+fn weak_waker(commands: &Arc<Sender<Command>>) -> events::Waker {
+    let weak = Arc::downgrade(commands);
+    Arc::new(move || {
+        if let Some(commands) = weak.upgrade() {
+            let _ = commands.send(Command::Wake);
+        }
+    })
+}
+
 pub struct SessionActor {
-    commands: Option<Sender<Command>>,
+    commands: Option<Arc<Sender<Command>>>,
     updates: Receiver<Update>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -2442,8 +3544,14 @@ impl SessionActor {
     pub fn new(dirs: omp_core::host::AppDirs) -> Self {
         events::install();
         let (command_tx, command_rx) = mpsc::channel();
+        let command_tx = Arc::new(command_tx);
+        let waker = weak_waker(&command_tx);
+        events::set_waker(&waker);
         let (update_tx, update_rx) = mpsc::channel();
-        let worker = thread::spawn(move || Actor::new(dirs, command_rx, update_tx).run());
+        let worker = thread::spawn(move || {
+            let _waker = waker;
+            Actor::new(dirs, command_rx, update_tx).run();
+        });
         let actor = Self {
             commands: Some(command_tx),
             updates: update_rx,
@@ -2523,6 +3631,28 @@ mod tests {
     fn actor() -> (Actor, omp_core::host::AppDirs, tempfile::TempDir) {
         let (actor, dirs, temp, _) = actor_with_updates();
         (actor, dirs, temp)
+    }
+
+    #[test]
+    fn wake_command_is_a_no_op() {
+        let (mut actor, _dirs, _temp, updates) = actor_with_updates();
+        actor.handle(Command::Wake).unwrap();
+        assert!(updates.try_recv().is_err());
+    }
+
+    #[test]
+    fn weak_waker_does_not_keep_actor_channel_alive() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let waker = weak_waker(&tx);
+        waker();
+        assert!(matches!(rx.try_recv(), Ok(Command::Wake)));
+        drop(tx);
+        waker();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 
     #[test]
@@ -3168,7 +4298,7 @@ mod tests {
 
     #[test]
     fn non_interactive_requests_are_acknowledged_without_approval() {
-        let (mut actor, _dirs, _temp) = actor();
+        let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
         let tab_id = "gpui-new-status";
         actor.tabs.insert(tab_id.into(), tab_id.into());
         actor
@@ -3193,6 +4323,19 @@ mod tests {
             assert!(!actor.approvals.contains_key(id));
             assert!(!actor.transcripts[tab_id].awaiting_response);
         }
+        let updates: Vec<Update> = updates.try_iter().collect();
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::ExtensionStatus { request, .. } if request["statusKey"] == "test"
+        )));
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::ExtensionWidget { widget, .. } if widget["id"] == "widget-1"
+        )));
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::ExtensionNotice { text, .. } if text == "test"
+        )));
     }
 
     #[test]
@@ -3211,6 +4354,90 @@ mod tests {
         };
         assert!(open(Some(f64::NAN)).is_err());
         assert!(open(Some(0.0)).is_err());
+    }
+
+    #[test]
+    fn prompt_to_missing_process_reports_failure_to_the_ui() {
+        // 进程没注册时发提示词：必须回填可见错误，而不是只写日志。
+        let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
+        let tab_id = "gpui-new-missing-process";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        actor.running.insert(tab_id.into(), true);
+        // 会话已就绪：提示词会直接发出去，于是碰到「进程没注册」。
+        actor.ready_tabs.insert(tab_id.into());
+        actor.history_done.insert(tab_id.into());
+        let error = actor
+            .handle(Command::Prompt {
+                task_id: tab_id.into(),
+                message: "你好".into(),
+                model: None,
+                thinking: None,
+                images: Vec::new(),
+                max_cost: None,
+                steer: false,
+            })
+            .unwrap_err();
+        assert!(error.contains("没有运行中的会话"), "错误文本：{error}");
+        // handle 内部已经回填过，run() 不应再推一次。
+        assert!(actor.last_failure.is_some());
+        assert!(updates.try_iter().any(|update| matches!(update,
+            Update::RunState { task_id: id, running: false, error: Some(text) }
+                if id == tab_id && text.contains("没有运行中的会话")
+        )));
+        assert!(!actor.running[tab_id], "失败后必须解除运行态");
+    }
+
+    #[test]
+    fn report_failure_pushes_run_state_error_for_unknown_session() {
+        let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
+        actor.report_failure(Some("gpui-new-report"), "发送失败：测试");
+        assert!(updates.try_iter().any(|update| matches!(update,
+            Update::RunState { task_id, running: false, error: Some(error) }
+                if task_id == "gpui-new-report" && error.contains("发送失败")
+        )));
+    }
+
+    #[test]
+    fn set_model_timeout_keeps_the_prompt_alive() {
+        // 切模型超时不应该把用户提示词丢掉：降级为按当前设置继续发。
+        let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
+        let tab_id = "gpui-new-deferred-timeout";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        let payload = serde_json::json!({"message": "你好", "streamingBehavior": "followUp"});
+        actor.after_response.insert(
+            "set-model-timeout".into(),
+            DeferredPrompt {
+                task_id: tab_id.into(),
+                payload: payload.clone(),
+                thinking: None,
+            },
+        );
+        actor.pending.insert(
+            "set-model-timeout".into(),
+            PendingRequest {
+                tab_id: tab_id.into(),
+                command: "set_model".into(),
+                deadline: Instant::now() - Duration::from_secs(1),
+            },
+        );
+        actor.expire_requests();
+        assert!(actor.after_response.is_empty(), "超时后延迟提示词要被处理");
+        // 会话尚未 ready：提示词进入排队而不是被丢弃。
+        let queued = actor
+            .history_waiters
+            .get(tab_id)
+            .and_then(|items| items.last())
+            .map(|(_, payload)| payload.clone());
+        assert_eq!(queued, Some(payload), "提示词不能静默消失");
+        assert!(updates.try_iter().any(|update| matches!(update,
+            Update::ReliabilityNotice { text, .. } if text.contains("请求超时")
+        )));
     }
 
     #[test]
@@ -3474,6 +4701,42 @@ mod tests {
     }
 
     #[test]
+    fn remote_target_parses_remote_project_keys_and_rejects_hermes() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        assert!(omp_core::app_state::initialize(&dirs));
+        assert_eq!(
+            remote_target_for_project(&dirs, "F:/demo").unwrap(),
+            None
+        );
+        let (key, _) =
+            omp_core::sidebar_state::add_remote_project(&dirs, "h1", "/srv/app", "omp", "演示")
+                .unwrap();
+        assert_eq!(
+            remote_target_for_project(&dirs, &key).unwrap(),
+            Some(("h1".into(), "/srv/app".into()))
+        );
+        assert!(remote_target_for_project(&dirs, "remote:h1").is_err());
+        assert!(remote_target_for_project(&dirs, "remote:h1:relative").is_err());
+        let (hermes_key, _) = omp_core::sidebar_state::add_remote_project(
+            &dirs,
+            "h1",
+            "/srv/hermes",
+            "hermes",
+            "Hermes",
+        )
+        .unwrap();
+        assert!(remote_target_for_project(&dirs, &hermes_key).is_err());
+        omp_core::app_state::release_writer(&dirs);
+    }
+
+    #[test]
     fn session_identity_keeps_workspace_and_alias_maps_back() {
         let (mut actor, _, _temp) = actor();
         actor.tabs.insert("gpui-new-1".into(), "gpui-new-1".into());
@@ -3490,5 +4753,231 @@ mod tests {
         );
         assert_eq!(actor.alias_of("real-1").as_deref(), Some("gpui-new-1"));
         assert_eq!(actor.tab_id("real-1").as_deref(), Some("gpui-new-1"));
+    }
+
+    #[test]
+    fn session_created_reports_real_id_alive_state() {
+        let (mut actor, _, _temp, updates) = actor_with_updates();
+        actor.tabs.insert("gpui-new-1".into(), "gpui-new-1".into());
+        actor.session_created(
+            "gpui-new-1",
+            &serde_json::json!({"sessionId": "real-alive-1"}),
+        );
+        assert!(updates.try_iter().any(|update| matches!(
+            update,
+            Update::SessionAlive { task_id, alive: false } if task_id == "real-alive-1"
+        )));
+    }
+
+    #[test]
+    fn shutdown_reports_session_not_alive() {
+        let (mut actor, _, _temp, updates) = actor_with_updates();
+        actor.handle(Command::Shutdown {
+            task_id: "tab-stop-1".into(),
+        });
+        assert!(updates.try_iter().any(|update| matches!(
+            update,
+            Update::SessionAlive { task_id, alive: false } if task_id == "tab-stop-1"
+        )));
+    }
+
+    #[test]
+    fn 事件白名单包含等待过程与扩展错误九个帧类型() {
+        for expected in [
+            "extension_error",
+            "advisor_catchup_start",
+            "advisor_catchup_end",
+            "advisor_yielded",
+            "ttsr_triggered",
+            "config_warnings_changed",
+            "todo_auto_clear",
+            "retry_fallback_applied",
+            "retry_fallback_succeeded",
+        ] {
+            assert!(
+                EVENT_FILTER.contains(&expected),
+                "set_event_filter 订阅负载缺少 {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn 扩展错误帧写入系统行并刷新失败三件套() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-ext-error";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"extension_error","error":"插件崩了","timestamp":1700000000000_i64}),
+        );
+        let transcript = actor.transcripts.get(tab_id).unwrap();
+        assert_eq!(transcript.last_error.as_deref(), Some("插件崩了"));
+        assert_eq!(transcript.last_error_status, Some(0));
+        assert_eq!(transcript.last_failure_at, Some(1700000000000));
+        assert!(transcript
+            .messages
+            .iter()
+            .any(|message| message.role == "system" && message.text == "扩展错误：插件崩了"));
+    }
+
+    #[test]
+    fn 引擎重试在桌面接管时静音且不打等待系统行() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-retry-takeover";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.reliability.retry_enabled = true;
+        actor.reliability.retry_error_codes = vec![429];
+        let mut transcript = Transcript::default();
+        transcript.last_error_status = Some(429);
+        actor.transcripts.insert(tab_id.into(), transcript);
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1000}),
+        );
+        assert!(actor.retry_takeover.contains(tab_id));
+        let transcript = actor.transcripts.get(tab_id).unwrap();
+        assert!(
+            !transcript
+                .messages
+                .iter()
+                .any(|message| message.text.contains("秒后自动重试")),
+            "桌面接管时不得出现引擎退避文案"
+        );
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}),
+        );
+        assert!(!actor.retry_takeover.contains(tab_id));
+    }
+
+    #[test]
+    fn 引擎重试与压缩降级帧产生系统行回执() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-system-lines";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        actor.reliability.retry_enabled = false;
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_compaction_start","reason":"threshold"}),
+        );
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_compaction_end","skipped":true,"errorMessage":"Nothing to compact"}),
+        );
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":2000}),
+        );
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}),
+        );
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"retry_fallback_applied","from":"p/a","to":"p/b"}),
+        );
+        let texts: Vec<String> = actor
+            .transcripts
+            .get(tab_id)
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .map(|message| message.text.clone())
+            .collect();
+        for expected in [
+            "上下文接近上限，引擎正在自动压缩…",
+            "引擎检查后无需压缩：Nothing to compact",
+            "请求失败，2 秒后自动重试（第 2/3 次）",
+            "已取消引擎的自动重试",
+            "模型降级：p/a → p/b",
+        ] {
+            assert!(texts.iter().any(|text| text == expected), "缺少系统行：{expected}");
+        }
+    }
+
+    #[test]
+    fn 重试在途标志在发出时置位并在回合结束复位() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-retry-in-flight";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        actor.apply_reliability_action(tab_id, crate::reliability::ReliabilityAction::RetryNow);
+        assert!(actor.transcripts.get(tab_id).unwrap().retry_in_flight);
+        actor.active_turns.insert(tab_id.into());
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({"type":"agent_end","stopReason":"stop"}),
+        );
+        assert!(!actor.transcripts.get(tab_id).unwrap().retry_in_flight);
+    }
+
+    #[test]
+    fn todo自动清空转发给界面且不改系统行() {
+        let (mut actor, _dirs, _temp, updates) = actor_with_updates();
+        let tab_id = "gpui-todo-clear";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        apply_frame(&mut actor, tab_id, serde_json::json!({"type":"todo_auto_clear"}));
+        let frames: Vec<Value> = updates
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::Frame { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].get("type").and_then(Value::as_str), Some("todo_auto_clear"));
+        assert!(actor.transcripts.get(tab_id).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn 远程会话进程退出保留历史并发出连接丢失() {
+        let (mut actor, _dirs, _temp, updates) = actor_with_updates();
+        let tab_id = "gpui-remote-exit";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.running.insert(tab_id.into(), true);
+        actor.workspaces.insert(
+            tab_id.into(),
+            format!("{}host-1:/srv/app", omp_core::sidebar_state::REMOTE_PROJECT_PREFIX),
+        );
+        let mut transcript = Transcript::default();
+        transcript.push_system_line("notice", "已有历史");
+        actor.transcripts.insert(tab_id.into(), transcript);
+        actor.apply_event(omp_core::host::Event::Exit {
+            tab_id: tab_id.into(),
+            code: Some(1),
+            detail: Some("ssh disconnected".into()),
+        });
+        let updates: Vec<_> = updates.try_iter().collect();
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, Update::ConnectionLost { task_id } if task_id == tab_id)));
+        assert!(actor.tabs.contains_key(tab_id), "远程退出保留会话条目");
+        let transcript = actor.transcripts.get(tab_id).unwrap();
+        assert!(transcript.messages.iter().any(|message| message.text == "已有历史"));
+        assert_eq!(
+            transcript.last_error.as_deref(),
+            Some(crate::connection_banner::DISCONNECTED_TEXT)
+        );
     }
 }

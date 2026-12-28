@@ -13,12 +13,14 @@ omp 编码代理桌面客户端的原生 GPUI 实现，独立于 Tauri 版 `ompD
 
 ```bash
 cargo build -p desktop-gpui
+cargo run -p desktop-gpui --features console # 开发时保留控制台日志
 cargo test -p omp-core
 cargo test -p desktop-gpui --lib
 cargo test -p desktop-gpui --test status_window
 ```
 
 - 版本号唯一来源：`desktop-gpui/Cargo.toml`（`build.rs` 读取并注入 `OMP_APP_VERSION`）。
+- Windows 发布包默认不创建控制台窗口；本地调试可用 `--features console` 查看日志。
 - 打包隔离测试包：`pnpm gpui:build:test`（产物在 `artifacts/gpui-test/`，应用标识 `.test`）。
 - 真机测试台账：`pnpm test:manual -- --json`，记录用 `pnpm test:manual -- record ...`，改完 JSON 跑 `pnpm test:manual:sync` 重新生成 Markdown。
 - 脚本单测：`pnpm test:scripts`。

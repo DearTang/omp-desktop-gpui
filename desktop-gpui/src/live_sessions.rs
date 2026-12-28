@@ -17,7 +17,7 @@ pub struct LiveSession {
     pub session: SessionMeta,
     pub project: String,
     pub keep_alive: bool,
-    /// 三档：运行中 / 已完成 / 失败。
+    /// 三档：运行中 / 已完成 / 失败；Stopped 为存活但还没跑过回合（不进计数）。
     pub tone: Tone,
 }
 
@@ -26,6 +26,7 @@ pub enum Tone {
     Running,
     Done,
     Failed,
+    Stopped,
 }
 
 pub struct LiveSessions {
@@ -61,8 +62,7 @@ impl Render for LiveSessions {
             .iter()
             .filter(|item| item.tone == Tone::Failed)
             .count();
-        let weak = workbench.clone();
-        let mut trigger = div()
+        let trigger = div()
             .id("live-sessions-trigger")
             .test_support()
             .h(px(26.0))
@@ -75,7 +75,7 @@ impl Render for LiveSessions {
             .bg(if open { p.bg_elevated } else { p.bg_surface })
             .text_xs()
             .text_color(p.text_secondary)
-            .child(my_gpui_kit::MyIcon::new("Monitor").size(px(13.0)))
+            .child(my_gpui_kit::MyIcon::new("Monitor").size(px(crate::ui_metrics::icon::INLINE)))
             .child(div().child("运行中会话"))
             .child(counter("live-count-running", running, p.success))
             .when(done > 0, |this| {
@@ -83,133 +83,144 @@ impl Render for LiveSessions {
             })
             .when(failed > 0, |this| {
                 this.child(counter("live-count-failed", failed, p.danger))
-            })
-            .on_click(move |_, _, cx| {
-                weak.update(cx, |wb, cx| {
-                    wb.live_sessions_open = !wb.live_sessions_open;
-                    cx.notify();
-                });
             });
-        let mut column = div()
-            .id("live-sessions")
+        let mut list = div()
+            .id("live-sessions-list")
+            .w_full()
+            .max_h(px(320.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
-            .child(trigger);
-        if open {
-            let mut list = div()
-                .id("live-sessions-list")
-                .w(px(340.0))
-                .max_h(px(320.0))
-                .overflow_y_scroll()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(p.border_base)
-                .bg(p.bg_elevated)
-                .p_1()
-                .flex()
-                .flex_col()
-                .gap_1();
-            if sessions.is_empty() {
-                list = list.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child("当前没有进程存活的会话"),
-                );
-            }
-            for item in sessions {
-                let id = item.session.id.clone();
-                let meta = item.session.clone();
-                let entity = view.clone();
-                let close_entity = view.clone();
-                let close_id = id.clone();
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("live-session-{id}")))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .flex_shrink_0()
-                                .rounded(px(3.0))
-                                .bg(match item.tone {
-                                    Tone::Running => p.success,
-                                    Tone::Done => p.warning,
-                                    Tone::Failed => p.danger,
-                                }),
-                        )
-                        .child(div().min_w_0().flex_1().truncate().text_xs().child(
-                            if item.session.title.is_empty() {
+            .p_1()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary)
+                    .child("运行中会话"),
+            );
+        if sessions.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("当前没有进程存活的会话"),
+            );
+        }
+        for item in sessions {
+            let id = item.session.id.clone();
+            let meta = item.session.clone();
+            let entity = view.clone();
+            let close_entity = view.clone();
+            let close_id = id.clone();
+            let dot_color = match item.tone {
+                Tone::Running => Some(p.success),
+                Tone::Done => Some(p.warning),
+                Tone::Failed => Some(p.danger),
+                Tone::Stopped => None,
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("live-session-{id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .when_some(dot_color, |this, color| this.bg(color)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .child(if item.session.title.is_empty() {
                                 "未命名会话".to_string()
                             } else {
                                 item.session.title.clone()
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.text_tertiary)
-                                .child(item.project.clone()),
-                        )
-                        .when(item.keep_alive, |this| {
-                            this.child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(p.accent),
-                            )
-                        })
-                        .child(
-                            my_gpui_kit::MyIconButton::new(
-                                SharedString::from(format!("live-session-close-{id}")),
-                                "Close",
-                            )
-                            .size(px(14.0))
-                            .accessibility_label("结束会话")
-                            .on_click(move |_, cx| {
-                                let id = close_id.clone();
-                                close_entity.update(cx, |this, cx| {
-                                    this.workbench
-                                        .read(cx)
-                                        .actor
-                                        .send(crate::session_actor::Command::Shutdown { task_id: id });
-                                    my_gpui_kit::services::toast(
-                                        cx,
-                                        "已结束会话进程",
-                                        my_gpui_kit::ToastOptions {
-                                            kind: Some(my_gpui_kit::FeedbackKind::Success),
-                                            ..Default::default()
-                                        },
-                                    );
-                                });
                             }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(item.project.clone()),
+                    )
+                    .when(item.keep_alive, |this| {
+                        this.child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(p.accent),
                         )
-                        .on_click(move |_, _, cx| {
-                            let meta = meta.clone();
-                            entity.update(cx, |this, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.live_sessions_open = false;
-                                    wb.open_session(&meta, cx);
-                                });
+                    })
+                    .child(
+                        my_gpui_kit::MyIconButton::new(
+                            SharedString::from(format!("live-session-close-{id}")),
+                            "Close",
+                        )
+                        .size(px(crate::ui_metrics::icon::BUTTON))
+                        .accessibility_label("结束会话")
+                        .tooltip("结束会话")
+                        .on_click(move |_, cx| {
+                            let id = close_id.clone();
+                            close_entity.update(cx, |this, cx| {
+                                this.workbench
+                                    .read(cx)
+                                    .actor
+                                    .send(crate::session_actor::Command::Shutdown { task_id: id });
+                                my_gpui_kit::services::toast(
+                                    cx,
+                                    "已结束会话进程",
+                                    my_gpui_kit::ToastOptions {
+                                        kind: Some(my_gpui_kit::FeedbackKind::Success),
+                                        ..Default::default()
+                                    },
+                                );
                             });
                         }),
-                );
-            }
-            column = column.child(list);
+                    )
+                    .on_click(move |_, _, cx| {
+                        let meta = meta.clone();
+                        entity.update(cx, |this, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.live_sessions_open = false;
+                                wb.open_session(&meta, cx);
+                            });
+                        });
+                    }),
+            );
         }
-        column
+        let weak = workbench;
+        my_gpui_kit::MyPopover::new("live-sessions-popover")
+            .placement(my_gpui_kit::PopoverPlacement::BottomEnd)
+            .controlled()
+            .width(px(340.0))
+            .open(open)
+            .on_open_change(move |open, _window, cx| {
+                weak.update(cx, |wb, cx| {
+                    wb.live_sessions_open = open;
+                    cx.notify();
+                });
+            })
+            .trigger(trigger)
+            .content(list)
     }
 }
 
@@ -224,6 +235,23 @@ fn counter(id: &'static str, count: usize, color: my_gpui_kit::Hsla) -> impl Int
         .child(count.to_string())
 }
 
+/// 单个会话的存活判定与三档状态：只看进程存活（alive），空闲但进程还在的会话
+/// 同样在列（对应 Tauri `LiveSessionsPanel` 的 `isTaskAlive` + `visibleRunState`）。
+fn live_tone(alive: bool, failed: bool, running: bool, has_history: bool) -> Option<Tone> {
+    if !alive {
+        return None;
+    }
+    Some(if failed {
+        Tone::Failed
+    } else if running {
+        Tone::Running
+    } else if has_history {
+        Tone::Done
+    } else {
+        Tone::Stopped
+    })
+}
+
 /// 存活会话：只收进程还在跑的（或保活的），排除已归档。
 pub fn live_sessions(cx: &App, workbench: &Entity<Workbench>) -> Vec<LiveSession> {
     let workbench = workbench.read(cx);
@@ -234,28 +262,52 @@ pub fn live_sessions(cx: &App, workbench: &Entity<Workbench>) -> Vec<LiveSession
         .sessions
         .iter()
         .filter(|session| !archived.iter().any(|item| &item.id == &session.id))
-        .filter(|session| {
-            workbench.running.get(&session.id).copied().unwrap_or(false)
-                || workbench.keep_alive.contains(&session.id)
-        })
-        .map(|session| {
-            let tone = if let Some(_) = workbench.failures.get(&session.id) {
-                Tone::Failed
-            } else if workbench.running.get(&session.id).copied().unwrap_or(false) {
-                Tone::Running
-            } else {
-                Tone::Done
-            };
-            LiveSession {
+        .filter_map(|session| {
+            let tone = live_tone(
+                workbench.alive.contains(&session.id),
+                workbench.failures.contains_key(&session.id),
+                workbench.running.get(&session.id).copied().unwrap_or(false),
+                workbench.transcripts.get(&session.id).is_some_and(|transcript| {
+                    transcript
+                        .messages
+                        .iter()
+                        .any(|message| message.role == "assistant")
+                }),
+            )?;
+            Some(LiveSession {
                 session: session.clone(),
                 project: workbench.project_display_name(&session.cwd),
                 keep_alive: workbench.keep_alive.contains(&session.id),
                 tone,
-            }
+            })
         })
         .collect();
     out.sort_by(|a, b| a.session.title.cmp(&b.session.title));
     out
+}
+
+/// 存活会话上限（`enforceLiveLimit`）：超过 `limit` 时关闭最久未活动的非运行/非保活/非当前会话。
+pub fn enforce_live_limit(workbench: &mut Workbench, limit: usize) -> Vec<String> {
+    let active = workbench.active_id.clone();
+    let candidates: Vec<omp_core::auto_compact::LiveCandidate> = workbench
+        .alive
+        .iter()
+        .map(|id| omp_core::auto_compact::LiveCandidate {
+            tab_id: id.clone(),
+            busy: workbench.is_session_busy(id),
+            keep_alive: workbench.keep_alive.contains(id),
+            last_frame_at_ms: workbench.last_frame_at.get(id).copied().unwrap_or(0),
+        })
+        .collect();
+    let evicted = omp_core::auto_compact::select_live_evictions(
+        &candidates,
+        limit,
+        active.as_deref(),
+    );
+    for id in &evicted {
+        workbench.shutdown_session(id);
+    }
+    evicted
 }
 
 #[cfg(test)]
@@ -267,5 +319,16 @@ mod tests {
         // 失败判定必须优先于运行中：一个还在跑的会话失败了要立刻显示红点。
         let failed = Tone::Failed;
         assert_ne!(failed, Tone::Running);
+    }
+
+    #[test]
+    fn idle_but_alive_session_stays_live() {
+        // 进程存活、回合已结束（running=false）的会话不能被当成已关闭剔除。
+        assert_eq!(live_tone(true, false, false, true), Some(Tone::Done));
+        assert_eq!(live_tone(true, false, false, false), Some(Tone::Stopped));
+        assert_eq!(live_tone(true, false, true, true), Some(Tone::Running));
+        assert_eq!(live_tone(true, true, false, true), Some(Tone::Failed));
+        // 进程已退出（alive=false）才不进列表，与保活标记无关。
+        assert_eq!(live_tone(false, false, false, true), None);
     }
 }

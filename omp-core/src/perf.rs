@@ -1,8 +1,11 @@
 //! 当前进程树的真实 CPU / 内存采样；不依赖 GPUI 或 Tauri。
 
 use std::collections::{HashMap, HashSet};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
 
 #[derive(Clone, Debug, Default)]
 pub struct ProcessReading {
@@ -29,12 +32,13 @@ pub enum ProcessCategory {
 }
 
 impl ProcessCategory {
+    /// 分类名对齐 Tauri 版 `omp.perfCategory` 词条（界面 / 引擎 / MCP 服务 / 用户项目工具）。
     pub fn label(self) -> &'static str {
         match self {
             Self::Ui => "界面",
             Self::Engine => "引擎",
-            Self::Mcp => "MCP",
-            Self::UserTool => "项目工具",
+            Self::Mcp => "MCP 服务",
+            Self::UserTool => "用户项目工具",
             Self::Other => "其他",
         }
     }
@@ -68,6 +72,37 @@ pub struct PerfSession {
 const TOP_PROCESSES: usize = 8;
 /// 会话条数上限。
 const MAX_SESSIONS: usize = 10;
+/// `omp ps` 的等待上限：daemon 查询本身是本地 IPC，超时即降级展示。
+const DAEMON_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 一个常驻 daemon 单元（`omp ps` 的 `reports[].units[]`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonUnit {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub state: String,
+    pub scope_kind: String,
+    pub scope_name: String,
+    pub pids: Vec<u32>,
+    /// 由本机进程采样按 pids 聚合；读取不到的进程不计。
+    pub working_set_bytes: u64,
+    pub leases: u32,
+    /// 仅 `policy.hold == "leases"` 时给出。
+    pub idle_ms: Option<u64>,
+    pub idle_at: Option<u64>,
+    pub idle_overdue: bool,
+}
+
+/// daemon 单元查询结果。`available == false` 表示未查到（未安装 / 失败 / 超时），
+/// `error` 写明降级原因。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonUnits {
+    pub available: bool,
+    pub daemon_pid: Option<u32>,
+    pub units: Vec<DaemonUnit>,
+    pub error: Option<String>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct PerfSnapshot {
@@ -82,6 +117,8 @@ pub struct PerfSnapshot {
     pub top_processes: Vec<PerfProcess>,
     /// 各会话子树占用；无会话标记时为空。
     pub sessions: Vec<PerfSession>,
+    /// daemon 单元（`omp ps`）；失败时 `available == false` 且 `error` 有原因。
+    pub daemon: DaemonUnits,
 }
 
 struct Baseline {
@@ -111,6 +148,9 @@ pub fn snapshot(_dirs: &crate::host::AppDirs) -> PerfSnapshot {
     let cpu_percent = sample_cpu(ticks);
     let categories = summarize_categories(&selected, &readings, root);
     let top_processes = top_processes(&selected);
+    let session_pids = crate::agent::shared_registry().session_pids();
+    let sessions = aggregate_sessions(&session_pids, &readings);
+    let daemon = probe_daemon(&readings);
     PerfSnapshot {
         cpu_percent,
         memory_bytes: working_set_bytes,
@@ -119,8 +159,287 @@ pub fn snapshot(_dirs: &crate::host::AppDirs) -> PerfSnapshot {
         process_count: selected.len(),
         categories,
         top_processes,
-        sessions: Vec::new(),
+        sessions,
+        daemon,
     }
+}
+
+/// 按会话子进程根件聚合占用：每个会话的子树取并集，按工作集降序截断。
+fn aggregate_sessions(
+    session_pids: &[(String, u32)],
+    readings: &[ProcessReading],
+) -> Vec<PerfSession> {
+    let by_pid: HashMap<u32, &ProcessReading> =
+        readings.iter().map(|reading| (reading.pid, reading)).collect();
+    let mut per_tab: HashMap<&str, HashSet<u32>> = HashMap::new();
+    for (tab_id, pid) in session_pids {
+        if !by_pid.contains_key(pid) {
+            continue;
+        }
+        per_tab
+            .entry(tab_id.as_str())
+            .or_default()
+            .extend(descendant_pids(*pid, readings));
+    }
+    let mut sessions: Vec<PerfSession> = per_tab
+        .into_iter()
+        .map(|(tab_id, pids)| {
+            let mut working_set_bytes = 0u64;
+            let mut commit_bytes = 0u64;
+            let mut process_count = 0usize;
+            for pid in pids {
+                if let Some(reading) = by_pid.get(&pid) {
+                    working_set_bytes =
+                        working_set_bytes.saturating_add(reading.working_set_bytes);
+                    commit_bytes = commit_bytes.saturating_add(reading.commit_bytes);
+                    process_count += 1;
+                }
+            }
+            PerfSession {
+                tab_id: tab_id.to_string(),
+                working_set_bytes,
+                commit_bytes,
+                process_count,
+            }
+        })
+        .filter(|session| session.process_count > 0)
+        .collect();
+    sessions.sort_by(|left, right| {
+        right
+            .working_set_bytes
+            .cmp(&left.working_set_bytes)
+            .then_with(|| left.tab_id.cmp(&right.tab_id))
+    });
+    sessions.truncate(MAX_SESSIONS);
+    sessions
+}
+
+fn daemon_unavailable(error: impl Into<String>) -> DaemonUnits {
+    DaemonUnits {
+        error: Some(error.into()),
+        ..Default::default()
+    }
+}
+
+/// 通过真实 `omp ps --all --plain --json` 查询 daemon 单元；任何失败降级为
+/// `available == false` 并保留中文原因。
+pub fn probe_daemon(readings: &[ProcessReading]) -> DaemonUnits {
+    let Some(executable) = crate::omp_env::resolve_omp_executable() else {
+        return daemon_unavailable("未找到 omp 可执行文件，无法查询 daemon 单元");
+    };
+    match run_omp_ps(&executable) {
+        Ok(json) => match parse_daemon_units(&json, readings, unix_ms()) {
+            Ok(units) => units,
+            Err(error) => daemon_unavailable(error),
+        },
+        Err(error) => daemon_unavailable(error),
+    }
+}
+
+fn run_omp_ps(executable: &str) -> Result<String, String> {
+    let mut command = Command::new(executable);
+    command
+        .args(["ps", "--all", "--plain", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("启动 omp ps 失败：{error}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let deadline = Instant::now() + DAEMON_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "omp ps 查询超时（{} 秒），daemon 可能未响应",
+                        DAEMON_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("等待 omp ps 失败：{error}"));
+            }
+        }
+    };
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("omp ps 退出码 {}", status.code().unwrap_or(-1))
+        } else {
+            format!("omp ps 失败：{stderr}")
+        });
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    if stdout.trim().is_empty() {
+        return Err("omp ps 未返回输出（daemon 可能正在更新或未启动）".into());
+    }
+    Ok(stdout)
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct PsUnit {
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    label: String,
+    state: String,
+    scope: PsScope,
+    #[serde(default)]
+    pids: Vec<u32>,
+    #[serde(default)]
+    leases: u32,
+    policy: PsPolicy,
+    #[serde(default, rename = "idleAt")]
+    idle_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct PsScope {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct PsPolicy {
+    #[serde(default)]
+    hold: String,
+    #[serde(default, rename = "idleMs")]
+    idle_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct PsReport {
+    #[serde(default)]
+    units: Vec<PsUnit>,
+}
+
+#[derive(Deserialize)]
+struct PsDaemon {
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct PsOutput {
+    #[serde(default)]
+    daemon: Option<PsDaemon>,
+    #[serde(default)]
+    reports: Vec<PsReport>,
+}
+
+/// 解析 `omp ps --plain --json` 输出；空输出或非法 JSON 均返回中文错误。
+pub fn parse_daemon_units(
+    json: &str,
+    readings: &[ProcessReading],
+    now_ms: u64,
+) -> Result<DaemonUnits, String> {
+    if json.trim().is_empty() {
+        return Err("omp ps 未返回输出（daemon 可能正在更新或未启动）".into());
+    }
+    let parsed: PsOutput =
+        serde_json::from_str(json).map_err(|error| format!("解析 omp ps 输出失败：{error}"))?;
+    let by_pid: HashMap<u32, &ProcessReading> =
+        readings.iter().map(|reading| (reading.pid, reading)).collect();
+    let mut units = Vec::new();
+    for report in parsed.reports {
+        for unit in report.units {
+            if !matches!(
+                unit.state.as_str(),
+                "starting" | "running" | "ready" | "restarting" | "stopping"
+            ) {
+                continue;
+            }
+            let (scope_kind, scope_name) = match unit.scope.kind.as_str() {
+                "project" => ("project", unit.scope.dir),
+                "session" => ("session", unit.scope.id),
+                _ => ("global", String::new()),
+            };
+            let idle_ms = (unit.policy.hold == "leases").then_some(unit.policy.idle_ms);
+            let idle_overdue = matches!((unit.leases, idle_ms, unit.idle_at), (0, Some(_), Some(at)) if now_ms > at);
+            let working_set_bytes = unit
+                .pids
+                .iter()
+                .filter_map(|pid| by_pid.get(pid))
+                .map(|reading| reading.working_set_bytes)
+                .sum();
+            units.push(DaemonUnit {
+                id: unit.id,
+                kind: unit.kind,
+                label: if unit.label.is_empty() {
+                    unit.key
+                } else {
+                    unit.label
+                },
+                state: unit.state,
+                scope_kind: scope_kind.to_string(),
+                scope_name,
+                pids: unit.pids,
+                working_set_bytes,
+                leases: unit.leases,
+                idle_ms,
+                idle_at: unit.idle_at,
+                idle_overdue,
+            });
+        }
+    }
+    units.sort_by(|a, b| {
+        b.idle_overdue
+            .cmp(&a.idle_overdue)
+            .then_with(|| b.leases.cmp(&a.leases))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    Ok(DaemonUnits {
+        available: true,
+        daemon_pid: parsed.daemon.and_then(|daemon| daemon.pid),
+        units,
+        error: None,
+    })
 }
 
 /// 按分类汇总工作集，按大小降序。
@@ -501,8 +820,8 @@ mod tests {
         };
         assert_eq!(by_name("界面"), Some((1, 100)));
         assert_eq!(by_name("引擎"), Some((2, 510)));
-        assert_eq!(by_name("MCP"), Some((1, 300)));
-        assert_eq!(by_name("项目工具"), Some((1, 50)));
+        assert_eq!(by_name("MCP 服务"), Some((1, 300)));
+        assert_eq!(by_name("用户项目工具"), Some((1, 50)));
         assert_eq!(categories[0].name, "引擎", "按工作集降序");
     }
 
@@ -533,5 +852,87 @@ mod tests {
         let readings = vec![reading(7, 0, "", "", 1)];
         let selected: Vec<&ProcessReading> = readings.iter().collect();
         assert_eq!(top_processes(&selected)[0].name, "进程 7");
+    }
+
+    #[test]
+    fn sessions_aggregate_process_subtrees_and_stay_empty_without_pids() {
+        let readings = vec![
+            reading(10, 0, "ompdesktop.exe", "", 100),
+            reading(11, 10, "bun.exe", "", 500),
+            reading(12, 11, "node.exe", "", 200),
+            reading(20, 10, "bun.exe", "", 300),
+            reading(21, 20, "tool.exe", "", 50),
+        ];
+        assert!(aggregate_sessions(&[], &readings).is_empty());
+        assert!(aggregate_sessions(&[("gone".into(), 999)], &readings).is_empty());
+        let pids = vec![
+            ("tab-a".to_string(), 11),
+            ("tab-a".to_string(), 12),
+            ("tab-b".to_string(), 20),
+        ];
+        let sessions = aggregate_sessions(&pids, &readings);
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].tab_id, "tab-a");
+        assert_eq!(sessions[0].process_count, 2);
+        assert_eq!(sessions[0].working_set_bytes, 700);
+        assert_eq!(sessions[1].tab_id, "tab-b");
+        assert_eq!(sessions[1].process_count, 2);
+        assert_eq!(sessions[1].working_set_bytes, 350);
+    }
+
+    #[test]
+    fn daemon_units_parse_states_scopes_and_working_set() {
+        let json = r#"{
+            "daemon": { "pid": 77 },
+            "reports": [
+                { "scope": { "kind": "project", "dir": "F:/vault" }, "units": [
+                    { "id": "u1", "kind": "server", "key": "web", "label": "web",
+                      "state": "ready", "scope": { "kind": "project", "dir": "F:/vault" },
+                      "pids": [100, 101], "leases": 0, "idleAt": 900,
+                      "policy": { "hold": "leases", "idleMs": 300000 } },
+                    { "id": "u2", "kind": "agents", "key": "room", "label": "",
+                      "state": "stopped", "scope": { "kind": "global" },
+                      "pids": [], "leases": 2, "policy": { "hold": "persist", "idleMs": 0 } },
+                    { "id": "u3", "kind": "session-leases", "key": "s1", "label": "leases",
+                      "state": "running", "scope": { "kind": "session", "id": "session-1" },
+                      "pids": [], "leases": 2, "policy": { "hold": "persist", "idleMs": 0 } }
+                ] }
+            ]
+        }"#;
+        let readings = vec![
+            reading(100, 0, "a.exe", "", 400),
+            reading(101, 100, "b.exe", "", 600),
+        ];
+        let units = parse_daemon_units(json, &readings, 1000).unwrap();
+        assert!(units.available);
+        assert_eq!(units.daemon_pid, Some(77));
+        assert_eq!(units.units.len(), 2, "非活跃状态被过滤");
+        assert_eq!(units.units[0].id, "u1");
+        assert_eq!(units.units[0].scope_kind, "project");
+        assert_eq!(units.units[0].scope_name, "F:/vault");
+        assert_eq!(units.units[0].working_set_bytes, 1000);
+        assert_eq!(units.units[0].idle_ms, Some(300000));
+        assert!(units.units[0].idle_overdue);
+        assert_eq!(units.units[1].id, "u3");
+        assert_eq!(units.units[1].label, "leases");
+        assert_eq!(units.units[1].scope_kind, "session");
+        assert_eq!(units.units[1].scope_name, "session-1");
+        assert_eq!(units.units[1].idle_ms, None);
+        assert!(!units.units[1].idle_overdue);
+    }
+
+    #[test]
+    fn daemon_probe_degrades_with_reason_on_bad_output() {
+        let empty = parse_daemon_units("", &[], 0).unwrap_err();
+        assert!(empty.contains("未返回输出"));
+        let invalid = parse_daemon_units("not json", &[], 0).unwrap_err();
+        assert!(invalid.contains("解析 omp ps 输出失败"));
+        let fallback = daemon_unavailable("未找到 omp 可执行文件，无法查询 daemon 单元");
+        assert!(!fallback.available);
+        assert!(fallback.units.is_empty());
+        assert_eq!(
+            fallback.error.as_deref(),
+            Some("未找到 omp 可执行文件，无法查询 daemon 单元")
+        );
     }
 }

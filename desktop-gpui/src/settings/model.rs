@@ -73,7 +73,7 @@ impl Catalog {
         let table: Table = serde_json::from_str(text).expect("settings metadata must parse");
         assert_eq!(table.domains.len(), 6);
         assert_eq!(table.pages.len(), 35);
-        assert_eq!(table.fields.len(), 150);
+        assert_eq!(table.fields.len(), 149);
         assert!(table.fields.iter().all(|field| {
             table
                 .pages
@@ -97,20 +97,41 @@ impl Catalog {
             .split_whitespace()
             .map(|term| term.to_lowercase())
             .collect();
-        self.fields
+        let mut matches: Vec<(u8, &Field)> = self
+            .fields
             .iter()
-            .filter(|field| {
-                let label = language.text(&field.label);
+            .filter_map(|field| {
+                let label = language.text(&field.label).to_lowercase();
                 let desc = field
                     .desc
                     .as_ref()
                     .map(|value| language.text(value))
-                    .unwrap_or_default();
-                let haystack = format!("{label} {desc} {} {}", field.id, field.keywords.join(" "))
+                    .unwrap_or_default()
                     .to_lowercase();
-                terms.iter().all(|term| haystack.contains(term))
+                let id = field.id.to_lowercase();
+                let keywords = field.keywords.join(" ").to_lowercase();
+                let haystack = format!("{label} {desc} {id} {keywords}");
+                if !terms.iter().all(|term| haystack.contains(term)) {
+                    return None;
+                }
+                let joined = terms.join(" ");
+                let exact = label == joined || field.keywords.iter().any(|keyword| keyword.to_lowercase() == joined);
+                // 稳定排序：精确标签/关键词 > 标签前缀 > 标签子串 > 描述/关键词/ID。
+                // 这样搜“代理”时代理字段排在“子智能体”前，但搜“子代理”仍能命中它。
+                let rank = if exact {
+                    0
+                } else if terms.first().is_some_and(|term| label.starts_with(term)) {
+                    1
+                } else if terms.iter().all(|term| label.contains(term)) {
+                    2
+                } else {
+                    3
+                };
+                Some((rank, field))
             })
-            .collect()
+            .collect();
+        matches.sort_by_key(|(rank, _)| *rank);
+        matches.into_iter().map(|(_, field)| field).collect()
     }
 
     pub fn fields_on(&self, page: &str) -> Vec<&Field> {
@@ -167,6 +188,44 @@ mod tests {
         assert!(!catalog.search("自动重试", Language::Zh).is_empty());
         assert!(!catalog.search("界面字号", Language::Zh).is_empty());
         assert!(!catalog.search("proxy port", Language::En).is_empty());
-        assert!(catalog.search("", Language::Zh).len() == 150);
+        assert!(catalog.search("", Language::Zh).len() == 149);
+    }
+
+    #[test]
+    fn search_ranks_proxy_fields_before_subagents() {
+        let catalog = Catalog::get();
+        let ids: Vec<_> = catalog
+            .search("代理", Language::Zh)
+            .into_iter()
+            .map(|field| field.id.as_str())
+            .collect();
+        let subagents = ids
+            .iter()
+            .position(|id| *id == "extensions.subagents.list")
+            .expect("“子代理”关键词仍应命中子智能体");
+        for id in [
+            "general.network.enabled",
+            "general.network.scheme",
+            "general.network.host",
+            "general.network.port",
+            "general.network.username",
+            "general.network.password",
+            "general.network.test",
+        ] {
+            let position = ids
+                .iter()
+                .position(|item| *item == id)
+                .unwrap_or_else(|| panic!("搜索“代理”应包含 {id}"));
+            assert!(position < subagents, "{id} 应排在子智能体前");
+        }
+        assert!(!ids.contains(&"data.usage.overview"));
+        assert!(catalog
+            .search("子代理", Language::Zh)
+            .iter()
+            .any(|field| field.id == "extensions.subagents.list"));
+        assert!(catalog
+            .search("代理测试", Language::Zh)
+            .iter()
+            .any(|field| field.id == "general.network.test"));
     }
 }

@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::session_changes::{
+    is_file_change_tool, FileChangeTool, MAX_FILE_CHANGE_RECORDS,
+};
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TranscriptMessage {
     pub id: String,
@@ -40,10 +44,154 @@ pub struct TranscriptMessage {
     /// 本轮 assistant usage 总 token（原样取 omp 上报）。
     #[serde(default)]
     pub usage: Option<i64>,
+    /// 本轮 assistant 输出 token（速度口径；旧数据可能缺失）。
+    #[serde(default)]
+    pub output_usage: Option<i64>,
+    /// 思考内容块自报耗时（毫秒，omp 19.4.1+）。
+    #[serde(default)]
+    pub thinking_duration_ms: Option<i64>,
+    /// role=command：触发该输出的斜杠命令行（如 `/fast on`）。
+    #[serde(default)]
+    pub command: Option<String>,
+    /// role=system 且来自扩展 custom 消息时的 customType。
+    #[serde(default)]
+    pub custom_type: Option<String>,
+    /// 工具开始时刻（客户端时钟）：首个 tool_execution_start 帧到达即记，重复 start 不覆盖；
+    /// 历史恢复条目没有此值。
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    /// 工具结束时刻（毫秒）：实时取 tool_execution_end 到达时刻，历史取 toolResult 消息 timestamp。
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// 工具自身最近一次有动静的时刻（start / update / end 帧到达时刷新）。
+    #[serde(default)]
+    pub last_activity_at: Option<i64>,
+    /// 工具输出的裁剪说明（omp truncation 摘要，或客户端按字符裁剪）。
+    #[serde(default)]
+    pub truncation: Option<ToolTruncation>,
+    /// 浏览器工具结果里的预览信息（url / screenshots），原样保留。
+    #[serde(default)]
+    pub browser_details: Option<Value>,
+    /// 超长输出落盘结果：成功带路径，失败带原因。
+    #[serde(default)]
+    pub file_output: Option<ToolFileOutput>,
+    /// 调用返回时任务仍在后台跑（`details.async.state === "running"`）。
+    #[serde(default)]
+    pub background_job: bool,
+    /// 后台任务标记来自历史恢复（磁盘定格的 running 态，任务可能在会话未挂载期间结束）：
+    /// get_state 快照 `hasPendingAsyncWork=false` 时清除；实时帧置位的标记不受影响。
+    #[serde(default)]
+    pub background_job_restored: bool,
+    /// role=system 系统行的种类键（notice / ready 行写 "notice"；push_system_line 写入 kind）。
+    #[serde(default)]
+    pub system_kind: Option<String>,
 }
 
-/// 单条工具输出保留上限：超出保留开头并追加一行截断提示。
-pub const TOOL_RESULT_LIMIT: usize = 64 * 1024;
+/// 单条工具文本上限（字符）：远大于落盘阈值，只有异常巨大的输出才会被裁；
+/// 超限时保留头 192K + 尾 32K（见 [`clamp_tool_text`]）。
+pub const TOOL_RESULT_LIMIT: usize = 256 * 1024;
+/// 超限后保留的头部字符数（命令 / 参数意图 / 输出开头）。
+const TOOL_TEXT_HEAD_CHARS: usize = 192 * 1024;
+/// 超限后保留的尾部字符数（结论 / 退出码在输出末尾）。
+const TOOL_TEXT_TAIL_CHARS: usize = 32 * 1024;
+
+/// 工具输出裁剪说明（omp truncation 摘要），对齐 Tauri `ToolOutputTruncation`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolTruncation {
+    /// 裁剪方向：middle = 中间省略（保留首尾），head/tail = 单侧截断。
+    #[serde(default)]
+    pub direction: Option<String>,
+    /// 按什么裁的：middle / lines / bytes / chars。
+    #[serde(default)]
+    pub truncated_by: Option<String>,
+    /// 原始总行数。
+    #[serde(default)]
+    pub total_lines: Option<u64>,
+    /// 实际输出的行数。
+    #[serde(default)]
+    pub output_lines: Option<u64>,
+    /// 被省略掉的行数。
+    #[serde(default)]
+    pub elided_lines: Option<u64>,
+    /// 被省略掉的字节数。
+    #[serde(default)]
+    pub elided_bytes: Option<u64>,
+    /// 行宽超上限被按列裁掉的行数。
+    #[serde(default)]
+    pub column_truncated_lines: Option<u64>,
+    /// 列宽上限（字符数）。
+    #[serde(default)]
+    pub column_max: Option<u64>,
+    /// 列裁涉及的行范围（omp columnTruncatedRange：{first,last}）。
+    #[serde(default)]
+    pub column_truncated_range: Option<ColumnRange>,
+    /// 输出最小化过滤器改写前后的大小（`Minimized: git 120.4KB → 3.2KB`）。
+    #[serde(default)]
+    pub minimized: Option<ToolMinimized>,
+}
+
+/// 列裁涉及的行范围。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ColumnRange {
+    #[serde(default)]
+    pub first: Option<u64>,
+    #[serde(default)]
+    pub last: Option<u64>,
+}
+
+/// 输出最小化过滤器改写前后的大小。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolMinimized {
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub input_bytes: Option<u64>,
+    #[serde(default)]
+    pub output_bytes: Option<u64>,
+}
+
+/// 超长工具输出落盘结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToolFileOutput {
+    /// 落盘成功：文件路径、行数与字节数。
+    Saved {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        lines: Option<u64>,
+        #[serde(default)]
+        bytes: Option<u64>,
+    },
+    /// 落盘失败：中文原因；原输出仍留在正文里。
+    Failed {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// omp 原生队列快照（`get_state.queuedMessages`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NativeQueue {
+    #[serde(default)]
+    pub steering: Vec<String>,
+    #[serde(default)]
+    pub follow_up: Vec<String>,
+    #[serde(default)]
+    pub live_steered: u32,
+}
+
+/// 引擎上报的用量限制状态（`get_state.usageLimit`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageLimit {
+    /// `wrap_up`（收尾宽限）或 `low_priority`（低优先级）。
+    pub stage: String,
+    #[serde(default)]
+    pub resets_at_sec: Option<u64>,
+    #[serde(default)]
+    pub extra_usage: bool,
+    #[serde(default)]
+    pub allowance_left_percent: Option<f64>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Transcript {
@@ -62,6 +210,12 @@ pub struct Transcript {
     /// 本会话工具调用改过的文件：(消息 id, 路径, 操作)。
     #[serde(default)]
     pub tool_files: Vec<(String, String, String)>,
+    /// 会话文件变更账本：不随消息保留窗口裁剪，只收文件修改工具的轻量终态记录。
+    #[serde(default)]
+    pub file_changes: Vec<FileChangeTool>,
+    /// 文件变更账本每次变化递增，供界面缓存变更清单。
+    #[serde(default, skip)]
+    pub file_changes_revision: u64,
     /// 每次变更递增，供界面判断是否真有更新。
     #[serde(default)]
     pub revision: u64,
@@ -89,6 +243,51 @@ pub struct Transcript {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub context_percent: Option<f64>,
+    /// 引擎上报的实时输出速度（tok/s）；缺失即无数据。
+    #[serde(default)]
+    pub tokens_per_second: Option<f64>,
+    /// 引擎上报的用量限制状态；缺失即无限制。
+    #[serde(default)]
+    pub usage_limit: Option<UsageLimit>,
+    /// 历史恢复被截断时的保留条数与总条数（`historyProgress` 快照）。
+    #[serde(default)]
+    pub history_retained: Option<u32>,
+    #[serde(default)]
+    pub history_total: Option<u32>,
+    /// 宿主侧历史恢复进度：进行中 / 已加载条数 / 失败原因（与会话快照的 history_* 独立）。
+    #[serde(default)]
+    pub history_loading: bool,
+    #[serde(default)]
+    pub history_loaded: Option<u32>,
+    #[serde(default)]
+    pub history_error: Option<String>,
+    /// omp 原生队列快照；键缺失（老版本 omp）为 None，不等于队列为空，显式 null 清空。
+    #[serde(default)]
+    pub native_queue: Option<NativeQueue>,
+    /// 自动重试退避到期时刻（毫秒 epoch）：auto_retry_start 写入，agent_start / auto_retry_end 清空。
+    #[serde(default)]
+    pub retry_deadline: Option<i64>,
+    /// 顾问追赶中：advisor_catchup_start 置位，agent / 工具开始、会话静默或 advisor_catchup_end 清除。
+    #[serde(default)]
+    pub advisor_catchup: bool,
+    /// 会话内仍在后台运行的工具数（全部 background_job 工具计数）。
+    #[serde(default)]
+    pub background_jobs: u32,
+    /// get_state 快照的 `hasPendingAsyncWork`：None = 快照未到；Some(false) 清掉历史恢复的后台任务标记。
+    #[serde(default)]
+    pub has_pending_async_work: Option<bool>,
+    /// 最近一条 extension_error 帧的 message。
+    #[serde(default)]
+    pub last_extension_error: Option<String>,
+    /// 会话恢复阶段（idle / recovering / failed），由宿主经 [`Transcript::set_recovery_phase`] 写入。
+    #[serde(default)]
+    pub recovery_phase: Option<String>,
+    /// 重试请求是否在途（退避结束到 auto_retry_end 之间）。
+    #[serde(default)]
+    pub retry_in_flight: bool,
+    /// 最近一条「仅记录」的帧类型（advisor_yielded / ttsr_triggered 等）。
+    #[serde(default)]
+    pub last_frame_kind: Option<String>,
     /// 当前模型与思考等级（状态条浮层展示）。
     #[serde(default)]
     pub model: Option<String>,
@@ -103,6 +302,14 @@ impl Transcript {
     pub fn apply_frame(&mut self, frame: &Value) -> bool {
         let changed = self.apply_frame_inner(frame);
         if changed {
+            // 只有工具帧或快照可能改变后台任务标记，避免流式消息每帧全量扫描消息列表。
+            let kind = frame.get("type").and_then(Value::as_str).unwrap_or_default();
+            let affects_background = kind.starts_with("tool_execution_")
+                || frame.get("hasPendingAsyncWork").is_some()
+                || frame.get("has_pending_async_work").is_some();
+            if affects_background {
+                self.background_jobs = self.count_background_jobs();
+            }
             self.revision = self.revision.wrapping_add(1);
         }
         changed
@@ -122,6 +329,9 @@ impl Transcript {
             "agent_start" => {
                 self.busy = true;
                 self.awaiting_response = true;
+                // 新回合开始 = 退避已结束、请求在途：撤掉倒计时与顾问等待占位。
+                self.retry_deadline = None;
+                self.advisor_catchup = false;
             }
             "agent_end" => {
                 self.busy = false;
@@ -134,6 +344,8 @@ impl Transcript {
                     || frame.get("isTerminal").and_then(Value::as_bool) == Some(false)
                 {
                     self.awaiting_response = true;
+                } else {
+                    self.advisor_catchup = false;
                 }
             }
             "session_settled" => {
@@ -142,6 +354,9 @@ impl Transcript {
                 self.clear_streaming();
                 if frame.get("isRunning").and_then(Value::as_bool) == Some(true) {
                     self.busy = true;
+                } else {
+                    // 整个 session 静默才是最终兜底：顾问不会再有产出。
+                    self.advisor_catchup = false;
                 }
             }
             "turn_end" => {
@@ -190,6 +405,24 @@ impl Transcript {
                     .iter()
                     .find_map(|key| frame.get(*key).and_then(Value::as_str))
                     .map(str::to_owned);
+                // 到期时刻交给界面做实时倒计时：优先引擎给的 retryDeadline，缺省按 delayMs 换算。
+                let delay_ms = frame
+                    .get("delayMs")
+                    .or_else(|| frame.get("delay_ms"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .max(0);
+                self.retry_deadline = Some(
+                    frame
+                        .get("retryDeadline")
+                        .or_else(|| frame.get("retry_deadline"))
+                        .and_then(|value| {
+                            value
+                                .as_i64()
+                                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+                        })
+                        .unwrap_or_else(|| now_ms() + delay_ms),
+                );
                 self.busy = true;
                 self.awaiting_response = true;
             }
@@ -197,6 +430,7 @@ impl Transcript {
                 self.retrying = false;
                 self.retry_attempt = None;
                 self.retry_reason = None;
+                self.retry_deadline = None;
                 if frame.get("success").and_then(Value::as_bool) == Some(false) {
                     self.last_error = error_text(frame).or_else(|| Some("自动重试失败".into()));
                     self.last_failure_at = Some(timestamp(frame).unwrap_or_else(now_ms));
@@ -252,18 +486,233 @@ impl Transcript {
                 }
                 self.apply_state_snapshot(frame);
             }
-            "ready" | "notice" | "command_output" => {
+            "advisor_catchup_start" => {
+                self.advisor_catchup = true;
+                self.last_frame_kind = Some(kind.into());
+            }
+            "advisor_catchup_end" => {
+                self.advisor_catchup = false;
+                self.last_frame_kind = Some(kind.into());
+            }
+            "extension_error" => {
+                let message = ["error", "message", "content"]
+                    .iter()
+                    .find_map(|key| match frame.get(*key)? {
+                        Value::String(text) => Some(text.clone()),
+                        value @ Value::Object(_) => error_text(value),
+                        _ => None,
+                    })
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "扩展执行出错".into());
+                self.last_extension_error = Some(message.clone());
+                // 与 Tauri 同批刷新失败三件套：扩展错误没有结构化错误码，置 0。
+                self.last_error = Some(message);
+                self.last_error_status = Some(0);
+                self.last_failure_at = Some(timestamp(frame).unwrap_or_else(now_ms));
+                self.last_frame_kind = Some(kind.into());
+            }
+            "advisor_yielded"
+            | "ttsr_triggered"
+            | "config_warnings_changed"
+            | "todo_auto_clear"
+            | "retry_fallback_applied"
+            | "retry_fallback_succeeded" => {
+                // 仅记录帧类型，不再静默丢弃；界面文案由展示层发布。
+                self.last_frame_kind = Some(kind.into());
+            }
+            "ready" | "notice" => {
                 let text = ["message", "text", "output", "notice", "content"]
                     .iter()
                     .find_map(|key| text_value(frame.get(*key)))
                     .unwrap_or_default();
                 if !text.is_empty() {
-                    self.push_message("system", text, None, timestamp(frame).unwrap_or_default());
+                    let index =
+                        self.push_message("system", text, None, timestamp(frame).unwrap_or_default());
+                    self.messages[index].system_kind = Some("notice".into());
+                }
+            }
+            "command_output" => {
+                let text = ["message", "text", "output", "notice", "content"]
+                    .iter()
+                    .find_map(|key| text_value(frame.get(*key)))
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    let command = self
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == "user")
+                        .and_then(|message| slash_line_of(&message.text));
+                    let at = timestamp(frame).unwrap_or_else(now_ms);
+                    let index = self.push_message("command", text, None, at);
+                    self.messages[index].command = command;
+                    self.awaiting_response = false;
+                }
+            }
+            "custom_message" => {
+                if frame.get("display").and_then(Value::as_bool) == Some(false) {
+                    return false;
+                }
+                let text = ["content", "text", "summary"]
+                    .iter()
+                    .find_map(|key| text_value(frame.get(*key)))
+                    .unwrap_or_default();
+                let custom_type = string_field(frame, &["customType", "custom_type"])
+                    .map(str::to_owned);
+                if text.trim().is_empty() {
+                    return false;
+                }
+                let id = string_field(frame, &["id"]).map(str::to_owned);
+                if let Some(existing) = id
+                    .as_deref()
+                    .and_then(|id| self.messages.iter().position(|message| message.id == id))
+                {
+                    self.messages[existing].text = text;
+                    self.messages[existing].custom_type = custom_type;
+                } else {
+                    let index =
+                        self.push_message("system", text, id, timestamp(frame).unwrap_or_else(now_ms));
+                    self.messages[index].custom_type = custom_type;
                 }
             }
             _ => return false,
         }
         true
+    }
+
+    /// 会话恢复阶段（idle / recovering / failed）；有变化时递增 revision 并返回 true。
+    pub fn set_recovery_phase(&mut self, phase: Option<&str>) -> bool {
+        let next = phase.map(str::to_owned);
+        if self.recovery_phase == next {
+            return false;
+        }
+        self.recovery_phase = next;
+        self.bump_revision();
+        true
+    }
+
+    /// 重试请求是否在途（退避结束到 auto_retry_end 之间）；有变化时递增 revision 并返回 true。
+    pub fn set_retry_in_flight(&mut self, in_flight: bool) -> bool {
+        if self.retry_in_flight == in_flight {
+            return false;
+        }
+        self.retry_in_flight = in_flight;
+        self.bump_revision();
+        true
+    }
+
+    /// 历史恢复进度：loading 切换，loaded / total 只在给出时覆盖；有变化时递增 revision 并返回 true。
+    pub fn set_history_progress(
+        &mut self,
+        loading: bool,
+        loaded: Option<u32>,
+        total: Option<u32>,
+    ) -> bool {
+        let before = (self.history_loading, self.history_loaded, self.history_total);
+        self.history_loading = loading;
+        if loaded.is_some() {
+            self.history_loaded = loaded;
+        }
+        if total.is_some() {
+            self.history_total = total;
+        }
+        let changed = before != (self.history_loading, self.history_loaded, self.history_total);
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// 历史恢复失败原因（None 清除）；有变化时递增 revision 并返回 true。
+    pub fn set_history_error(&mut self, error: Option<String>) -> bool {
+        if self.history_error == error {
+            return false;
+        }
+        self.history_error = error;
+        self.bump_revision();
+        true
+    }
+
+    /// 追加一行 role=system 的系统提示并标记 kind；最后一条已是同 kind 且同文本时不重复追加。
+    /// 有追加时递增 revision 并返回 true。
+    pub fn push_system_line(&mut self, kind: &str, text: impl Into<String>) -> bool {
+        let text = text.into();
+        if self.messages.last().is_some_and(|last| {
+            last.role == "system" && last.system_kind.as_deref() == Some(kind) && last.text == text
+        }) {
+            return false;
+        }
+        let index = self.push_message("system", text, None, now_ms());
+        self.messages[index].system_kind = Some(kind.to_owned());
+        self.bump_revision();
+        true
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// 历史恢复出的后台任务标记记为 restored：快照已说没有在途工作时任务早已结束，直接不置位
+    /// （对齐 Tauri 历史 toolResult 恢复条件「快照未到或仍有在途工作」）。
+    fn mark_restored(tool: &mut TranscriptMessage, snapshot_pending: Option<bool>) {
+        if !tool.background_job {
+            tool.background_job_restored = false;
+            return;
+        }
+        if snapshot_pending == Some(false) {
+            tool.background_job = false;
+            tool.background_job_restored = false;
+            return;
+        }
+        tool.background_job_restored = true;
+    }
+
+    /// 快照确认已无在途工作：清掉历史恢复的后台任务标记（实时帧置位的仍由终态 update 帧清）。
+    fn clear_restored_background_jobs(&mut self) -> bool {
+        let mut changed = false;
+        for tool in &mut self.messages {
+            if tool.background_job && tool.background_job_restored {
+                tool.background_job = false;
+                tool.background_job_restored = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 会话内仍在后台运行的工具数。
+    fn count_background_jobs(&self) -> u32 {
+        self.messages
+            .iter()
+            .filter(|message| message.background_job)
+            .count()
+            .min(u32::MAX as usize) as u32
+    }
+
+    /// 回合被打断时把仍 running 的工具收口为 error：中止后 end 帧可能不再到达，卡片不能永远转圈。
+    /// 正常收尾不走这里——工具执行帧可以晚于 assistant message_end 到达（对齐 Tauri：
+    /// assistant message_end 只收 streaming / completedAt，终态只由 end 帧 / toolResult 分支落）。
+    fn close_running_tools(&mut self) {
+        let now = now_ms();
+        for tool in &mut self.messages {
+            if tool.tool_name.is_none() || tool.tool_status.as_deref() != Some("running") {
+                continue;
+            }
+            tool.tool_status = Some("error".into());
+            tool.is_error = true;
+            tool.streaming = false;
+            tool.completed_at = Some(now);
+            tool.ended_at = Some(now);
+            tool.last_activity_at = Some(now);
+            if tool.duration_ms.is_none() {
+                tool.duration_ms = tool.started_at.map(|start| now - start);
+            }
+            record_file_change(
+                &mut self.file_changes,
+                &mut self.file_changes_revision,
+                tool,
+            );
+        }
     }
 
     fn clear_streaming(&mut self) {
@@ -325,6 +774,71 @@ impl Transcript {
         {
             self.context_percent = Some(percent);
         }
+        if let Some(speed) = value
+            .get("tokensPerSecond")
+            .or_else(|| value.get("tokens_per_second"))
+            .or_else(|| value.pointer("/stats/tokensPerSecond"))
+            .and_then(Value::as_f64)
+        {
+            self.tokens_per_second = if speed > 0.0 { Some(speed) } else { None };
+        }
+        if let Some(limit) = value.get("usageLimit").or_else(|| value.get("usage_limit")) {
+            self.usage_limit = parse_usage_limit(limit);
+        }
+        if let Some(history) = value
+            .get("historyProgress")
+            .or_else(|| value.get("history_progress"))
+        {
+            let clamp = |raw: Option<u64>| raw.map(|v| v.min(u64::from(u32::MAX)) as u32);
+            self.history_retained = clamp(
+                history
+                    .get("retained")
+                    .or_else(|| history.get("loaded"))
+                    .and_then(Value::as_u64),
+            );
+            self.history_total = clamp(history.get("total").and_then(Value::as_u64));
+        }
+        // omp 原生队列条目：键缺失 = 老版本 omp 不带，保持 None（不等于队列为空）；显式 null 清空。
+        match value
+            .get("queuedMessages")
+            .or_else(|| value.get("queued_messages"))
+        {
+            Some(queued) if queued.is_object() => {
+                self.native_queue = Some(NativeQueue {
+                    steering: strings_of(queued.get("steering")),
+                    follow_up: strings_of(
+                        queued
+                            .get("followUp")
+                            .or_else(|| queued.get("follow_up")),
+                    ),
+                    live_steered: queued
+                        .get("liveSteered")
+                        .or_else(|| queued.get("live_steered"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .min(u64::from(u32::MAX)) as u32,
+                });
+            }
+            Some(Value::Null) => self.native_queue = None,
+            _ => {}
+        }
+        // 会话已静默：顾问追赶不会再有产出。
+        if value.get("isSettled").and_then(Value::as_bool) == Some(true)
+            || value.get("isStreaming").and_then(Value::as_bool) == Some(false)
+        {
+            self.advisor_catchup = false;
+        }
+        // 后台任务在途标记：快照说没有在途工作时，历史恢复的「仍在运行」标记已陈旧，清掉。
+        if let Some(pending) = value
+            .get("hasPendingAsyncWork")
+            .or_else(|| value.get("has_pending_async_work"))
+            .and_then(Value::as_bool)
+        {
+            self.has_pending_async_work = Some(pending);
+            if !pending && self.clear_restored_background_jobs() {
+                self.background_jobs = self.count_background_jobs();
+            }
+        }
         let model = value.get("model").and_then(|model| {
             model
                 .as_str()
@@ -364,10 +878,13 @@ impl Transcript {
 
     pub fn restore_messages(&mut self, messages: &[Value]) {
         self.messages.clear();
+        self.file_changes.clear();
+        self.file_changes_revision = self.file_changes_revision.wrapping_add(1);
         let mut index = 0;
         for raw in messages {
             self.restore_batch(raw, &mut index);
         }
+        self.background_jobs = self.count_background_jobs();
         self.revision = self.revision.wrapping_add(1);
         self.structure_epoch = self.structure_epoch.wrapping_add(1);
     }
@@ -387,6 +904,14 @@ impl Transcript {
         });
         older.messages.extend(self.messages.drain(..));
         self.messages = older.messages;
+        for snapshot in older.file_changes {
+            upsert_file_change(
+                &mut self.file_changes,
+                &mut self.file_changes_revision,
+                snapshot,
+            );
+        }
+        self.background_jobs = self.count_background_jobs();
         self.revision = self.revision.wrapping_add(1);
         self.structure_epoch = self.structure_epoch.wrapping_add(1);
     }
@@ -412,6 +937,19 @@ impl Transcript {
             "tool_execution_start" | "tool_execution_update" | "tool_execution_end"
         ) {
             self.apply_tool_frame(kind, raw);
+            // 历史条目没有客户端时钟锚点：起始 / 活动时刻保持 None，结束时刻取帧 timestamp。
+            let call_id = string_field(raw, &["toolCallId", "tool_call_id", "id"]);
+            let name = string_field(raw, &["toolName", "tool_name", "name"]);
+            let found = self.find_tool(call_id, name);
+            let pending = self.has_pending_async_work;
+            if let Some(tool) = found.map(|index| &mut self.messages[index]) {
+                tool.started_at = None;
+                tool.last_activity_at = None;
+                tool.ended_at = (kind == "tool_execution_end")
+                    .then(|| timestamp(raw))
+                    .flatten();
+                Self::mark_restored(tool, pending);
+            }
             *index += 1;
             return;
         }
@@ -419,15 +957,36 @@ impl Transcript {
             .get("message")
             .filter(|v| v.get("role").is_some())
             .unwrap_or(raw);
-        let role = message
+        let raw_role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("system");
+        // custom 条目的 display:false 是 omp 的可见性约定：只进模型上下文，不进转录。
+        if raw_role == "custom" && message.get("display").and_then(Value::as_bool) == Some(false) {
+            *index += 1;
+            return;
+        }
+        let engine_note = matches!(
+            raw_role,
+            "custom" | "compactionSummary" | "branchSummary" | "hookMessage"
+        );
+        let role = if engine_note { "system" } else { raw_role };
         let created_at = timestamp(message)
             .or_else(|| timestamp(raw))
             .unwrap_or(*index as i64);
         if matches!(role, "toolResult" | "tool_result") {
             self.attach_tool_result(message, created_at);
+            // 历史 toolResult：结束时刻取消息 timestamp，没有客户端时钟锚点。
+            let call_id = string_field(message, &["toolCallId", "tool_call_id", "id"]);
+            let name = string_field(message, &["toolName", "tool_name", "name"]);
+            let found = self.find_tool(call_id, name);
+            let pending = self.has_pending_async_work;
+            if let Some(tool) = found.map(|index| &mut self.messages[index]) {
+                tool.started_at = None;
+                tool.last_activity_at = None;
+                tool.ended_at = timestamp(message).or_else(|| timestamp(raw));
+                Self::mark_restored(tool, pending);
+            }
             *index += 1;
             return;
         }
@@ -442,6 +1001,11 @@ impl Transcript {
             *index += 1;
             return;
         }
+        let custom_type = string_field(message, &["customType", "custom_type"])
+            .map(str::to_owned)
+            .or_else(|| engine_note.then(|| raw_role.to_owned()));
+        let command = string_field(message, &["command"]).map(str::to_owned);
+        let thinking_duration_ms = thinking_duration_ms(message.get("content").unwrap_or(&Value::Null));
         let tool = if message_id(message).is_none() {
             string_field(
                 message,
@@ -464,7 +1028,14 @@ impl Transcript {
             None
         };
         // 工具消息的 text 就是输出正文，先截断一份给 tool_result 再交出所有权。
-        let tool_result = truncate_tool_output(&text);
+        let clamp = clamp_tool_text(&text);
+        let tool_result = clamp
+            .as_ref()
+            .map(|(clamped, _)| clamped.clone())
+            .unwrap_or_else(|| text.clone());
+        let truncation = tool_name
+            .as_ref()
+            .and(clamp.map(|(_, elided_bytes)| chars_truncation(elided_bytes)));
         let stop_reason = string_field(message, &["stopReason", "stop_reason"]).map(str::to_owned);
         let interrupted = message.get("interrupted").and_then(Value::as_bool) == Some(true)
             || matches!(
@@ -501,9 +1072,28 @@ impl Transcript {
             streaming: false,
             interrupted,
             usage: usage_tokens(message),
+            output_usage: usage_output_tokens(message),
+            thinking_duration_ms,
+            command,
+            custom_type,
+            started_at: None,
+            ended_at: None,
+            last_activity_at: None,
+            truncation,
+            browser_details: None,
+            file_output: None,
+            background_job: false,
+            background_job_restored: false,
+            system_kind: None,
         });
         if role == "assistant" {
+            // 历史 toolCall 块恢复出的工具卡同样没有客户端时钟锚点。
+            let before = self.messages.len();
             self.restore_tool_calls(message, created_at);
+            for tool in &mut self.messages[before..] {
+                tool.started_at = None;
+                tool.last_activity_at = None;
+            }
         }
         *index += 1;
     }
@@ -532,8 +1122,18 @@ impl Transcript {
                     "input": part.get("arguments").or_else(|| part.get("input")).or_else(|| part.get("args")),
                     "timestamp": created_at,
                 }),
-                true,
             );
+            // 历史 toolCall 块按成功终态记入变更账本；后续 toolResult 若为错误会覆盖。
+            if let Some(index) = self.find_tool(call_id.as_deref(), Some(name_value)) {
+                let mut snapshot_tool = self.messages[index].clone();
+                snapshot_tool.tool_status = Some("success".into());
+                snapshot_tool.completed_at = Some(created_at);
+                record_file_change(
+                    &mut self.file_changes,
+                    &mut self.file_changes_revision,
+                    &snapshot_tool,
+                );
+            }
         }
     }
 
@@ -547,6 +1147,38 @@ impl Transcript {
         let created_at = timestamp(message).or_else(|| timestamp(frame));
         if matches!(role, "toolResult" | "tool_result") {
             self.attach_tool_result(message, created_at.unwrap_or_default());
+            return true;
+        }
+        if matches!(
+            role,
+            "custom" | "compactionSummary" | "branchSummary" | "hookMessage"
+        ) {
+            if kind != "message_end" {
+                return true;
+            }
+            if role == "custom" && message.get("display").and_then(Value::as_bool) == Some(false) {
+                return true;
+            }
+            let text = content_text(message.get("content"));
+            if text.trim().is_empty() {
+                return true;
+            }
+            let custom_type = string_field(message, &["customType", "custom_type"])
+                .map(str::to_owned)
+                .or_else(|| Some(role.to_owned()));
+            let id = message_id(message)
+                .or_else(|| string_field(frame, &["messageId", "message_id"]).map(str::to_owned));
+            if let Some(existing) = id
+                .as_deref()
+                .and_then(|id| self.messages.iter().position(|message| message.id == id))
+            {
+                self.messages[existing].text = text;
+                self.messages[existing].custom_type = custom_type;
+                return true;
+            }
+            let index =
+                self.push_message("system", text, id, created_at.unwrap_or_else(now_ms));
+            self.messages[index].custom_type = custom_type;
             return true;
         }
         let id = message_id(message)
@@ -585,6 +1217,19 @@ impl Transcript {
                     streaming: false,
                     interrupted: false,
                     usage: None,
+                    output_usage: None,
+                    thinking_duration_ms: None,
+                    command: None,
+                    custom_type: None,
+                    started_at: None,
+                    ended_at: None,
+                    last_activity_at: None,
+                    truncation: None,
+                    browser_details: None,
+                    file_output: None,
+                    background_job: false,
+                    background_job_restored: false,
+                    system_kind: None,
                 });
             }
             self.awaiting_response = false;
@@ -592,10 +1237,20 @@ impl Transcript {
         }
         if role == "system" {
             let text = content_text(message.get("content"));
+            let custom_type = string_field(message, &["customType", "custom_type"]).map(str::to_owned);
             if let Some(index) = target {
                 self.messages[index].text = text;
+                if custom_type.is_some() {
+                    self.messages[index].custom_type = custom_type;
+                }
             } else if !text.is_empty() {
-                self.push_message("system", text, None, created_at.unwrap_or_default());
+                let index = self.push_message(
+                    "system",
+                    text,
+                    id.clone(),
+                    created_at.unwrap_or_default(),
+                );
+                self.messages[index].custom_type = custom_type;
             }
             return true;
         }
@@ -613,11 +1268,20 @@ impl Transcript {
             // full 协议：content 是累积全文，必须覆盖，不能再次追加。
             self.messages[index].text = content_text(message.get("content"));
             self.messages[index].thinking = thinking_text(message.get("content").unwrap_or(&Value::Null));
+            self.messages[index].thinking_duration_ms =
+                thinking_duration_ms(message.get("content").unwrap_or(&Value::Null));
             self.messages[index].images = content_images(message.get("content").unwrap_or(&Value::Null));
         } else if let Some(event) = frame
             .get("assistantMessageEvent")
             .or_else(|| frame.get("data"))
         {
+            if let Some(speed) = event
+                .pointer("/partial/tokensPerSecond")
+                .or_else(|| event.pointer("/partial/tokens_per_second"))
+                .and_then(Value::as_f64)
+            {
+                self.tokens_per_second = if speed > 0.0 { Some(speed) } else { None };
+            }
             match event
                 .get("type")
                 .and_then(Value::as_str)
@@ -654,7 +1318,7 @@ impl Transcript {
                             frame[key] = value.clone();
                         }
                     }
-                    self.upsert_tool(&frame, true);
+                    self.upsert_tool(&frame);
                 }
                 // toolcall_delta 是模型生成参数时的增量，不是工具输出；等执行帧或 message_end 补全。
                 "toolcall_delta" => {}
@@ -672,6 +1336,9 @@ impl Transcript {
         if let Some(usage) = usage_tokens(message).or_else(|| usage_tokens(frame)) {
             self.messages[index].usage = Some(usage);
         }
+        if let Some(output) = usage_output_tokens(message).or_else(|| usage_output_tokens(frame)) {
+            self.messages[index].output_usage = Some(output);
+        }
         let ended = kind == "message_end";
         self.messages[index].streaming = !ended;
         if ended {
@@ -686,6 +1353,9 @@ impl Transcript {
             }
             if role == "assistant" {
                 self.restore_tool_calls(message, created_at.unwrap_or_default());
+                if self.messages[index].interrupted {
+                    self.close_running_tools();
+                }
             }
         }
         if !self.messages[index].text.trim().is_empty()
@@ -699,8 +1369,10 @@ impl Transcript {
 
     fn apply_tool_frame(&mut self, kind: &str, frame: &Value) -> bool {
         if kind == "tool_execution_start" {
-            self.upsert_tool(frame, true);
+            self.upsert_tool(frame);
             self.awaiting_response = false;
+            // 工具卡片已经可见 = 有产出了，撤掉顾问等待占位。
+            self.advisor_catchup = false;
             return true;
         }
         let call_id = string_field(frame, &["toolCallId", "tool_call_id", "id"]);
@@ -708,11 +1380,13 @@ impl Transcript {
         let index = match self.find_tool(call_id.as_deref(), name.as_deref()) {
             Some(index) => index,
             None => {
-                self.upsert_tool(frame, true);
+                self.upsert_tool(frame);
                 self.messages.len().saturating_sub(1)
             }
         };
+        let now = now_ms();
         let tool = &mut self.messages[index];
+        tool.last_activity_at = Some(now);
         if kind == "tool_execution_update" {
             // Tauri 口径：partialResult 优先；没有时只取第一个非空增量源，避免同一段输出拼两遍。
             let mut output = String::new();
@@ -738,19 +1412,27 @@ impl Transcript {
             } else {
                 tool.text.push_str(&output);
             }
-            tool.tool_result = truncate_tool_output(&tool.text);
-            tool.tool_status = Some("running".into());
-            tool.streaming = true;
+            clamp_tool_text_into(tool);
+            // 后台任务结束走同一 toolCallId 的 update 帧（partialResult.details.async 终态）→ 撤标记；
+            // 终态不在这里改：结束帧之后迟到的 update 不能把工具翻回 running。
+            let partial = frame.get("partialResult");
+            apply_background_job_state(tool, partial.and_then(|partial| partial.get("details")));
         } else {
             let payload = ["output", "result"]
                 .iter()
                 .find_map(|key| frame.get(*key))
                 .cloned();
-            if let Some(value) = payload {
-                let content = value.get("content").cloned().unwrap_or(value.clone());
+            if let Some(value) = payload.as_ref() {
+                let content = value
+                    .get("content")
+                    .cloned()
+                    .unwrap_or_else(|| value.clone());
                 let output = content_text(Some(&content));
                 if !output.is_empty() {
                     tool.text = output;
+                } else if !content_images(&content).is_empty() {
+                    // 终态是纯图片时清掉流式期间累积的半截文本。
+                    tool.text.clear();
                 }
                 let images = content_images(&content);
                 if !images.is_empty() {
@@ -761,13 +1443,38 @@ impl Transcript {
                     tool.text = text;
                 }
             }
-            tool.tool_result = truncate_tool_output(&tool.text);
-            tool.completed_at = timestamp(frame).or_else(|| Some(now_ms()));
+            // 裁剪说明 / 后台任务态 / 浏览器信息都在 result.details（老帧放帧顶层）。
+            let details = frame
+                .pointer("/result/details")
+                .or_else(|| payload.as_ref().and_then(|value| value.get("details")))
+                .or_else(|| frame.get("details"));
+            tool.truncation = parse_tool_truncation(details.unwrap_or(&Value::Null));
+            clamp_tool_text_into(tool);
+            let sources = [payload.as_ref().unwrap_or(&Value::Null), frame];
+            tool.browser_details = parse_browser_details(tool.tool_name.as_deref(), details, &sources);
+            tool.file_output = frame.get("fileOutput").and_then(parse_file_output);
+            apply_background_job_state(tool, details);
+            tool.completed_at = timestamp(frame).or_else(|| Some(now));
             tool.streaming = false;
-            tool.duration_ms = frame
-                .get("durationMs")
-                .or_else(|| frame.get("duration_ms"))
-                .and_then(Value::as_i64)
+            tool.ended_at = Some(now);
+            tool.last_activity_at = Some(now);
+            // 耗时口径：帧 timestamp 差 > 引擎 durationMs > 客户端时钟 ended_at − started_at > completed_at − created_at。
+            tool.duration_ms = timestamp(frame)
+                .filter(|_| tool.created_at > 0)
+                .map(|end| end - tool.created_at)
+                .filter(|diff| *diff >= 0)
+                .or_else(|| {
+                    frame
+                        .get("durationMs")
+                        .or_else(|| frame.get("duration_ms"))
+                        .or_else(|| frame.get("duration"))
+                        .and_then(Value::as_i64)
+                })
+                .or_else(|| {
+                    tool.ended_at
+                        .zip(tool.started_at)
+                        .map(|(end, start)| end - start)
+                })
                 .or_else(|| {
                     let end = tool.completed_at?;
                     (tool.created_at > 0).then(|| end - tool.created_at)
@@ -785,24 +1492,28 @@ impl Transcript {
                     }
                 }
             }
-            let success = frame.get("success").and_then(Value::as_bool);
-            let is_error = frame
-                .get("isError")
-                .or_else(|| frame.get("is_error"))
-                .and_then(Value::as_bool)
-                .or_else(|| success.map(|ok| !ok));
-            tool.is_error = is_error.unwrap_or_else(|| {
-                matches!(
-                    string_field(frame, &["status"]),
-                    Some("error" | "failed" | "failure")
-                )
-            });
-            tool.tool_status = Some(if tool.is_error { "error" } else { "success" }.into());
+            // 终态优先级：success 布尔 > isError 布尔 > status 文本（error / success）> unknown。
+            let status = tool_terminal_status(
+                frame.get("success").and_then(Value::as_bool),
+                frame
+                    .get("isError")
+                    .or_else(|| frame.get("is_error"))
+                    .and_then(Value::as_bool),
+                string_field(frame, &["status"]),
+            );
+            tool.is_error = status == "error";
+            tool.tool_status = Some(status.into());
+            record_file_change(
+                &mut self.file_changes,
+                &mut self.file_changes_revision,
+                tool,
+            );
         }
         true
     }
 
-    fn upsert_tool(&mut self, frame: &Value, start: bool) {
+    /// 工具起始帧（执行 start / 模型 toolcall 事件 / 历史 toolCall 块）落卡：新卡插入、旧卡回到 running。
+    fn upsert_tool(&mut self, frame: &Value) {
         let call_id = string_field(frame, &["toolCallId", "tool_call_id", "id"]);
         let name = string_field(frame, &["toolName", "tool_name", "name"])
             .unwrap_or("tool")
@@ -818,46 +1529,29 @@ impl Transcript {
         tool.tool_status = Some("running".into());
         tool.is_error = false;
         tool.streaming = true;
+        let now = now_ms();
+        if tool.created_at <= 0 {
+            tool.created_at = timestamp(frame).unwrap_or(now);
+        }
+        // 起始时刻只记第一次（重复 start 不覆盖，保证已运行时长单调）。
+        tool.started_at.get_or_insert(now);
+        tool.last_activity_at = Some(now);
         if is_new {
+            tool.text.clear();
             tool.tool_result.clear();
             tool.images.clear();
         }
-        if start {
-            if let Some(at) = timestamp(frame) {
-                tool.created_at = at;
-            }
-            if is_new {
-                tool.text.clear();
-            }
-            if let Some(args) = ["input", "arguments", "args", "toolInput", "params"]
-                .iter()
-                .find_map(|key| frame.get(*key).cloned())
-                .or_else(|| {
-                    frame
-                        .get("partialResult")
-                        .and_then(|result| result.get("input"))
-                        .cloned()
-                })
-            {
-                tool.tool_args = Some(args);
-            }
-        } else {
-            if let Some(text) = frame
-                .get("partialResult")
-                .map(|result| {
-                    content_text(result.get("content").or_else(|| result.get("output")).or(Some(result)))
-                })
-                .filter(|text| !text.is_empty())
-            {
-                tool.text = text;
-            } else if let Some(delta) = ["delta", "text"]
-                .iter()
-                .find_map(|key| text_value(frame.get(*key)))
-                .filter(|text| !text.is_empty())
-            {
-                tool.text.push_str(&delta);
-            }
-            tool.tool_result = truncate_tool_output(&tool.text);
+        if let Some(args) = ["input", "arguments", "args", "toolInput", "params"]
+            .iter()
+            .find_map(|key| frame.get(*key).cloned())
+            .or_else(|| {
+                frame
+                    .get("partialResult")
+                    .and_then(|result| result.get("input"))
+                    .cloned()
+            })
+        {
+            tool.tool_args = Some(args);
         }
     }
 
@@ -867,12 +1561,12 @@ impl Transcript {
         let Some(index) = self.find_tool(call_id.as_deref(), name.as_deref()) else {
             return;
         };
+        let details = message.get("details");
         let tool = &mut self.messages[index];
         if let Some(content) = message.get("content").or_else(|| message.get("output")) {
             let output = content_text(Some(content));
             if !output.is_empty() {
                 tool.text = output;
-                tool.tool_result = truncate_tool_output(&tool.text);
             }
             let images = content_images(content);
             if !images.is_empty() {
@@ -889,10 +1583,25 @@ impl Transcript {
         tool.tool_status = Some(if tool.is_error { "error" } else { "success" }.into());
         tool.streaming = false;
         tool.completed_at = Some(created_at).filter(|_| created_at > 0).or_else(|| Some(now_ms()));
-        if created_at > 0 {
+        if created_at > 0 && tool.created_at <= 0 {
             tool.created_at = created_at;
         }
-        tool.tool_result = truncate_tool_output(&tool.text);
+        // 结束时刻：实时取 toolResult 消息 timestamp（缺省取到达时刻）；历史条目随后由 restore_one 改写。
+        tool.ended_at = Some(created_at).filter(|_| created_at > 0).or_else(|| Some(now_ms()));
+        tool.last_activity_at = Some(now_ms());
+        tool.truncation = parse_tool_truncation(details.unwrap_or(&Value::Null));
+        clamp_tool_text_into(tool);
+        tool.browser_details = parse_browser_details(tool.tool_name.as_deref(), details, &[message]);
+        tool.file_output = message.get("fileOutput").and_then(parse_file_output);
+        // toolResult 消息帧也带 details：工具执行可能没等到 tool_execution_end 就先来了结果。
+        apply_background_job_state(tool, details);
+        if tool.duration_ms.is_none() {
+            if let (Some(end), start) = (tool.completed_at, tool.created_at) {
+                if start > 0 && end >= start {
+                    tool.duration_ms = Some(end - start);
+                }
+            }
+        }
         if tool.tool_args.is_none() {
             tool.tool_args = ["input", "arguments", "args"]
                 .iter()
@@ -911,6 +1620,11 @@ impl Transcript {
                 }
             }
         }
+        record_file_change(
+            &mut self.file_changes,
+            &mut self.file_changes_revision,
+            tool,
+        );
     }
 
     fn find_message(&self, id: Option<&str>, role: &str, created_at: Option<i64>) -> Option<usize> {
@@ -927,8 +1641,9 @@ impl Transcript {
             }
         }
         if role == "assistant" {
+            // 只复用仍在流式输出中的 assistant；已结束的轮次不能被新回答覆盖。
             return self.messages.iter().rposition(|message| {
-                message.role == "assistant" && message.tool_name.is_none()
+                message.role == "assistant" && message.tool_name.is_none() && message.streaming
             });
         }
         None
@@ -977,6 +1692,19 @@ impl Transcript {
             streaming: false,
             interrupted: false,
             usage: None,
+            output_usage: None,
+            thinking_duration_ms: None,
+            command: None,
+            custom_type: None,
+            started_at: None,
+            ended_at: None,
+            last_activity_at: None,
+            truncation: None,
+            browser_details: None,
+            file_output: None,
+            background_job: false,
+            background_job_restored: false,
+            system_kind: None,
         });
         index
     }
@@ -986,18 +1714,272 @@ fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value.get(*key)?.as_str())
 }
 
-/// 工具输出按 [`TOOL_RESULT_LIMIT`] 截断；按字符边界切，避免切坏 UTF-8。
-fn truncate_tool_output(text: &str) -> String {
+/// 把工具文本收进 [`TOOL_RESULT_LIMIT`]：未超限返回 `None`；超限返回
+/// 「头 192K + 标记 + 尾 32K」与被裁掉的中间字节数。按字符边界切，避免切坏 UTF-8。
+pub fn clamp_tool_text(text: &str) -> Option<(String, u64)> {
+    // 字节数不超限则字符数必然不超限，免去逐字符计数。
     if text.len() <= TOOL_RESULT_LIMIT {
-        return text.to_owned();
+        return None;
     }
-    let mut end = TOOL_RESULT_LIMIT;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let count = text.chars().count();
+    if count <= TOOL_RESULT_LIMIT {
+        return None;
     }
-    let mut out = text[..end].to_owned();
-    out.push_str("\n\n[输出过长，已截断]");
-    out
+    let head: String = text.chars().take(TOOL_TEXT_HEAD_CHARS).collect();
+    let tail: String = text.chars().skip(count - TOOL_TEXT_TAIL_CHARS).collect();
+    let elided_bytes = (text.len() - head.len() - tail.len()) as u64;
+    Some((
+        format!("{head}\n… [已截断：原文 {count} 字符，仅保留首尾] …\n{tail}"),
+        elided_bytes,
+    ))
+}
+
+/// 客户端按字符裁剪的说明（引擎自己的裁剪说明优先于它）。
+fn chars_truncation(elided_bytes: u64) -> ToolTruncation {
+    ToolTruncation {
+        direction: Some("middle".into()),
+        truncated_by: Some("chars".into()),
+        elided_bytes: Some(elided_bytes),
+        ..Default::default()
+    }
+}
+
+/// 把工具文本收进上限，同步 `tool_result` 与裁剪说明（引擎裁剪说明优先）。
+fn clamp_tool_text_into(tool: &mut TranscriptMessage) {
+    if let Some((clamped, elided_bytes)) = clamp_tool_text(&tool.text) {
+        tool.text = clamped;
+        let engine_truncation = tool
+            .truncation
+            .as_ref()
+            .is_some_and(|truncation| truncation.truncated_by.as_deref() != Some("chars"));
+        if !engine_truncation {
+            tool.truncation = Some(chars_truncation(elided_bytes));
+        }
+    }
+    tool.tool_result = tool.text.clone();
+}
+
+/// 工具终态：success 布尔 > isError 布尔 > status 文本（error / success）> unknown。
+fn tool_terminal_status(
+    success: Option<bool>,
+    is_error: Option<bool>,
+    status: Option<&str>,
+) -> &'static str {
+    if let Some(ok) = success {
+        return if ok { "success" } else { "error" };
+    }
+    if let Some(err) = is_error {
+        return if err { "error" } else { "success" };
+    }
+    match status {
+        Some("error") => "error",
+        Some("success") => "success",
+        _ => "unknown",
+    }
+}
+
+/// 按工具结果 details 置位 / 清除后台任务标记：`details.async.state` 为 running 置位，
+/// completed / failed / cancelled 清除，其余不动（实时帧与历史恢复同一判据）。
+fn apply_background_job_state(tool: &mut TranscriptMessage, details: Option<&Value>) {
+    let Some(state) = details
+        .and_then(|details| details.pointer("/async/state"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    match state {
+        "running" => {
+            tool.background_job = true;
+            tool.background_job_restored = false;
+        }
+        "completed" | "failed" | "cancelled" => {
+            tool.background_job = false;
+            tool.background_job_restored = false;
+        }
+        _ => {}
+    }
+}
+
+/// `tool_execution_end.result.details` → 裁剪说明（对齐 Tauri `parseToolTruncation`）。
+///
+/// 判据是「键在」而非 `truncated: true`：omp 的摘要对象本身不带 truncated 字段。
+/// `meta.truncation`（中间省略 / 单侧截断）与 `meta.limits.columnTruncated`（按列裁）可同时存在，都保留。
+pub fn parse_tool_truncation(details: &Value) -> Option<ToolTruncation> {
+    let meta = details.get("meta")?;
+    let mut truncation = ToolTruncation::default();
+    let mut found = false;
+    if let Some(source) = meta.get("truncation").filter(|value| value.is_object()) {
+        found = true;
+        truncation.direction = json_str(source, &["direction"]);
+        truncation.truncated_by = json_str(source, &["truncatedBy"]);
+        truncation.total_lines = json_num(source, &["totalLines"]);
+        truncation.output_lines = json_num(source, &["outputLines"]);
+        truncation.elided_lines = json_num(source, &["elidedLines"]);
+        truncation.elided_bytes = json_num(source, &["elidedBytes"]);
+    }
+    if let Some(column) = meta
+        .pointer("/limits/columnTruncated")
+        .filter(|value| value.is_object())
+    {
+        found = true;
+        truncation.column_max = json_num(column, &["maxColumn"]);
+        // 行数不在 columnTruncated 里：omp 把它放在 details 顶层，两处都试。
+        truncation.column_truncated_lines =
+            json_num(details, &["columnTruncatedLines"])
+                .or_else(|| json_num(column, &["columnTruncatedLines"]));
+        if let Some(range) = column.get("lines").filter(|value| value.is_object()) {
+            truncation.column_truncated_range = Some(ColumnRange {
+                first: json_num(range, &["first"]),
+                last: json_num(range, &["last"]),
+            });
+        }
+    }
+    if let Some(minimized) = meta.get("minimized").filter(|value| value.is_object()) {
+        found = true;
+        truncation.minimized = Some(ToolMinimized {
+            filter: json_str(minimized, &["filter"]),
+            input_bytes: json_num(minimized, &["inputBytes"]),
+            output_bytes: json_num(minimized, &["outputBytes"]),
+        });
+    }
+    found.then_some(truncation)
+}
+
+/// 帧 / 历史消息上的 `fileOutput`：`{path, lines, bytes}` 为落盘成功，`{failed}` 为失败。
+fn parse_file_output(value: &Value) -> Option<ToolFileOutput> {
+    if let Some(reason) = value.get("failed") {
+        let reason = text_value(Some(reason)).unwrap_or_else(|| "保存失败".into());
+        return Some(ToolFileOutput::Failed { reason });
+    }
+    let path = value
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())?
+        .to_owned();
+    Some(ToolFileOutput::Saved {
+        path,
+        lines: value.get("lines").and_then(Value::as_u64),
+        bytes: value.get("bytes").and_then(Value::as_u64),
+    })
+}
+
+/// 工具结果里的浏览器信息：优先原样保留 `browserDetails` 对象（result / 帧顶层 / details），
+/// 否则只对 browser / eval 工具从 details 取 url / screenshots（其他工具的 url 不画成预览入口）。
+fn parse_browser_details(
+    tool_name: Option<&str>,
+    details: Option<&Value>,
+    sources: &[&Value],
+) -> Option<Value> {
+    let raw = sources
+        .iter()
+        .copied()
+        .chain(details)
+        .find_map(|value| {
+            value
+                .get("browserDetails")
+                .or_else(|| value.get("browser_details"))
+        })
+        .filter(|value| value.is_object())
+        .cloned();
+    if raw.is_some() {
+        return raw;
+    }
+    let name = tool_name?.to_ascii_lowercase();
+    if name != "browser" && name != "eval" {
+        return None;
+    }
+    let details = details?;
+    let mut view = serde_json::Map::new();
+    if let Some(url) = details
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+    {
+        view.insert("url".into(), Value::String(url.to_owned()));
+    }
+    if let Some(screenshots) = details
+        .get("screenshots")
+        .filter(|value| value.is_array())
+    {
+        view.insert("screenshots".into(), screenshots.clone());
+    }
+    (!view.is_empty()).then_some(Value::Object(view))
+}
+
+/// 按键序取第一个非负整数。
+fn json_num(value: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| value.get(*key))
+        .and_then(Value::as_u64)
+}
+
+/// 按键序取第一个非空字符串。
+fn json_str(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// 帧内字符串数组 → Vec<String>（忽略空串与非字符串项）。
+fn strings_of(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 记录文件修改工具的终态快照；同一调用 id 覆盖，账本按上限裁剪。
+fn record_file_change(
+    ledger: &mut Vec<FileChangeTool>,
+    revision: &mut u64,
+    tool: &TranscriptMessage,
+) {
+    let Some(name) = tool.tool_name.as_deref() else {
+        return;
+    };
+    if !is_file_change_tool(name) {
+        return;
+    }
+    let status = tool.tool_status.as_deref().unwrap_or_default();
+    if status.is_empty() || status == "running" {
+        return;
+    }
+    upsert_file_change(
+        ledger,
+        revision,
+        FileChangeTool {
+            id: tool.id.clone(),
+            name: name.to_owned(),
+            args: tool.tool_args.clone(),
+            status: status.to_owned(),
+            started_at: tool.created_at,
+            ended_at: tool.completed_at,
+        },
+    );
+}
+
+fn upsert_file_change(ledger: &mut Vec<FileChangeTool>, revision: &mut u64, snapshot: FileChangeTool) {
+    if let Some(existing) = ledger.iter_mut().find(|item| item.id == snapshot.id) {
+        if *existing != snapshot {
+            *existing = snapshot;
+            *revision = revision.wrapping_add(1);
+        }
+        return;
+    }
+    ledger.push(snapshot);
+    if ledger.len() > MAX_FILE_CHANGE_RECORDS {
+        ledger.remove(0);
+    }
+    *revision = revision.wrapping_add(1);
 }
 
 /// 从工具名与参数里认出改过的文件：返回 (路径, 操作)。
@@ -1078,6 +2060,31 @@ fn thinking_text(content: &Value) -> String {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+fn thinking_duration_ms(content: &Value) -> Option<i64> {
+    let parts = content.as_array()?;
+    let mut total: Option<i64> = None;
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) != Some("thinking") {
+            continue;
+        }
+        let Some(duration) = part
+            .get("duration")
+            .or_else(|| part.get("durationMs"))
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+        else {
+            continue;
+        };
+        total = Some(total.unwrap_or(0).saturating_add(duration));
+    }
+    total
+}
+
+fn slash_line_of(prompt: &str) -> Option<String> {
+    let line = prompt.trim().lines().next().unwrap_or_default();
+    line.starts_with('/').then(|| line.to_owned())
 }
 
 fn timestamp(value: &Value) -> Option<i64> {
@@ -1238,12 +2245,49 @@ fn collect_images(content: &Value, images: &mut Vec<String>) {
     }
 }
 
-fn usage_tokens(value: &Value) -> Option<i64> {
-    let usage = value
+fn parse_usage_limit(value: &Value) -> Option<UsageLimit> {
+    let stage = value.get("stage").and_then(Value::as_str)?;
+    let resets_at_sec = value
+        .get("resetsAtSec")
+        .or_else(|| value.get("resets_at_sec"))
+        .and_then(Value::as_u64);
+    let extra_usage = value
+        .get("extraUsage")
+        .or_else(|| value.get("extra_usage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allowance_left_percent = value
+        .get("allowanceLeftPercent")
+        .or_else(|| value.get("allowance_left_percent"))
+        .and_then(Value::as_f64);
+    match stage {
+        "wrap_up" => Some(UsageLimit {
+            stage: stage.into(),
+            resets_at_sec,
+            extra_usage,
+            allowance_left_percent,
+        }),
+        // 低优先级必须带有效的重置时间，否则视为无法识别。
+        "low_priority" if resets_at_sec.is_some_and(|sec| sec > 0) => Some(UsageLimit {
+            stage: stage.into(),
+            resets_at_sec,
+            extra_usage,
+            allowance_left_percent,
+        }),
+        _ => None,
+    }
+}
+
+fn usage_object(value: &Value) -> &Value {
+    value
         .get("usage")
         .or_else(|| value.pointer("/message/usage"))
-        .or_else(|| value.pointer("/stats/usage"));
-    let usage = usage.unwrap_or(value);
+        .or_else(|| value.pointer("/stats/usage"))
+        .unwrap_or(value)
+}
+
+fn usage_tokens(value: &Value) -> Option<i64> {
+    let usage = usage_object(value);
     if let Some(total) = usage
         .get("totalTokens")
         .or_else(|| usage.get("total_tokens"))
@@ -1270,6 +2314,20 @@ fn usage_tokens(value: &Value) -> Option<i64> {
         (None, Some(output)) => Some(output),
         (None, None) => number(&["tokens"]),
     }
+}
+
+/// 输出侧 token（与引擎 `tokensPerSecond` 同口径）；缺失时返回 None，不拿总用量冒充。
+fn usage_output_tokens(value: &Value) -> Option<i64> {
+    let usage = usage_object(value);
+    [
+        "output",
+        "outputTokens",
+        "output_tokens",
+        "completionTokens",
+        "completion_tokens",
+    ]
+    .iter()
+    .find_map(|key| usage.get(*key).and_then(Value::as_i64))
 }
 
 fn find_tool_call_part(event: &Value) -> Option<&Value> {
@@ -1363,6 +2421,43 @@ mod tests {
 
     fn assistant(text: &str) -> Value {
         json!({"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+    }
+
+    #[test]
+    fn new_assistant_turn_appends_after_finished_turn() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":"第一问","timestamp":1000}
+        }));
+        transcript.apply_frame(&assistant("第一答"));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"assistant","content":"第一答","timestamp":1100}
+        }));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":"第二问","timestamp":2000}
+        }));
+        transcript.apply_frame(&assistant("第二答"));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"assistant","content":"第二答","timestamp":2100}
+        }));
+        let rows: Vec<_> = transcript
+            .messages
+            .iter()
+            .map(|message| (message.role.as_str(), message.text.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("user", "第一问"),
+                ("assistant", "第一答"),
+                ("user", "第二问"),
+                ("assistant", "第二答"),
+            ]
+        );
     }
 
     #[test]
@@ -1575,7 +2670,7 @@ mod tests {
             "toolName": "Bash",
             "input": {"command": "rm -rf dist"}
         }));
-        let long = "中".repeat(TOOL_RESULT_LIMIT);
+        let long = "中".repeat(TOOL_RESULT_LIMIT + 1);
         transcript.apply_frame(&json!({
             "type": "tool_execution_end",
             "toolCallId": "call-2",
@@ -1583,8 +2678,11 @@ mod tests {
             "success": true
         }));
         let result = &transcript.messages[0].tool_result;
-        assert!(result.len() < TOOL_RESULT_LIMIT + 64);
-        assert!(result.ends_with("[输出过长，已截断]"));
+        // 超限裁成头 192K + 标记 + 尾 32K：字符数回到上限内，且不切坏 UTF-8。
+        assert!(result.chars().count() < TOOL_RESULT_LIMIT);
+        assert!(result.starts_with("中中中") && result.ends_with("中中中"));
+        assert!(result.contains("… [已截断：原文 262145 字符，仅保留首尾] …"));
+        assert_eq!(transcript.messages[0].text, *result);
         // 删除类命令没有结构化路径参数，会话变更列表只认带路径的调用。
         assert!(transcript.tool_files.is_empty());
     }
@@ -1597,6 +2695,45 @@ mod tests {
         assert!(message.tool_args.is_none());
         assert!(message.tool_result.is_empty());
         assert!(message.duration_ms.is_none());
+    }
+
+    #[test]
+    fn file_change_ledger_records_terminal_snapshots_and_updates_status() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type": "tool_execution_start",
+            "toolCallId": "c1",
+            "toolName": "edit",
+            "input": {"input": "@@:begin\n@@:open src/a.rs\n@@:rep\n-a\n+b"},
+            "timestamp": 100
+        }));
+        assert!(transcript.file_changes.is_empty(), "running 不入账");
+        transcript.apply_frame(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "c1",
+            "output": "ok",
+            "success": true,
+            "timestamp": 200
+        }));
+        assert_eq!(transcript.file_changes.len(), 1);
+        assert_eq!(transcript.file_changes[0].name, "edit");
+        assert_eq!(transcript.file_changes[0].status, "success");
+        assert_eq!(transcript.file_changes[0].started_at, 100);
+        assert_eq!(transcript.file_changes[0].ended_at, Some(200));
+        assert!(transcript.file_changes_revision > 0);
+
+        // 历史 toolCall 先按成功入账，随后 toolResult 的错误终态覆盖同一调用。
+        transcript.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"c2","name":"write","arguments":{"file_path":"src/b.rs"}}],"timestamp":300}),
+            json!({"role":"toolResult","toolCallId":"c2","content":"failed","isError":true,"timestamp":400}),
+        ]);
+        let record = transcript
+            .file_changes
+            .iter()
+            .find(|item| item.id == "c2")
+            .expect("历史文件修改工具应入账");
+        assert_eq!(record.status, "error");
+        assert_eq!(record.ended_at, Some(400));
     }
 
     #[test]
@@ -1618,6 +2755,61 @@ mod tests {
     }
 
     #[test]
+    fn state_snapshot_parses_speed_usage_limit_and_history_progress() {
+        let mut transcript = Transcript::default();
+        transcript.apply_state_snapshot(&json!({
+            "tokensPerSecond": 42.5,
+            "usageLimit": {"stage": "wrap_up", "resetsAtSec": 1700000000u64, "extraUsage": true},
+            "historyProgress": {"retained": 120, "total": 400}
+        }));
+        assert_eq!(transcript.tokens_per_second, Some(42.5));
+        let limit = transcript.usage_limit.clone().expect("收尾宽限应被解析");
+        assert_eq!(limit.stage, "wrap_up");
+        assert_eq!(limit.resets_at_sec, Some(1700000000));
+        assert!(limit.extra_usage);
+        assert_eq!(transcript.history_retained, Some(120));
+        assert_eq!(transcript.history_total, Some(400));
+
+        // 低优先级缺重置时间 / 未知阶段 → 不识别；显式 null 清空限制。
+        transcript.apply_state_snapshot(&json!({"usageLimit": {"stage": "low_priority"}}));
+        assert!(transcript.usage_limit.is_none());
+        transcript.apply_state_snapshot(&json!({"usageLimit": {"stage": "low_priority", "resetsAtSec": 0}}));
+        assert!(transcript.usage_limit.is_none());
+        transcript.apply_state_snapshot(&json!({"usageLimit": {"stage": "low_priority", "resetsAtSec": 99}}));
+        assert_eq!(
+            transcript.usage_limit.as_ref().and_then(|limit| limit.resets_at_sec),
+            Some(99)
+        );
+        transcript.apply_state_snapshot(&json!({"usageLimit": {"stage": "mystery"}}));
+        assert!(transcript.usage_limit.is_none());
+        transcript.apply_state_snapshot(&json!({"usageLimit": null}));
+        assert!(transcript.usage_limit.is_none());
+    }
+
+    #[test]
+    fn message_update_reads_partial_tokens_per_second() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type": "message_update",
+            "message": {"role": "assistant"},
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "delta": "hi",
+                "partial": {"usage": {"output": 12}, "tokensPerSecond": 33.0}
+            }
+        }));
+        assert_eq!(transcript.tokens_per_second, Some(33.0));
+        // 缺失时保持无数据，不造 0。
+        let mut fresh = Transcript::default();
+        fresh.apply_frame(&json!({
+            "type": "message_update",
+            "message": {"role": "assistant"},
+            "assistantMessageEvent": {"type": "text_delta", "delta": "x"}
+        }));
+        assert!(fresh.tokens_per_second.is_none());
+    }
+
+    #[test]
     fn notices_and_unknown_frames_are_safe() {
         let mut transcript = Transcript::default();
         assert!(transcript.apply_frame(&json!({"type":"notice","message":"hello"})));
@@ -1625,5 +2817,589 @@ mod tests {
         assert!(!transcript.apply_frame(&json!({"type":"future_frame"})));
         assert_eq!(transcript.messages.len(), 2);
         assert_eq!(transcript.messages[0].role, "system");
+        assert_eq!(transcript.messages[1].role, "command");
+    }
+
+    #[test]
+    fn thinking_duration_and_slash_command_are_captured() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type": "message_end",
+            "message": {
+                "id": "a1",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "想一想", "duration": 1200},
+                    {"type": "thinking", "thinking": "再想想", "duration": 300},
+                    {"type": "text", "text": "答复"}
+                ]
+            }
+        }));
+        assert_eq!(transcript.messages[0].thinking_duration_ms, Some(1500));
+        transcript.apply_frame(&json!({
+            "type": "message_end",
+            "message": {"id": "u1", "role": "user", "content": "/fast on"}
+        }));
+        transcript.apply_frame(&json!({
+            "type": "command_output",
+            "output": "fast mode on"
+        }));
+        let command = transcript.messages.last().unwrap();
+        assert_eq!(command.role, "command");
+        assert_eq!(command.command.as_deref(), Some("/fast on"));
+    }
+
+    fn tool_start(call_id: &str) -> Value {
+        json!({"type":"tool_execution_start","toolCallId":call_id,"toolName":"bash"})
+    }
+
+    #[test]
+    fn 重复start不覆盖started_at且start_update_end刷新last_activity() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_start","toolCallId":"c1","toolName":"bash","timestamp":1_000
+        }));
+        let first_started = transcript.messages[0].started_at.expect("start 帧应记起始时刻");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        transcript.apply_frame(&tool_start("c1"));
+        assert_eq!(
+            transcript.messages[0].started_at,
+            Some(first_started),
+            "重复 start 不覆盖起始时刻"
+        );
+        let after_dup = transcript.messages[0].last_activity_at.unwrap();
+        assert!(after_dup > first_started);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        transcript.apply_frame(&json!({"type":"tool_execution_update","toolCallId":"c1","delta":"x"}));
+        let after_update = transcript.messages[0].last_activity_at.unwrap();
+        assert!(after_update > after_dup);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","output":"ok"}));
+        let tool = &transcript.messages[0];
+        assert!(tool.ended_at.unwrap() > after_update);
+        assert_eq!(tool.last_activity_at, tool.ended_at);
+    }
+
+    #[test]
+    fn message_end打断时把仍running的工具收口为error_正常收尾不动工具状态() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c1"));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"id":"a1","role":"assistant","content":"部分回答","stopReason":"aborted"}
+        }));
+        let tool = &transcript.messages[0];
+        assert_eq!(tool.tool_status.as_deref(), Some("error"));
+        assert!(tool.is_error && !tool.streaming);
+        assert!(tool.ended_at.is_some() && tool.completed_at.is_some());
+        transcript.apply_frame(&tool_start("c1b"));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"id":"a1b","role":"assistant","content":"部分回答","interrupted":true}
+        }));
+        let flagged = transcript
+            .messages
+            .iter()
+            .find(|message| message.id == "c1b")
+            .expect("c1b 工具卡应保留");
+        assert_eq!(
+            flagged.tool_status.as_deref(),
+            Some("error"),
+            "interrupted 标记同样触发收口"
+        );
+
+        // 正常收尾：工具执行帧可以晚于 assistant message_end 到达，卡片保持运行中直到 end 帧
+        //（对齐 Tauri：assistant message_end 只收 streaming / completedAt）。
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c2"));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"id":"a2","role":"assistant","content":"回答"}
+        }));
+        let running = &transcript.messages[0];
+        assert_eq!(running.tool_status.as_deref(), Some("running"));
+        assert!(running.streaming && !running.is_error);
+        assert!(running.ended_at.is_none(), "正常 message_end 不给工具写结束时刻");
+        transcript.apply_frame(&json!({"type":"tool_execution_update","toolCallId":"c2","delta":"半截"}));
+        assert_eq!(
+            transcript.messages[0].tool_status.as_deref(),
+            Some("running"),
+            "message_end 之后的 update 仍在运行"
+        );
+        assert_eq!(transcript.messages[0].text, "半截");
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c2","output":"done","success":true}));
+        assert_eq!(transcript.messages[0].tool_status.as_deref(), Some("success"));
+        assert!(transcript.messages[0].ended_at.is_some());
+
+        // 已终态的工具不受打断收口影响。
+        transcript.apply_frame(&tool_start("c3"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c3","output":"done","success":true}));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"id":"a3","role":"assistant","content":"再答","stopReason":"aborted"}
+        }));
+        let finished = transcript
+            .messages
+            .iter()
+            .find(|message| message.id == "c3")
+            .expect("c3 工具卡应保留");
+        assert_eq!(finished.tool_status.as_deref(), Some("success"));
+        assert!(!finished.is_error && finished.ended_at.is_some());
+    }
+
+    #[test]
+    fn 终态优先级success布尔大于is_error字段大于status文本() {
+        let cases = [
+            (json!({"success": true, "isError": true, "status": "error"}), "success", false),
+            (json!({"success": false}), "error", true),
+            (json!({"isError": true, "status": "success"}), "error", true),
+            (json!({"isError": false}), "success", false),
+            (json!({"status": "error"}), "error", true),
+            (json!({"status": "success"}), "success", false),
+            (json!({"status": "failed"}), "unknown", false),
+            (json!({}), "unknown", false),
+        ];
+        for (fields, status, is_error) in cases {
+            let mut transcript = Transcript::default();
+            transcript.apply_frame(&tool_start("c1"));
+            let mut end = json!({"type":"tool_execution_end","toolCallId":"c1","output":"x"});
+            for (key, value) in fields.as_object().unwrap() {
+                end[key.as_str()] = value.clone();
+            }
+            transcript.apply_frame(&end);
+            assert_eq!(transcript.messages[0].tool_status.as_deref(), Some(status), "帧={fields}");
+            assert_eq!(transcript.messages[0].is_error, is_error, "帧={fields}");
+        }
+    }
+
+    #[test]
+    fn duration优先帧timestamp差再回退duration_ms与客户端时钟() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c1"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","output":"ok","durationMs": 7}));
+        assert_eq!(transcript.messages[0].duration_ms, Some(7), "无帧 timestamp 时取引擎 durationMs");
+
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"bash","timestamp":1_000}));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","output":"ok","timestamp":1_500}));
+        assert_eq!(transcript.messages[0].duration_ms, Some(500), "帧 timestamp 差优先");
+
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c2"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c2","output":"ok"}));
+        let duration = transcript.messages[0].duration_ms.expect("回退客户端时钟 ended_at − started_at");
+        assert!(duration >= 0);
+    }
+
+    #[test]
+    fn clamp保留头192k尾32k并写truncation() {
+        let long = format!(
+            "{}{}{}",
+            "头".repeat(TOOL_TEXT_HEAD_CHARS),
+            "中".repeat(40 * 1024),
+            "尾".repeat(TOOL_TEXT_TAIL_CHARS)
+        );
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c1"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","output": long,"success":true}));
+        let tool = &transcript.messages[0];
+        let result = &tool.tool_result;
+        assert_eq!(tool.text, *result);
+        assert!(result.starts_with(&"头".repeat(64)));
+        assert!(result.ends_with(&"尾".repeat(64)));
+        assert!(result.contains("… [已截断：原文 "), "应带裁剪标记");
+        assert!(result.chars().count() < TOOL_RESULT_LIMIT);
+        // 被裁掉的是中间 40K 个「中」（每个 3 字节）
+        assert_eq!(
+            tool.truncation,
+            Some(ToolTruncation {
+                direction: Some("middle".into()),
+                truncated_by: Some("chars".into()),
+                elided_bytes: Some(40 * 1024 * 3),
+                ..Default::default()
+            })
+        );
+
+        // 未超限不裁、不写说明
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c2"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c2","output":"短输出","success":true}));
+        assert_eq!(transcript.messages[0].tool_result, "短输出");
+        assert!(transcript.messages[0].truncation.is_none());
+
+        // 引擎裁剪说明优先于客户端按字符裁剪
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c3"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c3","success":true,"result":{
+            "content": long,
+            "details": {"meta": {"truncation": {"direction": "middle", "truncatedBy": "lines", "elidedLines": 7709}}}
+        }}));
+        assert_eq!(
+            transcript.messages[0].truncation,
+            Some(ToolTruncation {
+                direction: Some("middle".into()),
+                truncated_by: Some("lines".into()),
+                elided_lines: Some(7709),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn auto_retry写入到期时刻且agent_start与auto_retry_end清空() {
+        let mut transcript = Transcript::default();
+        let before = now_ms();
+        transcript.apply_frame(&json!({"type":"auto_retry_start","attempt":1,"maxAttempts":3,"delayMs":1500}));
+        let deadline = transcript.retry_deadline.expect("退避期应有到期时刻");
+        assert!(deadline >= before + 1500 && deadline <= now_ms() + 1500);
+        transcript.apply_frame(&json!({"type":"auto_retry_start","attempt":2,"maxAttempts":3,"retryDeadline":123456789}));
+        assert_eq!(transcript.retry_deadline, Some(123_456_789), "优先引擎给的 retryDeadline");
+        transcript.apply_frame(&json!({"type":"agent_start"}));
+        assert_eq!(transcript.retry_deadline, None, "新回合开始撤销倒计时");
+        transcript.apply_frame(&json!({"type":"auto_retry_start","delayMs":0}));
+        assert!(transcript.retry_deadline.is_some());
+        transcript.apply_frame(&json!({"type":"auto_retry_end","success":true}));
+        assert_eq!(transcript.retry_deadline, None);
+    }
+
+    #[test]
+    fn advisor_catchup随start切换并被agent与工具开始清除() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({"type":"advisor_catchup_start","advisors":["a"]}));
+        assert!(transcript.advisor_catchup);
+        assert_eq!(transcript.last_frame_kind.as_deref(), Some("advisor_catchup_start"));
+        transcript.apply_frame(&json!({"type":"agent_start"}));
+        assert!(!transcript.advisor_catchup, "agent 开始后撤掉顾问等待");
+        transcript.apply_frame(&json!({"type":"advisor_catchup_start"}));
+        assert!(transcript.advisor_catchup);
+        transcript.apply_frame(&tool_start("c1"));
+        assert!(!transcript.advisor_catchup, "工具卡片出现即有产出");
+        transcript.apply_frame(&json!({"type":"advisor_catchup_start"}));
+        transcript.apply_frame(&json!({"type":"advisor_catchup_end"}));
+        assert!(!transcript.advisor_catchup);
+        assert_eq!(transcript.last_frame_kind.as_deref(), Some("advisor_catchup_end"));
+        // 会话快照说已静默：同样清除
+        transcript.apply_frame(&json!({"type":"advisor_catchup_start"}));
+        transcript.apply_state_snapshot(&json!({"isSettled": true}));
+        assert!(!transcript.advisor_catchup);
+    }
+
+    #[test]
+    fn extension_error记录最近错误与帧类型() {
+        let mut transcript = Transcript::default();
+        assert!(transcript.apply_frame(&json!({"type":"extension_error","message":"脚本超时"})));
+        assert_eq!(transcript.last_extension_error.as_deref(), Some("脚本超时"));
+        assert_eq!(transcript.last_error.as_deref(), Some("脚本超时"));
+        assert_eq!(transcript.last_error_status, Some(0));
+        assert!(transcript.last_failure_at.is_some());
+        assert_eq!(transcript.last_frame_kind.as_deref(), Some("extension_error"));
+        transcript.apply_frame(&json!({"type":"extension_error"}));
+        assert_eq!(transcript.last_extension_error.as_deref(), Some("扩展执行出错"), "缺文案时给默认提示");
+        transcript.apply_frame(&json!({"type":"extension_error","error":{"message":"对象形态"}}));
+        assert_eq!(transcript.last_extension_error.as_deref(), Some("对象形态"));
+    }
+
+    #[test]
+    fn 仅记录的新帧类型返回true并记帧类型() {
+        let mut transcript = Transcript::default();
+        for kind in [
+            "advisor_yielded",
+            "ttsr_triggered",
+            "config_warnings_changed",
+            "todo_auto_clear",
+            "retry_fallback_applied",
+            "retry_fallback_succeeded",
+            "advisor_catchup_start",
+            "advisor_catchup_end",
+        ] {
+            let revision = transcript.revision;
+            assert!(transcript.apply_frame(&json!({"type": kind})), "{kind} 不应被静默丢弃");
+            assert_eq!(transcript.last_frame_kind.as_deref(), Some(kind));
+            assert!(transcript.revision > revision, "{kind} 应递增 revision");
+        }
+        assert!(transcript.messages.is_empty(), "仅记录帧不产生消息行");
+    }
+
+    #[test]
+    fn push_system_line去重并递增revision() {
+        let mut transcript = Transcript::default();
+        assert!(transcript.push_system_line("retry", "正在重试"));
+        assert!(!transcript.push_system_line("retry", "正在重试"), "同 kind 同文本不重复");
+        assert!(transcript.push_system_line("retry", "再次重试"));
+        assert!(transcript.push_system_line("recover", "正在重试"), "不同 kind 不算重复");
+        assert_eq!(transcript.messages.len(), 3);
+        assert!(transcript
+            .messages
+            .iter()
+            .all(|m| m.role == "system" && m.system_kind.is_some()));
+        assert_eq!(transcript.messages[2].system_kind.as_deref(), Some("recover"));
+        let revision = transcript.revision;
+        transcript.apply_frame(&json!({"type":"command_output","output":"done"}));
+        assert!(transcript.push_system_line("retry", "正在重试"), "中间隔了别的行后允许再次追加");
+        assert!(transcript.revision > revision);
+    }
+
+    #[test]
+    fn notice与ready系统行标记kind() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({"type":"notice","message":"hello"}));
+        transcript.apply_frame(&json!({"type":"ready","message":"就绪"}));
+        assert_eq!(transcript.messages.len(), 2);
+        assert!(transcript
+            .messages
+            .iter()
+            .all(|m| m.system_kind.as_deref() == Some("notice")));
+    }
+
+    #[test]
+    fn parse_tool_truncation识别三种形态() {
+        let middle = parse_tool_truncation(&json!({"meta":{"truncation":{
+            "direction":"middle","truncatedBy":"lines","totalLines":8709,"outputLines":1001,
+            "elidedLines":7709,"elidedBytes":310000
+        }}}));
+        assert_eq!(
+            middle,
+            Some(ToolTruncation {
+                direction: Some("middle".into()),
+                truncated_by: Some("lines".into()),
+                total_lines: Some(8709),
+                output_lines: Some(1001),
+                elided_lines: Some(7709),
+                elided_bytes: Some(310000),
+                ..Default::default()
+            })
+        );
+
+        let column = parse_tool_truncation(&json!({"columnTruncatedLines": 3,"meta":{"limits":{"columnTruncated":{
+            "maxColumn": 2000, "lines": {"first": 12, "last": 400}
+        }}}}));
+        assert_eq!(
+            column,
+            Some(ToolTruncation {
+                column_max: Some(2000),
+                column_truncated_lines: Some(3),
+                column_truncated_range: Some(ColumnRange {
+                    first: Some(12),
+                    last: Some(400)
+                }),
+                ..Default::default()
+            })
+        );
+
+        let minimized = parse_tool_truncation(&json!({"meta":{"minimized":{
+            "filter":"git","inputBytes":123000,"outputBytes":3200
+        }}}));
+        assert_eq!(
+            minimized,
+            Some(ToolTruncation {
+                minimized: Some(ToolMinimized {
+                    filter: Some("git".into()),
+                    input_bytes: Some(123000),
+                    output_bytes: Some(3200)
+                }),
+                ..Default::default()
+            })
+        );
+
+        // 同时存在都保留；没有 meta 不是裁剪说明（不看 truncated:true）
+        let both = parse_tool_truncation(&json!({"meta":{"truncation":{"direction":"tail"},"minimized":{"filter":"git"}}}));
+        assert_eq!(both.as_ref().and_then(|t| t.direction.as_deref()), Some("tail"));
+        assert!(both.unwrap().minimized.is_some());
+        assert!(parse_tool_truncation(&json!({"truncated": true})).is_none());
+        assert!(parse_tool_truncation(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn background_job按async状态置位与清除() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c1"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","success":true,"result":{
+            "content": [{"type":"text","text":"started"}],
+            "details": {"async": {"state": "running", "jobId": "j1"}}
+        }}));
+        assert!(transcript.messages[0].background_job);
+        assert_eq!(transcript.background_jobs, 1);
+        // 同一 toolCallId 的 update 帧带终态 → 清除，且不把已终态的工具翻回 running
+        transcript.apply_frame(&json!({"type":"tool_execution_update","toolCallId":"c1","partialResult":{
+            "details": {"async": {"state": "completed"}}
+        }}));
+        assert!(!transcript.messages[0].background_job);
+        assert_eq!(transcript.background_jobs, 0);
+        assert_eq!(transcript.messages[0].tool_status.as_deref(), Some("success"));
+        // settled 之外的状态不动
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c2","success":true,"result":{
+            "content": "bg", "details": {"async": {"state": "running"}}
+        }}));
+        assert_eq!(transcript.background_jobs, 1);
+
+        // 历史恢复：toolResult 的 details.async.state=running 同样置位，时刻只取消息 timestamp
+        let mut history = Transcript::default();
+        history.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"bash"}],"timestamp":1000}),
+            json!({"role":"toolResult","toolCallId":"h1","content":"bg","details":{"async":{"state":"running"}},"timestamp":2000}),
+        ]);
+        let tool = history.messages.iter().find(|m| m.id == "h1").expect("历史工具卡");
+        assert!(tool.background_job);
+        assert_eq!(history.background_jobs, 1);
+        assert_eq!(tool.ended_at, Some(2000));
+        assert_eq!(tool.started_at, None, "历史条目没有起始时刻");
+        assert_eq!(tool.last_activity_at, None);
+    }
+
+    #[test]
+    fn 历史后台任务标记在快照确认无在途工作后清除() {
+        // 先恢复历史、后到快照：快照说仍有在途工作 → 保留；说没有 → 任务早已结束，清掉
+        let mut transcript = Transcript::default();
+        transcript.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"bash"}],"timestamp":1000}),
+            json!({"role":"toolResult","toolCallId":"h1","content":"bg","details":{"async":{"state":"running"}},"timestamp":2000}),
+        ]);
+        let tool = transcript.messages.iter().find(|m| m.id == "h1").unwrap();
+        assert!(tool.background_job && tool.background_job_restored);
+        transcript.apply_state_snapshot(&json!({"hasPendingAsyncWork": true}));
+        assert!(transcript.messages[1].background_job);
+        assert_eq!(transcript.background_jobs, 1);
+        transcript.apply_state_snapshot(&json!({"hasPendingAsyncWork": false}));
+        assert!(!transcript.messages[1].background_job);
+        assert_eq!(transcript.background_jobs, 0);
+
+        // 实时帧置位的标记不受快照影响，仍由终态 update 帧清
+        transcript.apply_frame(&tool_start("live"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"live","success":true,"result":{
+            "content": "bg", "details": {"async": {"state": "running"}}
+        }}));
+        assert!(transcript.messages[2].background_job && !transcript.messages[2].background_job_restored);
+        transcript.apply_state_snapshot(&json!({"hasPendingAsyncWork": false}));
+        assert!(transcript.messages[2].background_job);
+        assert_eq!(transcript.background_jobs, 1);
+
+        // 先到快照（无在途工作）再恢复历史：陈旧的 running 态直接不置位
+        let mut snapshot_first = Transcript::default();
+        snapshot_first.apply_state_snapshot(&json!({"hasPendingAsyncWork": false}));
+        snapshot_first.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"bash"}],"timestamp":1000}),
+            json!({"role":"toolResult","toolCallId":"h1","content":"bg","details":{"async":{"state":"running"}},"timestamp":2000}),
+        ]);
+        assert!(!snapshot_first.messages[1].background_job);
+        assert_eq!(snapshot_first.background_jobs, 0);
+    }
+
+    #[test]
+    fn file_output解析为落盘结果() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&tool_start("c1"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c1","success":true,
+            "output":"[输出过长（30 行，4500 字节），完整内容已保存：G:/tmp/a.txt]",
+            "fileOutput": {"path":"G:/tmp/a.txt","lines":30,"bytes":4500}
+        }));
+        assert_eq!(
+            transcript.messages[0].file_output,
+            Some(ToolFileOutput::Saved {
+                path: "G:/tmp/a.txt".into(),
+                lines: Some(30),
+                bytes: Some(4500)
+            })
+        );
+        transcript.apply_frame(&tool_start("c2"));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"c2","success":true,
+            "output":"原输出", "fileOutput": {"failed":"创建工具输出目录失败：拒绝访问"}
+        }));
+        assert_eq!(
+            transcript.messages[1].file_output,
+            Some(ToolFileOutput::Failed {
+                reason: "创建工具输出目录失败：拒绝访问".into()
+            })
+        );
+        assert_eq!(transcript.messages[1].tool_result, "原输出", "落盘失败时原输出保留");
+
+        // 历史 toolResult 同样解析
+        let mut history = Transcript::default();
+        history.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"read"}],"timestamp":1000}),
+            json!({"role":"toolResult","toolCallId":"h1","content":"摘要","fileOutput":{"path":"x.txt","lines":3,"bytes":9},"timestamp":2000}),
+        ]);
+        assert_eq!(
+            history.messages[1].file_output,
+            Some(ToolFileOutput::Saved {
+                path: "x.txt".into(),
+                lines: Some(3),
+                bytes: Some(9)
+            })
+        );
+    }
+
+    #[test]
+    fn 浏览器信息原样保留并回退details_url() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({"type":"tool_execution_start","toolCallId":"b1","toolName":"browser"}));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"b1","success":true,"result":{
+            "details": {"url": "https://example.com", "screenshots": [{"dest": "a.png"}]}
+        }}));
+        assert_eq!(
+            transcript.messages[0].browser_details,
+            Some(json!({"url":"https://example.com","screenshots":[{"dest":"a.png"}]}))
+        );
+        transcript.apply_frame(&json!({"type":"tool_execution_start","toolCallId":"b2","toolName":"eval"}));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"b2","success":true,"result":{
+            "content": "ok", "browserDetails": {"url": "https://example.org"}
+        }}));
+        assert_eq!(
+            transcript.messages[1].browser_details,
+            Some(json!({"url":"https://example.org"}))
+        );
+        // 非浏览器工具的 details.url 不画成预览入口
+        transcript.apply_frame(&json!({"type":"tool_execution_start","toolCallId":"r1","toolName":"read"}));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"r1","success":true,"result":{
+            "content": "ok", "details": {"url": "https://example.net"}
+        }}));
+        assert_eq!(transcript.messages[2].browser_details, None);
+    }
+
+    #[test]
+    fn native_queue对象置some键缺失保持none显式null清空() {
+        let mut transcript = Transcript::default();
+        transcript.apply_state_snapshot(&json!({"sessionId": "s1"}));
+        assert_eq!(transcript.native_queue, None, "老版本 omp 不带 queuedMessages");
+        transcript.apply_state_snapshot(&json!({"queuedMessages": {
+            "steering": ["先看这个", "", 3], "followUp": ["然后"], "liveSteered": 2
+        }}));
+        assert_eq!(
+            transcript.native_queue,
+            Some(NativeQueue {
+                steering: vec!["先看这个".into()],
+                follow_up: vec!["然后".into()],
+                live_steered: 2
+            })
+        );
+        transcript.apply_state_snapshot(&json!({"queuedMessages": {}}));
+        assert_eq!(transcript.native_queue, Some(NativeQueue::default()), "对象存在即表示队列为空");
+        transcript.apply_state_snapshot(&json!({"queuedMessages": null}));
+        assert_eq!(transcript.native_queue, None, "显式 null 清空");
+    }
+
+    #[test]
+    fn history进度与错误setter只在实际变化时递增revision() {
+        let mut transcript = Transcript::default();
+        let revision = transcript.revision;
+        assert!(transcript.set_history_progress(true, Some(10), Some(400)));
+        assert!(transcript.history_loading);
+        assert_eq!((transcript.history_loaded, transcript.history_total), (Some(10), Some(400)));
+        assert!(!transcript.set_history_progress(true, None, None), "无变化不递增");
+        assert_eq!(transcript.revision, revision + 1);
+        assert!(transcript.set_history_progress(false, Some(400), None));
+        assert!(!transcript.history_loading);
+        assert_eq!((transcript.history_loaded, transcript.history_total), (Some(400), Some(400)));
+        assert!(transcript.set_history_error(Some("读取历史失败".into())));
+        assert_eq!(transcript.history_error.as_deref(), Some("读取历史失败"));
+        assert!(!transcript.set_history_error(Some("读取历史失败".into())));
+        assert!(transcript.set_history_error(None));
+        assert!(transcript.history_error.is_none());
+        assert!(transcript.set_recovery_phase(Some("recovering")));
+        assert_eq!(transcript.recovery_phase.as_deref(), Some("recovering"));
+        assert!(!transcript.set_recovery_phase(Some("recovering")));
+        assert!(transcript.set_recovery_phase(None));
+        assert!(transcript.set_retry_in_flight(true));
+        assert!(!transcript.set_retry_in_flight(true));
+        assert!(transcript.set_retry_in_flight(false));
     }
 }

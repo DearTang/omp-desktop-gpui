@@ -15,8 +15,12 @@ pub struct TurnSummary {
     pub duration_ms: i64,
     /// 轮内 assistant usage 之和；没有用量数据时为 None。
     pub tokens: Option<i64>,
+    /// 轮内 assistant 输出 token 之和（速度口径）；没有上报时为 None。
+    pub output_tokens: Option<i64>,
     /// 该轮是否仍在进行（有消息在流式输出或工具仍在运行）。
     pub running: bool,
+    /// 会话内仍在后台运行的工具数：只挂到最后一轮，其余轮为 0（对齐 Tauri `computeTurnSummaries`）。
+    pub background_jobs: u32,
 }
 
 /// 切分轮次：每条 user 消息开启一轮，到下一条 user 之前结束。
@@ -30,6 +34,11 @@ pub fn compute_turn_summaries(
     let mut summaries = Vec::new();
     let mut turn: Vec<&TranscriptMessage> = Vec::new();
     let mut question: Option<&TranscriptMessage> = None;
+    let background_jobs = messages
+        .iter()
+        .filter(|message| message.background_job)
+        .count()
+        .min(u32::MAX as usize) as u32;
     let flush = |turn: &[&TranscriptMessage],
                  question: Option<&TranscriptMessage>,
                  out: &mut Vec<TurnSummary>| {
@@ -41,6 +50,7 @@ pub fn compute_turn_summaries(
         let start_at = question.created_at;
         let mut end_at = start_at;
         let mut tokens: Option<i64> = None;
+        let mut output_tokens: Option<i64> = None;
         let mut running = false;
         for message in turn {
             if let Some(completed) = message.completed_at {
@@ -56,6 +66,9 @@ pub fn compute_turn_summaries(
             if message.role == "assistant" {
                 if let Some(used) = message.usage {
                     *tokens.get_or_insert(0) += used;
+                }
+                if let Some(used) = message.output_usage {
+                    *output_tokens.get_or_insert(0) += used;
                 }
             }
         }
@@ -73,7 +86,9 @@ pub fn compute_turn_summaries(
             end_at,
             duration_ms: (end_at - start_at).max(0),
             tokens,
+            output_tokens,
             running: running && live,
+            background_jobs: 0,
         });
     };
     for message in messages {
@@ -85,6 +100,12 @@ pub fn compute_turn_summaries(
         turn.push(message);
     }
     flush(&turn, question, &mut summaries);
+    // 后台任务数是会话级状态，不归属于某一轮：只挂到最后一轮，避免每轮小结重复计数。
+    if background_jobs > 0 {
+        if let Some(last) = summaries.last_mut() {
+            last.background_jobs = background_jobs;
+        }
+    }
     summaries
 }
 
@@ -97,6 +118,47 @@ pub fn average_tokens_per_second(tokens: i64, elapsed_ms: i64) -> f64 {
         return 0.0;
     }
     tokens as f64 / (elapsed_ms as f64 / 1000.0)
+}
+
+/// Token 数量按标准单位格式化（对齐 Tauri `formatTokenCount`）：
+/// `12345 → 12.3K`、`131072 → 131K`、`999600 → 1M`、`2500000000 → 2.5B`。
+/// ≥100 时不带小数，避免 `131.1K` 这类噪声；进位到 1000 时升一级单位。
+pub fn format_token_count(value: i64) -> String {
+    const UNITS: [(f64, &str); 3] = [
+        (1_000_000_000.0, "B"),
+        (1_000_000.0, "M"),
+        (1_000.0, "K"),
+    ];
+    let abs = (value as f64).abs();
+    let Some(mut index) = UNITS.iter().position(|(divisor, _)| abs >= *divisor) else {
+        return value.to_string();
+    };
+    let format_unit = |value: f64, divisor: f64| {
+        let number = value / divisor;
+        let text = if number.abs() >= 100.0 {
+            format!("{number:.0}")
+        } else {
+            format!("{number:.1}")
+        };
+        text
+    };
+    let (mut divisor, mut suffix) = UNITS[index];
+    let mut text = format_unit(value as f64, divisor);
+    if text.parse::<f64>().is_ok_and(|number| number.abs() >= 1000.0) && index > 0 {
+        index -= 1;
+        (divisor, suffix) = UNITS[index];
+        text = format_unit(value as f64, divisor);
+    }
+    let text = text.strip_suffix(".0").unwrap_or(&text).to_string();
+    format!("{text}{suffix}")
+}
+
+/// 速度文案：四舍五入到整数 tok/s（与 Tauri 状态条口径一致）。
+pub fn format_tokens_per_second(value: f64) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0".into();
+    }
+    format!("{:.0}", value.round())
 }
 
 /// 长时长文案（中文口径，未满 1 秒显示「不足 1 秒」）。
@@ -169,6 +231,41 @@ mod tests {
     }
 
     #[test]
+    fn 后台任务数只挂到最后一轮() {
+        let mut user = message("u1", "user", 1_000);
+        user.text = "问题".into();
+        let mut tool = message("t1", "tool", 1_500);
+        tool.tool_name = Some("bash".into());
+        tool.tool_status = Some("success".into());
+        tool.background_job = true;
+        let mut assistant = message("a1", "assistant", 2_000);
+        assistant.completed_at = Some(3_000);
+        let mut user2 = message("u2", "user", 4_000);
+        user2.text = "第二个问题".into();
+        let mut tool2 = message("t2", "tool", 4_500);
+        tool2.tool_name = Some("bash".into());
+        tool2.tool_status = Some("success".into());
+        tool2.background_job = true;
+        let mut assistant2 = message("a2", "assistant", 5_000);
+        assistant2.completed_at = Some(6_000);
+        let turns = compute_turn_summaries(
+            &[user, tool, assistant, user2, tool2, assistant2],
+            9_000,
+            false,
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].background_jobs, 0, "后台任务数只挂最后一轮");
+        assert_eq!(turns[1].background_jobs, 2, "会话内全部后台任务计数");
+
+        // 没有后台任务时每轮都是 0
+        let plain = message("u3", "user", 1_000);
+        let mut reply = message("a3", "assistant", 2_000);
+        reply.completed_at = Some(3_000);
+        let turns = compute_turn_summaries(&[plain, reply], 3_000, false);
+        assert_eq!(turns[0].background_jobs, 0);
+    }
+
+    #[test]
     fn streaming_turn_accumulates_now() {
         let user = message("u1", "user", 0);
         let mut assistant = message("a1", "assistant", 1_000);
@@ -184,5 +281,30 @@ mod tests {
         assert_eq!(format_duration_long(42_000), "42秒");
         assert_eq!(format_duration_long(125_000), "2分5秒");
         assert_eq!(format_duration_long(90_061_000), "1天1时1分1秒");
+    }
+
+    #[test]
+    fn formats_token_counts_like_tauri() {
+        assert_eq!(format_token_count(42), "42");
+        assert_eq!(format_token_count(12_345), "12.3K");
+        assert_eq!(format_token_count(131_072), "131K");
+        assert_eq!(format_token_count(999_600), "1M");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(format_token_count(2_500_000_000), "2.5B");
+        assert_eq!(format_tokens_per_second(54.4), "54");
+    }
+
+    #[test]
+    fn turn_output_tokens_use_output_side_only() {
+        let user = message("u1", "user", 1_000);
+        let mut assistant = message("a1", "assistant", 2_000);
+        assistant.completed_at = Some(3_000);
+        assistant.usage = Some(31_711);
+        assistant.output_usage = Some(310);
+        let turns = compute_turn_summaries(&[user, assistant], 3_000, false);
+        assert_eq!(turns[0].tokens, Some(31_711));
+        assert_eq!(turns[0].output_tokens, Some(310));
+        let speed = average_tokens_per_second(turns[0].output_tokens.unwrap(), 1_000);
+        assert_eq!(format_tokens_per_second(speed), "310");
     }
 }

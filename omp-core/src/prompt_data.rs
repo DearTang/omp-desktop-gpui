@@ -451,28 +451,119 @@ pub fn reorder_prompts(root: &Path, scope: &str, ids: &[String]) -> Result<(), S
             .iter()
             .map(|entry| entry["id"].as_str().unwrap().to_string())
             .collect::<BTreeSet<_>>();
-        let mut seen = BTreeSet::new();
-        let mut ordered = Vec::new();
-        for id in ids {
-            if scope_ids.contains(id) && seen.insert(id.clone()) {
-                ordered.push(id.clone());
+        apply_order(list_mut(state, "sessionOrder"), &scope_ids, ids);
+        Ok(())
+    })
+}
+
+fn apply_order(order: &mut Vec<Value>, scope_ids: &BTreeSet<String>, ids: &[String]) {
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::new();
+    for id in ids {
+        if scope_ids.contains(id) && seen.insert(id.clone()) {
+            ordered.push(id.clone());
+        }
+    }
+    order.retain(|value| {
+        !value
+            .as_str()
+            .is_some_and(|id| scope_ids.contains(id) && !seen.contains(id))
+    });
+    for id in ordered {
+        let position = order.iter().position(|value| value.as_str() == Some(&id));
+        if let Some(position) = position {
+            order.remove(position);
+        }
+        order.push(json!(id));
+    }
+}
+
+/// 跨作用域调整自定义提示词顺序（「全部」视图用）：`ids` 中非自定义条目自动忽略。
+///
+/// 只重排 `ids` 覆盖到的条目：它们按新顺序填回 `sessionOrder` 里原有的槽位，
+/// 其余作用域条目的相对顺序与位置保持不变。
+pub fn reorder_all_prompts(root: &Path, ids: &[String]) -> Result<(), String> {
+    update(root, PROMPTS_KEY, default_prompts, |state| {
+        let mut all_ids = BTreeSet::new();
+        for entry in entry_list(state, "global") {
+            if let Some(id) = entry["id"].as_str() {
+                all_ids.insert(id.to_string());
             }
         }
-        let order = list_mut(state, "sessionOrder");
-        order.retain(|value| {
-            !value
-                .as_str()
-                .is_some_and(|id| scope_ids.contains(id) && !seen.contains(id))
-        });
-        for id in ordered {
-            let position = order.iter().position(|value| value.as_str() == Some(&id));
-            if let Some(position) = position {
-                order.remove(position);
+        for field in ["byType", "byProject"] {
+            if let Some(map) = state.get(field).and_then(Value::as_object) {
+                for list in map.values().filter_map(Value::as_array) {
+                    for entry in list {
+                        if let Some(id) = entry["id"].as_str() {
+                            all_ids.insert(id.to_string());
+                        }
+                    }
+                }
             }
+        }
+        let mut seen = BTreeSet::new();
+        let ordered = ids
+            .iter()
+            .filter(|id| all_ids.contains(*id) && seen.insert((*id).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let ordered_set = ordered.iter().cloned().collect::<BTreeSet<_>>();
+        let order = list_mut(state, "sessionOrder");
+        let slots = order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                value
+                    .as_str()
+                    .is_some_and(|id| ordered_set.contains(id))
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let mut remaining = ordered.into_iter();
+        for index in slots {
+            if let Some(id) = remaining.next() {
+                order[index] = json!(id);
+            }
+        }
+        for id in remaining {
             order.push(json!(id));
         }
         Ok(())
     })
+}
+
+/// 调整内置提示词顺序（写 `builtinOrder`）；`ids` 应只包含内置 key。
+pub fn reorder_builtins(root: &Path, ids: &[String]) -> Result<(), String> {
+    update(root, PROMPTS_KEY, default_prompts, |state| {
+        let order = list_mut(state, "builtinOrder");
+        let mut seen = BTreeSet::new();
+        let mut next = Vec::new();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                next.push(json!(id));
+            }
+        }
+        for value in order.iter() {
+            if value
+                .as_str()
+                .is_some_and(|id| !seen.contains(id))
+            {
+                next.push(value.clone());
+            }
+        }
+        *order = next;
+        Ok(())
+    })
+}
+
+/// 当前业务类型编码列表（读 state["businessTypes"]，缺省回落内置三种）。
+pub fn business_types(state: &Map<String, Value>) -> Vec<String> {
+    let list = list_at(state, "businessTypes");
+    if list.is_empty() {
+        DEFAULT_BUSINESS_TYPES.iter().map(|value| value.to_string()).collect()
+    } else {
+        list
+    }
 }
 
 pub fn add_business_type(root: &Path, name: &str) -> Result<Option<String>, String> {
@@ -731,6 +822,42 @@ pub fn prompt_candidates(
     satisfied: Option<&BTreeSet<String>>,
 ) -> Vec<ResolvedPrompt> {
     candidates(state, scope, cwd, builtins, satisfied)
+}
+
+/// 「全部」视图候选：所有内置（全局 + 各业务类型）与所有自定义条目（全局 / 业务类型 / 项目），
+/// 内置按 `builtinOrder`、自定义按 `sessionOrder` 排序，每条带真实 `scope` 供编辑与删除定位。
+pub fn all_prompt_candidates(
+    state: &Map<String, Value>,
+    builtins: &[BuiltinPrompt],
+    satisfied: Option<&BTreeSet<String>>,
+) -> Vec<ResolvedPrompt> {
+    let mut builtin_rows = Vec::new();
+    let mut scopes = vec!["global".to_string()];
+    scopes.extend(business_types(state));
+    for scope in &scopes {
+        builtin_rows.extend(resolved_builtins(state, scope, builtins, satisfied));
+    }
+    let builtin_order = list_at(state, "builtinOrder");
+    let mut builtin_rows = order_by_id(builtin_rows, &builtin_order, |entry| entry.id.as_str());
+
+    let mut custom_rows = custom_prompts(state, "global", PromptSource::Global);
+    for scope in &scopes[1..] {
+        custom_rows.extend(custom_prompts(state, scope, PromptSource::Type));
+    }
+    if let Some(projects) = state.get("byProject").and_then(Value::as_object) {
+        let mut keys = projects.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        for key in keys {
+            if project_path_of_scope(&key).is_some() {
+                custom_rows.extend(custom_prompts(state, &key, PromptSource::Project));
+            }
+        }
+    }
+    let session_order = list_at(state, "sessionOrder");
+    let custom_rows = order_by_id(custom_rows, &session_order, |entry| entry.id.as_str());
+
+    builtin_rows.extend(custom_rows);
+    builtin_rows
 }
 
 // ---------- 人格 ----------
@@ -1183,6 +1310,22 @@ pub fn rekey_session(root: &Path, old_id: &str, next_id: &str) -> Result<(), Str
     })
 }
 
+/// 项目路径过户：byProject 的键从旧路径改挂新路径，条目与会话绑定不动。
+pub fn rekey_project(root: &Path, old_path: &str, new_path: &str) -> Result<(), String> {
+    let from = old_path.trim();
+    let to = new_path.trim();
+    if from.is_empty() || to.is_empty() || from == to {
+        return Ok(());
+    }
+    update(root, MEMORIES_KEY, default_memories, |state| {
+        let projects = map_mut(state, "byProject");
+        if let Some(items) = projects.remove(from) {
+            projects.entry(to.to_string()).or_insert(items);
+        }
+        Ok(())
+    })
+}
+
 pub fn memories_of(state: &Map<String, Value>, session: &str, project: &str) -> Vec<Memory> {
     let by_id = project_items(state, project)
         .iter()
@@ -1576,5 +1719,76 @@ mod tests {
         assert_eq!(load_personas(root).unwrap()["future"], 1);
         assert!(migrate_from_localstorage_values(root, "", "{broken").is_err());
         assert!(migrate_from_localstorage_values(root, "unknown", "{}").is_err());
+    }
+
+    #[test]
+    fn all_candidates_cover_every_scope_and_reorder_updates_orders() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        upsert_prompt(
+            root,
+            "global",
+            PromptEntry {
+                id: "g1".into(),
+                label: "全局".into(),
+                prompt: "全局正文".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_prompt(
+            root,
+            "dev",
+            PromptEntry {
+                id: "t1".into(),
+                label: "开发".into(),
+                prompt: "开发正文".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_prompt(
+            root,
+            "project:F:/demo",
+            PromptEntry {
+                id: "p1".into(),
+                label: "项目".into(),
+                prompt: "项目正文".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let state = load_prompts(root).unwrap();
+        let all = all_prompt_candidates(&state, &builtins(), None);
+        assert!(all.iter().any(|item| item.id == "common-assist"));
+        assert!(all.iter().any(|item| item.id == "dev-review"));
+        assert!(all.iter().any(|item| item.id == "g1" && item.scope == "global"));
+        assert!(all.iter().any(|item| item.id == "t1" && item.scope == "dev"));
+        assert!(all
+            .iter()
+            .any(|item| item.id == "p1" && item.scope == "project:F:/demo"));
+
+        reorder_builtins(root, &["dev-review".into(), "common-assist".into()]).unwrap();
+        let state = load_prompts(root).unwrap();
+        let all = all_prompt_candidates(&state, &builtins(), None);
+        let keys = all
+            .iter()
+            .filter(|item| item.key.is_some())
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(&keys[..2], &["dev-review", "common-assist"]);
+
+        reorder_all_prompts(root, &["p1".into(), "g1".into(), "t1".into()]).unwrap();
+        let state = load_prompts(root).unwrap();
+        let all = all_prompt_candidates(&state, &builtins(), None);
+        let customs = all
+            .iter()
+            .filter(|item| item.key.is_none())
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(customs, vec!["p1", "g1", "t1"]);
     }
 }

@@ -2,7 +2,9 @@
 
 > 本文是设置中心信息架构与交互的**单一权威**。桌面端重建为 GPUI 原生应用时按本文施工；
 > 字段归属的唯一事实源是 `src/config/settings-fields.json`（由 `scripts/gen-settings-fields.mjs` 生成，
-> `tests/settings-field-metadata.test.ts` 守双向覆盖）。
+> `tests/settings-field-metadata.test.ts` 守双向覆盖）。GPUI 侧副本为
+> `desktop-gpui/src/settings/settings-fields.json`，已按 2026-12-24 决定移除桌宠字段（35 页 148 字段），
+> 与冻结 Tauri 快照的 150 字段不同。
 >
 > 状态：v1（2026-12-19）。对应实施计划「阶段 3：设置中心重建」。
 
@@ -62,7 +64,7 @@
     <text x="34" y="115" fill="#c9d6e6" font-weight="600">外观</text>
     <text x="34" y="131" fill="#7c8798">Appearance · 5 页</text>
     <text x="176" y="112" fill="#8a97a8">主题与配色 · 字体与密度 · 布局与信息</text>
-    <text x="176" y="130" fill="#8a97a8">窗口与背景 · 悬浮球与桌宠</text>
+    <text x="176" y="130" fill="#8a97a8">窗口与背景 · 悬浮球</text>
   </g>
 
   <g>
@@ -121,8 +123,8 @@ GPUI 侧的 `MySettingsPanel` 只支持单级分区列表，装不下两级，�
 **子页数说明**：域划分来自实施计划（通用 6 + 外观 5 + 模型与对话 6 + 扩展 6 + 工作区 5 + 数据与系统 5 = 33）。
 实施时把「通用」下的「启动与窗口」拆出「会话与并发」，并新增「网络与代理」独立成页 —— 因为
 启动项 / 代理 / 会话并发是三类互不相干的东西，塞在一页里就是新的分类错误。合计 **35 个子页**，
-以 `src/config/settings-fields.json` 的 `pages` 为准（字段数：通用 30、外观 21、模型与对话 30、
-扩展 7、工作区 49、数据与系统 13，共 150 个字段）。
+以 `src/config/settings-fields.json` 的 `pages` 为准（字段数：通用 30、外观 19、模型与对话 30、
+扩展 7、工作区 49、数据与系统 13，共 148 个字段）。
 
 ### 3.1 25 个原分区 → 新子页映射
 
@@ -140,7 +142,7 @@ GPUI 侧的 `MySettingsPanel` 只支持单级分区列表，装不下两级，�
 | | 字体与密度 | appearance(透明度、字号、动效) |
 | | 布局与信息 | appearance(分屏、信息栏、用量展示) |
 | | 窗口与背景 | appearance(窗口材质、背景) |
-| | 悬浮球与桌宠 | appearance(悬浮球、桌宠) |
+| | 悬浮球 | appearance(悬浮球) |
 | **模型与对话** | 提供商与模型 | model(CRUD、预设导入导出、OAuth 登录) |
 | | 默认值 | basic(新建会话默认：模式 / 模型 / 思考等级) |
 | | 可靠性 | autoRetry(错误码重试、空回合催促、降级链)、basic(自动降级)、autoSwitch(自动切换规则 + 执行日志) |
@@ -229,7 +231,7 @@ GPUI 侧的 `MySettingsPanel` 只支持单级分区列表，装不下两级，�
 
 ### 5.1 字段元数据表
 
-唯一事实源：`src/config/settings-fields.json`。
+唯一事实源：`src/config/settings-fields.json`。GPUI 副本 `desktop-gpui/src/settings/settings-fields.json` 已移除桌宠字段（148 字段）。
 
 ```jsonc
 {

@@ -92,6 +92,11 @@ pub const WORKFLOW_ACTOR_PREFIX: &str = "workflow-actor:";
 /// `learn` 不在此列：它由 `autolearn.enabled` 单独控制，与后端无关。
 const MEMORY_TOOL_NAMES: &[&str] = &["memory_edit", "recall", "reflect", "retain"];
 
+/// 记忆工具名列表，供上层在禁用记忆工具时写入 excluded_tools。
+pub fn memory_tool_names() -> &'static [&'static str] {
+    MEMORY_TOOL_NAMES
+}
+
 /// 秒退阈值（秒）：存活短于它的退出无论退出码都按「启动即败」记 warn + stderr。
 ///
 /// 2026-10-29「命令行太长」事故的形态：有 pid、0.5s 退、code 1、stderr 只有
@@ -128,11 +133,14 @@ fn push_cost_flag(args: &mut Vec<String>, value: Option<f64>, flag: &str) -> Res
 
 pub type AgentLineObserver = Arc<dyn Fn(String) + Send + Sync>;
 pub type AgentExitObserver = Arc<dyn Fn(Option<i32>) + Send + Sync>;
+/// 启动期降级提示（老 omp 不支持某个启动参数时，参数被跳过并在此说明）。
+pub type AgentNoticeObserver = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct AgentObservers {
     pub on_stdout: Option<AgentLineObserver>,
     pub on_exit: Option<AgentExitObserver>,
+    pub on_notice: Option<AgentNoticeObserver>,
 }
 
 #[derive(Clone, Default)]
@@ -811,11 +819,16 @@ pub fn start_agent_process(
     //
     // `rpc-ui` 是 18.4.x 才有的模式，老 omp 收到这个值会启动即退。桌面端不钉
     // 最低 omp 版本，所以先探测再决定（探测失败一律当不支持，退回 rpc 仍能起会话）。
-    let mode = if remote_host.is_some() || crate::engine_caps::supports_rpc_ui() {
-        "rpc-ui"
-    } else {
-        "rpc"
-    };
+    // 老 omp 收到未知启动参数会启动即退：本地会话按 `omp --help` 探测，不支持的参数
+    // 跳过并记降级项（经 on_notice 上报）；远端会话版本未知，保持原样传参。
+    let local_caps = remote_host.is_none();
+    let supports_flag = |flag: &str| !local_caps || crate::engine_caps::supports_flag(flag);
+    let mut degraded: Vec<&'static str> = Vec::new();
+    let rpc_ui = remote_host.is_some() || crate::engine_caps::supports_rpc_ui();
+    if local_caps && !rpc_ui {
+        degraded.push("rpc-ui 提问能力（退回 rpc 模式）");
+    }
+    let mode = if rpc_ui { "rpc-ui" } else { "rpc" };
     let mut args: Vec<String> = vec!["--mode".into(), mode.into()];
     if let Some(dir) = workspace {
         args.push("--cwd".into());
@@ -840,8 +853,12 @@ pub fn start_agent_process(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        args.push("--resume".into());
-        args.push(r.into());
+        if supports_flag("--resume") {
+            args.push("--resume".into());
+            args.push(r.into());
+        } else {
+            degraded.push("--resume 恢复会话");
+        }
     }
     if let Some(t) = options
         .thinking
@@ -849,10 +866,18 @@ pub fn start_agent_process(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        args.push("--thinking".into());
-        args.push(t.into());
+        if supports_flag("--thinking") {
+            args.push("--thinking".into());
+            args.push(t.into());
+        } else {
+            degraded.push("--thinking 思考等级");
+        }
     }
-    push_cost_flag(&mut args, options.max_cost, "--max-cost")?;
+    if supports_flag("--max-cost") {
+        push_cost_flag(&mut args, options.max_cost, "--max-cost")?;
+    } else if options.max_cost.is_some() {
+        degraded.push("--max-cost 费用上限");
+    }
     // 注入文本先只算值、不拼命令行：落盘要等拿到按 tab 的写入锁之后做
     // （与 overlay 同一临界区，见下方），那时才会 push 路径参数。
     let append_prompt = options
@@ -1108,23 +1133,27 @@ pub fn start_agent_process(
             || task_max_concurrency.is_some()
             || !agent_model_overrides.is_empty())
     {
-        // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
-        // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
-        // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
-        // （它若内部取同一把锁就是自死锁，见函数文档）。
-        let path = crate::approval_overlay::write(
-            &tab_id,
-            approval_mode.as_deref(),
-            memory_off,
-            false,
-            &disabled_agents,
-            &disabled_extensions,
-            task_max_concurrency,
-            &agent_model_overrides,
-        )?;
-        args.push("--config".into());
-        args.push(path.to_string_lossy().to_string());
-        has_overlay = true;
+        if supports_flag("--config") {
+            // overlay 必须先落盘：omp 对 --config 是严格加载，文件缺失直接拒绝启动。
+            // 写失败就得让会话启动失败——静默回落会让界面宣称的档位与引擎实际不符。
+            // 用 write：本函数已持该 tab 的锁，write 按前置条件不再取锁
+            // （它若内部取同一把锁就是自死锁，见函数文档）。
+            let path = crate::approval_overlay::write(
+                &tab_id,
+                approval_mode.as_deref(),
+                memory_off,
+                false,
+                &disabled_agents,
+                &disabled_extensions,
+                task_max_concurrency,
+                &agent_model_overrides,
+            )?;
+            args.push("--config".into());
+            args.push(path.to_string_lossy().to_string());
+            has_overlay = true;
+        } else {
+            degraded.push("--config 审批档位/记忆与扩展开关");
+        }
     }
     // 系统提示词注入落盘：命令行只传文件路径（omp 对 --append-system-prompt 是
     // 「文本或文件」解析，路径不含换行时先读文件内容）。注入原文（人格、会话
@@ -1132,31 +1161,35 @@ pub fn start_agent_process(
     // 拦死（2026-10-29 事故：cmd 回落路径报「命令行太长。」秒退）；落盘后上限
     // 消失。写失败同样让启动失败——静默跳过等于界面挂着人格、引擎什么都没收到。
     if let Some(text) = &append_prompt {
-        let path = if let Some(remote) = &remote_meta {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(tab_id.as_bytes());
-            let key: String = digest[..16]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let path = format!("~/.omp/agent/session-injects/{key}.ompdesktop.txt");
-            if let Err(error) = remote_host::write_remote_text(&remote.host, &path, text) {
-                if let Err(cleanup) = remote_host::remove_remote_text(&remote.host, &path) {
-                    log::warn!("远端启动失败后清理注入文件失败：{cleanup}");
-                }
-                remote.cleanup();
-                return Err(error);
-            }
-            remote_inject_path = Some(path.clone());
-            path
+        if remote_meta.is_none() && !supports_flag("--append-system-prompt") {
+            degraded.push("--append-system-prompt 系统提示词注入");
         } else {
-            crate::session_inject::write(&tab_id, text)?
-                .to_string_lossy()
-                .to_string()
-        };
-        args.push("--append-system-prompt".into());
-        args.push(path);
-        has_inject = true;
+            let path = if let Some(remote) = &remote_meta {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(tab_id.as_bytes());
+                let key: String = digest[..16]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let path = format!("~/.omp/agent/session-injects/{key}.ompdesktop.txt");
+                if let Err(error) = remote_host::write_remote_text(&remote.host, &path, text) {
+                    if let Err(cleanup) = remote_host::remove_remote_text(&remote.host, &path) {
+                        log::warn!("远端启动失败后清理注入文件失败：{cleanup}");
+                    }
+                    remote.cleanup();
+                    return Err(error);
+                }
+                remote_inject_path = Some(path.clone());
+                path
+            } else {
+                crate::session_inject::write(&tab_id, text)?
+                    .to_string_lossy()
+                    .to_string()
+            };
+            args.push("--append-system-prompt".into());
+            args.push(path);
+            has_inject = true;
+        }
     }
     // 代理解析收口到 proxy 模块：HTTP/HTTPS 直接透传（Bun 原生支持、按 userinfo 自动带
     // Proxy-Authorization），SOCKS 换成本地桥地址（Bun 的 fetch 不支持 socks5://）。
@@ -1229,6 +1262,17 @@ pub fn start_agent_process(
         stdout,
         stderr,
     } = spawned;
+
+    if !degraded.is_empty() {
+        let text = format!(
+            "当前 omp 版本不支持以下启动能力，已降级：{}",
+            degraded.join("、")
+        );
+        log::warn!("{text} tab={tab_id}");
+        if let Some(observer) = &observers.on_notice {
+            observer(text);
+        }
+    }
 
     let pid = process.id();
     let child = Arc::new(Mutex::new(process));

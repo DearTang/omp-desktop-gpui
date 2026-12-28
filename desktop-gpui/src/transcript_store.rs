@@ -2,8 +2,11 @@
 //!
 //! 行只保存消息下标与轻量摘要，正文渲染时回读 Transcript；流式 token 更新
 //! 不重建行模型，只在结构变化（新增消息、流式结束、工具状态、历史替换）时重建。
+//!
+//! 助手正文与紧随其后的工具调用合并为同一行（对齐 Tauri `MessageRow` 把
+//! `tools` 挂在 assistant 消息上的结构），落单的连续工具调用仍单独成组。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use omp_core::plan_detect::{compute_plan_cards, PlanCard};
 use omp_core::session_transcript::{Transcript, TranscriptMessage};
@@ -11,8 +14,18 @@ use omp_core::turn_stats::{compute_turn_summaries, TurnSummary};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowKind {
+    /// 用户 / 系统 / 命令等非工具消息。
     Message { index: usize },
-    ToolGroup { indices: Vec<usize> },
+    /// 助手正文 + 紧随其后的工具调用；`latest` 表示属于最新一轮（工具卡默认展开）。
+    Assistant {
+        message: usize,
+        tools: Vec<usize>,
+        latest: bool,
+        /// 该消息是计划卡片挂点（计划正文不参与长文折叠）。
+        plan_anchor: bool,
+    },
+    /// 没有前置助手正文的连续工具调用（例如历史片段只有工具卡）。
+    ToolGroup { indices: Vec<usize>, latest: bool },
     TurnSummary { summary: TurnSummary },
     PlanCard { card: PlanCard },
     Waiting,
@@ -50,6 +63,7 @@ struct MessageSig {
     completed_at: Option<i64>,
     tool_name: Option<String>,
     usage: Option<i64>,
+    output_usage: Option<i64>,
 }
 
 impl MessageSig {
@@ -64,6 +78,7 @@ impl MessageSig {
             completed_at: message.completed_at,
             tool_name: message.tool_name.clone(),
             usage: message.usage,
+            output_usage: message.output_usage,
         }
     }
 }
@@ -77,12 +92,13 @@ struct Structure {
     compacting: bool,
     retrying: bool,
     queued: u32,
+    prose_only: bool,
     first_id: Option<String>,
     tail: Vec<MessageSig>,
 }
 
 impl Structure {
-    fn from(transcript: &Transcript) -> Self {
+    fn from(transcript: &Transcript, prose_only: bool) -> Self {
         let messages = &transcript.messages;
         let skip = messages.len().saturating_sub(3);
         Self {
@@ -93,6 +109,7 @@ impl Structure {
             compacting: transcript.compacting,
             retrying: transcript.retrying,
             queued: transcript.queued_count,
+            prose_only,
             first_id: messages.first().map(|message| message.id.clone()),
             tail: messages[skip..]
                 .iter()
@@ -110,15 +127,37 @@ struct Totals {
     running_duration_ms: i64,
 }
 
+/// 单个折叠块的状态：`expanded` 为当前展开态，`user_toggled` 标记用户是否手动切过。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollapseState {
+    pub expanded: bool,
+    pub user_toggled: bool,
+}
+
+/// 一条消息下的折叠状态（对齐 Tauri transcript-collapse.ts）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageCollapse {
+    /// 思考块覆盖：None 未手动切换。
+    pub thinking_open: Option<bool>,
+    /// Markdown 折叠。
+    pub markdown: Option<CollapseState>,
+    /// 工具卡 / 工具组 / 原始输出 / 代码块等按 key 索引的折叠或换行状态。
+    pub tools: HashMap<String, CollapseState>,
+}
+
+pub const MAX_COLLAPSE_SESSIONS: usize = 20;
+
 pub struct TranscriptStore {
     session: String,
     rows: Vec<TranscriptRow>,
     structure: Option<Structure>,
     revision: Option<u64>,
     totals: Totals,
-    expanded: HashMap<String, HashSet<String>>,
-    collapsed: HashMap<String, HashSet<String>>,
-    expand_all: HashSet<String>,
+    /// 按会话保存的折叠表；超过 MAX_COLLAPSE_SESSIONS 个会话时按首次写入顺序淘汰。
+    collapses: HashMap<String, HashMap<String, MessageCollapse>>,
+    collapse_order: VecDeque<String>,
+    /// 会话级「展开全部 / 折叠全部」覆盖；未手动切换的块按它决定默认态。
+    forced_expanded: HashMap<String, bool>,
 }
 
 impl Default for TranscriptStore {
@@ -135,9 +174,9 @@ impl TranscriptStore {
             structure: None,
             revision: None,
             totals: Totals::default(),
-            expanded: HashMap::new(),
-            collapsed: HashMap::new(),
-            expand_all: HashSet::new(),
+            collapses: HashMap::new(),
+            collapse_order: VecDeque::new(),
+            forced_expanded: HashMap::new(),
         }
     }
 
@@ -164,6 +203,16 @@ impl TranscriptStore {
 
     /// 同步最新转录。返回需要执行的增量 splice 或 reset。
     pub fn sync(&mut self, session: &str, transcript: &Transcript) -> StoreSync {
+        self.sync_with_prose(session, transcript, false)
+    }
+
+    /// 同步最新转录，并按「只看对话」决定是否跳过工具卡。
+    pub fn sync_with_prose(
+        &mut self,
+        session: &str,
+        transcript: &Transcript,
+        prose_only: bool,
+    ) -> StoreSync {
         let switched = self.session != session;
         if switched {
             self.session = session.to_owned();
@@ -171,7 +220,7 @@ impl TranscriptStore {
             self.structure = None;
             self.revision = None;
         }
-        let structure = Structure::from(transcript);
+        let structure = Structure::from(transcript, prose_only);
         let structure_changed = self.structure.as_ref() != Some(&structure);
         let revision_changed = self.revision != Some(transcript.revision);
         if !switched && !structure_changed && !revision_changed {
@@ -179,7 +228,7 @@ impl TranscriptStore {
         }
         let old_rows = std::mem::take(&mut self.rows);
         if structure_changed || switched {
-            let (rows, totals) = build_rows(transcript);
+            let (rows, totals) = build_rows(transcript, prose_only);
             self.rows = rows;
             self.totals = totals;
             self.structure = Some(structure);
@@ -222,49 +271,121 @@ impl TranscriptStore {
     }
 
     pub fn is_expanded(&self, session: &str, key: &str) -> bool {
-        if self.expand_all.contains(session) {
-            !self
-                .collapsed
-                .get(session)
-                .is_some_and(|set| set.contains(key))
-        } else {
-            self.expanded
-                .get(session)
-                .is_some_and(|set| set.contains(key))
+        self.is_expanded_with_default(session, key, false)
+    }
+
+    /// 读取展开态；`default` 是该块在用户未手动切换时的默认值。
+    pub fn is_expanded_with_default(&self, session: &str, key: &str, default: bool) -> bool {
+        if let Some(state) = self.collapse_state(session, key) {
+            return state.expanded;
         }
+        self.forced_expanded.get(session).copied().unwrap_or(default)
+    }
+
+    /// 设置会话级三态折叠：None 自动，Some(true) 展开全部，Some(false) 折叠全部。
+    /// 返回是否发生了变化。
+    pub fn set_force_expanded(&mut self, session: &str, value: Option<bool>) -> bool {
+        let changed = self.forced_expanded.get(session).copied() != value;
+        match value {
+            Some(value) => {
+                self.forced_expanded.insert(session.to_owned(), value);
+            }
+            None => {
+                self.forced_expanded.remove(session);
+            }
+        }
+        changed
+    }
+
+    /// 用户是否手动切换过该块（自动折叠遇到用户切换后不再改动）。
+    pub fn user_toggled(&self, session: &str, key: &str) -> bool {
+        self.collapse_state(session, key)
+            .is_some_and(|state| state.user_toggled)
+    }
+
+    pub fn message_collapse(&self, session: &str, message_id: &str) -> Option<&MessageCollapse> {
+        self.collapses.get(session)?.get(message_id)
     }
 
     pub fn toggle_expanded(&mut self, session: &str, key: &str) {
-        if self.expand_all.contains(session) {
-            let set = self.collapsed.entry(session.to_owned()).or_default();
-            if !set.remove(key) {
-                set.insert(key.to_owned());
+        self.toggle_expanded_with_default(session, key, false);
+    }
+
+    pub fn toggle_expanded_with_default(&mut self, session: &str, key: &str, default: bool) {
+        let current = self.is_expanded_with_default(session, key, default);
+        self.set_collapse(session, key, !current);
+    }
+
+    /// 直接写入某个折叠块的展开态。思考块用 `thinking_open = Some(v)` 表达。
+    pub fn set_collapse(&mut self, session: &str, key: &str, expanded: bool) {
+        self.ensure_session(session);
+        let entries = self.collapses.entry(session.to_owned()).or_default();
+        let state = CollapseState {
+            expanded,
+            user_toggled: true,
+        };
+        let (prefix, rest) = key.split_once(':').unwrap_or(("", key));
+        match prefix {
+            "think" => {
+                entries.entry(rest.to_owned()).or_default().thinking_open = Some(expanded);
             }
-        } else {
-            let set = self.expanded.entry(session.to_owned()).or_default();
-            if !set.remove(key) {
-                set.insert(key.to_owned());
+            "md" => {
+                entries.entry(rest.to_owned()).or_default().markdown = Some(state);
+            }
+            _ => {
+                entries
+                    .entry(rest.to_owned())
+                    .or_default()
+                    .tools
+                    .insert(key.to_owned(), state);
             }
         }
     }
 
-    pub fn expand_all(&self, session: &str) -> bool {
-        self.expand_all.contains(session)
+    /// 会话被关闭 / 清理时丢弃其折叠表。
+    pub fn discard_session(&mut self, session: &str) {
+        self.collapses.remove(session);
+        self.collapse_order.retain(|item| item != session);
+        self.forced_expanded.remove(session);
     }
 
-    pub fn toggle_expand_all(&mut self, session: &str) {
-        if !self.expand_all.remove(session) {
-            self.expand_all.insert(session.to_owned());
+    fn collapse_state(&self, session: &str, key: &str) -> Option<CollapseState> {
+        let entries = self.collapses.get(session)?;
+        let (prefix, rest) = key.split_once(':').unwrap_or(("", key));
+        match prefix {
+            "think" => entries
+                .get(rest)?
+                .thinking_open
+                .map(|open| CollapseState {
+                    expanded: open,
+                    user_toggled: true,
+                }),
+            "md" => entries.get(rest)?.markdown,
+            _ => entries.get(rest)?.tools.get(key).copied(),
         }
-        self.expanded.remove(session);
-        self.collapsed.remove(session);
+    }
+
+    fn ensure_session(&mut self, session: &str) {
+        if self.collapses.contains_key(session) {
+            return;
+        }
+        while self.collapse_order.len() >= MAX_COLLAPSE_SESSIONS {
+            if let Some(oldest) = self.collapse_order.pop_front() {
+                self.collapses.remove(&oldest);
+            }
+        }
+        self.collapse_order.push_back(session.to_owned());
+        self.collapses.insert(session.to_owned(), HashMap::new());
     }
 }
 
 fn row_contains(row: &TranscriptRow, index: usize) -> bool {
     match &row.kind {
         RowKind::Message { index: row_index } => *row_index == index,
-        RowKind::ToolGroup { indices } => indices.contains(&index),
+        RowKind::Assistant { message, tools, .. } => {
+            *message == index || tools.contains(&index)
+        }
+        RowKind::ToolGroup { indices, .. } => indices.contains(&index),
         RowKind::TurnSummary { .. } | RowKind::PlanCard { .. } | RowKind::Waiting => false,
     }
 }
@@ -289,7 +410,7 @@ fn diff_rows(old: &[TranscriptRow], new: &[TranscriptRow]) -> Option<RowPatch> {
     })
 }
 
-fn build_rows(transcript: &Transcript) -> (Vec<TranscriptRow>, Totals) {
+fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>, Totals) {
     let messages = &transcript.messages;
     let live = transcript.busy || transcript.awaiting_response || transcript.retrying;
     let now = std::time::SystemTime::now()
@@ -313,18 +434,26 @@ fn build_rows(transcript: &Transcript) -> (Vec<TranscriptRow>, Totals) {
         .enumerate()
         .map(|(index, message)| (message.id.as_str(), index))
         .collect();
-    for summary in summaries {
-        if let Some(index) = id_to_index.get(summary.anchor_id.as_str()) {
-            extras.entry(*index).or_default().push(RowKind::TurnSummary {
-                summary: summary.clone(),
-            });
-        }
-    }
+    let last_turn_anchor = summaries
+        .last()
+        .and_then(|summary| id_to_index.get(summary.anchor_id.as_str()).copied());
+    let mut plan_anchors: HashSet<usize> = HashSet::new();
     for card in compute_plan_cards(messages, live) {
         if let Some(index) = id_to_index.get(card.anchor_id.as_str()) {
+            plan_anchors.insert(*index);
             extras.entry(*index).or_default().push(RowKind::PlanCard {
                 card: card.clone(),
             });
+        }
+    }
+    for summary in summaries {
+        if let Some(index) = id_to_index.get(summary.anchor_id.as_str()) {
+            extras
+                .entry(*index)
+                .or_default()
+                .push(RowKind::TurnSummary {
+                    summary: summary.clone(),
+                });
         }
     }
 
@@ -336,37 +465,76 @@ fn build_rows(transcript: &Transcript) -> (Vec<TranscriptRow>, Totals) {
             while index < messages.len() && messages[index].tool_name.is_some() {
                 index += 1;
             }
-            let first = &messages[start];
+            if !prose_only {
+                let latest = last_turn_anchor.is_some_and(|anchor| anchor >= start && anchor < index);
+                let first = &messages[start];
+                rows.push(TranscriptRow {
+                    key: format!("tools:{start}:{}", first.id),
+                    kind: RowKind::ToolGroup {
+                        indices: (start..index).collect(),
+                        latest,
+                    },
+                });
+            }
+            for at in start..index {
+                if let Some(items) = extras.remove(&at) {
+                    for kind in items {
+                        rows.push(extra_row(kind));
+                    }
+                }
+            }
+            continue;
+        }
+        if messages[index].role == "assistant" {
+            let message_index = index;
+            index += 1;
+            let tool_start = index;
+            while index < messages.len() && messages[index].tool_name.is_some() {
+                index += 1;
+            }
+            let tools: Vec<usize> = (tool_start..index).collect();
+            let latest = last_turn_anchor.is_some_and(|anchor| {
+                anchor == message_index || tools.contains(&anchor)
+            });
+            let message = &messages[message_index];
             rows.push(TranscriptRow {
-                key: format!("tools:{start}:{}", first.id),
-                kind: RowKind::ToolGroup {
-                    indices: (start..index).collect(),
+                key: format!("msg:{message_index}:{}", message.id),
+                kind: RowKind::Assistant {
+                    message: message_index,
+                    tools: if prose_only { Vec::new() } else { tools },
+                    latest,
+                    plan_anchor: plan_anchors.contains(&message_index),
                 },
             });
-            if let Some(mut items) = extras.remove(&(index - 1)) {
-                for kind in items.drain(..) {
-                    rows.push(extra_row(kind));
+            for at in message_index..index {
+                if let Some(items) = extras.remove(&at) {
+                    for kind in items {
+                        rows.push(extra_row(kind));
+                    }
                 }
             }
-        } else {
-            let message = &messages[index];
-            rows.push(TranscriptRow {
-                key: format!("msg:{index}:{}", message.id),
-                kind: RowKind::Message { index },
-            });
-            if let Some(mut items) = extras.remove(&index) {
-                for kind in items.drain(..) {
-                    rows.push(extra_row(kind));
-                }
-            }
-            index += 1;
+            continue;
         }
+        let message = &messages[index];
+        rows.push(TranscriptRow {
+            key: format!("msg:{index}:{}", message.id),
+            kind: RowKind::Message { index },
+        });
+        if let Some(items) = extras.remove(&index) {
+            for kind in items {
+                rows.push(extra_row(kind));
+            }
+        }
+        index += 1;
     }
     let has_running_tool = messages
         .iter()
         .any(|message| message.tool_status.as_deref() == Some("running"));
     let has_streaming = messages.iter().any(|message| message.streaming);
-    if (transcript.busy || transcript.awaiting_response) && !has_running_tool && !has_streaming {
+    if (transcript.busy || transcript.awaiting_response || transcript.retrying)
+        && !has_running_tool
+        && !has_streaming
+    {
         rows.push(TranscriptRow {
             key: "waiting".into(),
             kind: RowKind::Waiting,
@@ -380,7 +548,10 @@ fn extra_row(kind: RowKind) -> TranscriptRow {
         RowKind::TurnSummary { summary } => format!("turn:{}", summary.anchor_id),
         RowKind::PlanCard { card } => format!("plan:{}:{}", card.anchor_id, card.plan_id),
         RowKind::Message { index } => format!("msg:{index}"),
-        RowKind::ToolGroup { indices } => format!("tools:{}", indices.first().copied().unwrap_or(0)),
+        RowKind::Assistant { message, .. } => format!("msg:{message}"),
+        RowKind::ToolGroup { indices, .. } => {
+            format!("tools:{}", indices.first().copied().unwrap_or(0))
+        }
         RowKind::Waiting => "waiting".into(),
     };
     TranscriptRow { key, kind }
@@ -416,7 +587,6 @@ mod tests {
         t2.tool_name = Some("grep".into());
         t2.created_at = 1_200;
         t2.tool_status = Some("done".into());
-        assistant.id = "a0".into();
         let mut assistant2 = message("a2", "assistant", "## 实施计划\n\n步骤");
         assistant2.created_at = 2_100;
         assistant2.completed_at = Some(3_000);
@@ -427,14 +597,27 @@ mod tests {
         assert!(sync.reset);
         let kinds: Vec<_> = store.rows().iter().map(|row| row.kind.clone()).collect();
         assert!(matches!(kinds[0], RowKind::Message { index: 0 }));
-        assert!(matches!(kinds[1], RowKind::Message { index: 1 }));
-        let mut tool_positions = Vec::new();
-        for (index, kind) in kinds.iter().enumerate() {
-            if matches!(kind, RowKind::ToolGroup { .. }) {
-                tool_positions.push(index);
+        match &kinds[1] {
+            RowKind::Assistant {
+                message,
+                tools,
+                latest,
+                ..
+            } => {
+                assert_eq!(*message, 1);
+                assert_eq!(tools, &vec![2, 3]);
+                assert!(!*latest);
             }
+            other => panic!("expected assistant row, got {other:?}"),
         }
-        assert_eq!(tool_positions.len(), 1);
+        assert!(matches!(
+            kinds[2],
+            RowKind::Assistant {
+                message: 4,
+                latest: true,
+                ..
+            }
+        ));
         assert!(kinds.iter().any(|kind| matches!(kind, RowKind::TurnSummary { .. })));
         assert!(kinds.iter().any(|kind| matches!(kind, RowKind::PlanCard { .. })));
         let plan = kinds
@@ -445,6 +628,28 @@ mod tests {
             })
             .unwrap();
         assert!(plan.pending);
+    }
+
+    #[test]
+    fn orphan_tools_keep_group_row_and_extras() {
+        let mut transcript = Transcript::default();
+        let mut user = message("u1", "user", "问");
+        user.created_at = 0;
+        let mut t1 = message("t1", "tool", "");
+        t1.tool_name = Some("read".into());
+        t1.tool_status = Some("done".into());
+        t1.created_at = 100;
+        let mut assistant = message("a1", "assistant", "答");
+        assistant.created_at = 200;
+        assistant.completed_at = Some(500);
+        transcript.messages = vec![user, t1, assistant];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let keys: Vec<_> = store.rows().iter().map(|row| row.key.clone()).collect();
+        assert_eq!(keys[0], "msg:0:u1");
+        assert_eq!(keys[1], "tools:1:t1");
+        assert!(matches!(store.rows()[1].kind, RowKind::ToolGroup { .. }));
+        assert_eq!(keys[2], "msg:2:a1");
     }
 
     #[test]
@@ -484,16 +689,98 @@ mod tests {
     }
 
     #[test]
-    fn expand_all_and_individual_overrides() {
+    fn prose_only_hides_tool_groups_and_keeps_extras() {
+        let mut transcript = Transcript::default();
+        let mut user = message("u1", "user", "问");
+        user.created_at = 0;
+        let mut t1 = message("t1", "tool", "");
+        t1.tool_name = Some("read".into());
+        t1.tool_status = Some("done".into());
+        t1.created_at = 100;
+        let mut assistant = message("a1", "assistant", "答");
+        assistant.created_at = 200;
+        assistant.completed_at = Some(500);
+        transcript.messages = vec![user, t1, assistant];
         let mut store = TranscriptStore::new();
-        assert!(!store.is_expanded("s", "k"));
-        store.toggle_expanded("s", "k");
-        assert!(store.is_expanded("s", "k"));
-        store.toggle_expand_all("s");
-        assert!(store.is_expanded("s", "k"));
-        assert!(store.is_expanded("s", "other"));
-        store.toggle_expanded("s", "other");
-        assert!(!store.is_expanded("s", "other"));
-        assert!(store.is_expanded("s", "k"));
+        store.sync("s1", &transcript);
+        assert!(store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::ToolGroup { .. })));
+        let sync = store.sync_with_prose("s1", &transcript, true);
+        assert!(!sync.reset);
+        assert!(sync.patch.is_some());
+        assert!(!store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::ToolGroup { .. })));
+        assert!(store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::TurnSummary { .. })));
+        let sync = store.sync_with_prose("s1", &transcript, false);
+        assert!(sync.patch.is_some());
+        assert!(store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::ToolGroup { .. })));
+    }
+
+    #[test]
+    fn 折叠表记录用户切换且思考与正文分开存储() {
+        let mut store = TranscriptStore::new();
+        assert!(!store.is_expanded("s", "think:a1"));
+        assert!(!store.user_toggled("s", "think:a1"));
+        store.toggle_expanded("s", "think:a1");
+        assert!(store.is_expanded("s", "think:a1"));
+        assert!(store.user_toggled("s", "think:a1"));
+        let entry = store.message_collapse("s", "a1").expect("应有消息折叠记录");
+        assert_eq!(entry.thinking_open, Some(true));
+        assert!(entry.markdown.is_none());
+
+        store.toggle_expanded_with_default("s", "md:a1", true);
+        let entry = store.message_collapse("s", "a1").unwrap();
+        assert_eq!(entry.markdown.map(|state| state.expanded), Some(false));
+        assert!(entry.tools.is_empty());
+
+        store.toggle_expanded_with_default("s", "tool-out:a1", false);
+        let entry = store.message_collapse("s", "a1").unwrap();
+        assert_eq!(entry.thinking_open, Some(true));
+        assert_eq!(entry.markdown.map(|state| state.expanded), Some(false));
+        assert_eq!(
+            entry.tools.get("tool-out:a1"),
+            Some(&CollapseState {
+                expanded: true,
+                user_toggled: true
+            })
+        );
+    }
+
+    #[test]
+    fn default_expanded_state_can_be_overridden() {
+        let mut store = TranscriptStore::new();
+        assert!(store.is_expanded_with_default("s", "latest-tool", true));
+        store.toggle_expanded_with_default("s", "latest-tool", true);
+        assert!(!store.is_expanded_with_default("s", "latest-tool", true));
+        assert!(!store.is_expanded_with_default("s", "other", false));
+    }
+
+    #[test]
+    fn 折叠表二十会话按先进先出淘汰且可主动丢弃() {
+        let mut store = TranscriptStore::new();
+        for index in 0..MAX_COLLAPSE_SESSIONS {
+            store.set_collapse(&format!("s{index}"), "tool:t1", true);
+        }
+        store.set_collapse("s0", "tool:t1", false);
+        assert!(!store.is_expanded("s0", "tool:t1"));
+        store.set_collapse("s-new", "tool:t1", true);
+        assert!(!store.is_expanded("s0", "tool:t1"));
+        assert!(store.is_expanded("s-new", "tool:t1"));
+        assert!(store.is_expanded("s1", "tool:t1"));
+
+        store.discard_session("s1");
+        assert!(!store.is_expanded("s1", "tool:t1"));
+        assert!(store.is_expanded("s2", "tool:t1"));
+        assert!(store.collapses.len() <= MAX_COLLAPSE_SESSIONS);
     }
 }

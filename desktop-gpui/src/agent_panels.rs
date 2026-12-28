@@ -1155,7 +1155,7 @@ fn render_tool(tool: &SubagentTool, cx: &Context<impl Sized>) -> AnyElement {
             } else {
                 "Tools"
             })
-            .size(px(12.0)),
+            .size(px(crate::ui_metrics::icon::TINY)),
         )
         .child(div().flex_shrink_0().child(tool.name.clone()))
         .child(
@@ -1270,7 +1270,10 @@ pub fn render_transcript<H: AgentSteerInput>(
             usage.push(route);
         }
         if let Some(tokens) = progress.tokens.filter(|value| *value > 0) {
-            usage.push(format!("{tokens} tokens"));
+            usage.push(format!(
+                "{} tokens",
+                omp_core::turn_stats::format_token_count(tokens as i64)
+            ));
         }
         if let Some(cost) = progress.cost.filter(|value| *value > 0.0) {
             usage.push(format!("${cost:.4}"));
@@ -1498,7 +1501,7 @@ impl Render for AgentDetail {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(MyIcon::new("Robot").size(px(14.0)).color(p.accent))
+                        .child(MyIcon::new("Robot").size(px(crate::ui_metrics::icon::INLINE)).color(p.accent))
                         .child(div().text_sm().child("子智能体"))
                         .child(div().flex_1())
                         .child(

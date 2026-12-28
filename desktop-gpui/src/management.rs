@@ -9,6 +9,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use omp_core::app_state::{default_data, read_data_or_default, write_data};
 use omp_core::host::AppDirs;
+use omp_core::prompt_data;
+
+pub use omp_core::flow_library::{
+    FlowDraftItem, FlowEntry, FlowKind, FlowLibraryState, FlowScope,
+};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -87,89 +92,6 @@ pub struct SchedulesState {
     pub runs: Vec<ScheduleRunRecord>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FlowKind {
-    #[default]
-    Skill,
-    Command,
-    Workflow,
-    Schedule,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FlowScope {
-    #[default]
-    User,
-    Project,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FlowEntry {
-    pub id: String,
-    pub kind: FlowKind,
-    pub name: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    pub scope: FlowScope,
-    #[serde(default)]
-    pub cwd: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub hidden: bool,
-    #[serde(default)]
-    pub uses: u64,
-    #[serde(default)]
-    pub last_used_at: i64,
-    #[serde(default)]
-    pub created_at: i64,
-    #[serde(default)]
-    pub updated_at: i64,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub missing: bool,
-    #[serde(default)]
-    pub disabled: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FlowDraftItem {
-    pub id: String,
-    pub kind: String,
-    pub name: String,
-    pub title: String,
-    pub description: String,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub definition: Option<Value>,
-    #[serde(rename = "sessionId")]
-    pub session_id: String,
-    pub instruction: String,
-    #[serde(rename = "createdAt")]
-    pub created_at: i64,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FlowLibraryState {
-    #[serde(default)]
-    pub entries: Vec<FlowEntry>,
-    #[serde(default)]
-    pub dismissed: Vec<String>,
-    #[serde(default)]
-    pub pending_drafts: Vec<FlowDraftItem>,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum ManagementCommand {
     /// 建一个会话并发送首条消息；附件按路径交给桌面会话层。
@@ -183,6 +105,82 @@ pub enum ManagementCommand {
         attachments: Vec<String>,
         run_id: String,
     },
+    /// 任务正在运行中，本次触发被跳过（只记录 Skipped，不启动会话）。
+    Skipped {
+        schedule_id: String,
+        run_id: String,
+        reason: String,
+    },
+    /// 注入段构造失败：已落盘 Failed 记录，不再启动会话。
+    Failed {
+        schedule_id: String,
+        run_id: String,
+        error: String,
+    },
+}
+
+/// 定时任务触发被运行中重入挡住时的跳过文案。
+pub const SKIP_RUNNING_REASON: &str = "任务正在运行中，已跳过本次触发";
+
+/// 输出语言注入段；未知值按跟随用户输入处理。
+pub fn language_injection_segment(output_language: &str) -> &'static str {
+    match output_language {
+        "zh" => "【语言要求】请始终使用简体中文回复。",
+        "en" => "【语言要求】Always respond in English.",
+        _ => "【语言要求】请使用与用户输入相同的语言回复。",
+    }
+}
+
+/// 读取当前激活且启用的人格，返回注入段；无激活人格时返回 None。
+pub fn persona_injection_segment(dirs: &AppDirs) -> Result<Option<String>, String> {
+    let root = dirs.data_dir().join("ompdesktop");
+    let state = prompt_data::load_personas(&root)?;
+    let active = state
+        .get("activeId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let Some(persona) = state
+        .get("personas")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|value| {
+            value.get("id").and_then(Value::as_str) == Some(active.as_str())
+                && value.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        })
+        .and_then(|value| serde_json::from_value::<prompt_data::Persona>(value.clone()).ok())
+    else {
+        return Ok(None);
+    };
+    let text = prompt_data::synthesize_persona_prompt(
+        &persona,
+        "定时任务执行时使用以下人格定义；其中身份与行为要求优先于普通任务指令：",
+    );
+    Ok(if text.trim().is_empty() { None } else { Some(text) })
+}
+
+/// 执行定时/流程任务时追加的注入段：人格 + 输出语言。
+pub fn schedule_injection(dirs: &AppDirs) -> Result<Vec<String>, String> {
+    let language = crate::settings::store::load(dirs)?.output_language;
+    let mut segments = Vec::new();
+    if let Some(persona) = persona_injection_segment(dirs)? {
+        segments.push(persona);
+    }
+    segments.push(language_injection_segment(&language).to_owned());
+    Ok(segments)
+}
+
+/// 把人格与语言段拼在任务正文之前。
+pub fn compose_injected_prompt(dirs: &AppDirs, base: &str) -> Result<String, String> {
+    let mut parts = schedule_injection(dirs)?;
+    if !base.trim().is_empty() {
+        parts.push(base.to_owned());
+    }
+    Ok(parts.join("\n\n"))
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +267,27 @@ fn run_record(task: &ScheduleTask, trigger: ScheduleTrigger) -> ScheduleRunRecor
     }
 }
 
+fn is_running(state: &SchedulesState, schedule_id: &str) -> bool {
+    state
+        .runs
+        .iter()
+        .any(|run| run.schedule_id == schedule_id && run.status == ScheduleRunStatus::Running)
+}
+
+fn skipped_record(task: &ScheduleTask, trigger: ScheduleTrigger, reason: &str) -> ScheduleRunRecord {
+    let now = now_ms();
+    ScheduleRunRecord {
+        id: next_id("run"),
+        schedule_id: task.id.clone(),
+        session_id: String::new(),
+        trigger,
+        started_at: now,
+        ended_at: now,
+        status: ScheduleRunStatus::Skipped,
+        error: reason.to_owned(),
+    }
+}
+
 fn prune_runs(state: &mut SchedulesState) {
     for task in &state.tasks {
         let mut ids: Vec<(i64, String)> = state
@@ -328,6 +347,18 @@ pub fn run_schedule_now(dirs: &AppDirs, id: &str) -> Result<ManagementCommand, S
         .find(|task| task.id == id)
         .cloned()
         .ok_or_else(|| format!("定时任务不存在：{id}"))?;
+    if is_running(&state, &task.id) {
+        let skipped = skipped_record(&task, ScheduleTrigger::Manual, SKIP_RUNNING_REASON);
+        state.runs.push(skipped.clone());
+        prune_runs(&mut state);
+        save_schedules(dirs, &state)?;
+        return Ok(ManagementCommand::Skipped {
+            schedule_id: task.id,
+            run_id: skipped.id,
+            reason: SKIP_RUNNING_REASON.into(),
+        });
+    }
+    let prompt = compose_injected_prompt(dirs, &task.prompt)?;
     let record = run_record(&task, ScheduleTrigger::Manual);
     state.runs.push(record.clone());
     prune_runs(&mut state);
@@ -335,7 +366,7 @@ pub fn run_schedule_now(dirs: &AppDirs, id: &str) -> Result<ManagementCommand, S
     Ok(ManagementCommand::StartSession {
         name: task.name,
         cwd: task.cwd,
-        prompt: task.prompt,
+        prompt,
         model: task.model,
         thinking: task.thinking,
         mode: schedule_mode_label(&task.mode).into(),
@@ -353,11 +384,48 @@ pub fn claim_due(
     let mut state = load_schedules(dirs)?;
     let mut claimed = Vec::new();
     for item in due {
+        if is_running(&state, &item.task.id) {
+            let skipped = skipped_record(&item.task, ScheduleTrigger::Cron, SKIP_RUNNING_REASON);
+            let command = ManagementCommand::Skipped {
+                schedule_id: item.task.id.clone(),
+                run_id: skipped.id.clone(),
+                reason: SKIP_RUNNING_REASON.into(),
+            };
+            if let Some(task) = state.tasks.iter_mut().find(|task| task.id == item.task.id) {
+                task.last_fired_at = now;
+            }
+            state.runs.push(skipped);
+            claimed.push((item, command));
+            continue;
+        }
+        let prompt = match compose_injected_prompt(dirs, &item.task.prompt) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                let mut failed = run_record(&item.task, ScheduleTrigger::Cron);
+                failed.ended_at = now_ms();
+                failed.status = ScheduleRunStatus::Failed;
+                failed.error = error.clone();
+                let run_id = failed.id.clone();
+                if let Some(task) = state.tasks.iter_mut().find(|task| task.id == item.task.id) {
+                    task.last_fired_at = now;
+                }
+                state.runs.push(failed);
+                claimed.push((
+                    item.clone(),
+                    ManagementCommand::Failed {
+                        schedule_id: item.task.id.clone(),
+                        run_id,
+                        error,
+                    },
+                ));
+                continue;
+            }
+        };
         let record = run_record(&item.task, ScheduleTrigger::Cron);
         let command = ManagementCommand::StartSession {
             name: item.task.name.clone(),
             cwd: item.task.cwd.clone(),
-            prompt: item.task.prompt.clone(),
+            prompt,
             model: item.task.model.clone(),
             thinking: item.task.thinking.clone(),
             mode: schedule_mode_label(&item.task.mode).into(),
@@ -403,11 +471,19 @@ pub fn run_flow(dirs: &AppDirs, entry_id: &str) -> Result<ManagementCommand, Str
         .into_iter()
         .find(|entry| entry.id == entry_id)
         .ok_or_else(|| format!("流程条目不存在：{entry_id}"))?;
+    let injection = schedule_injection(dirs)?.join("\n\n");
+    let compose = |command: String| {
+        if injection.is_empty() {
+            command
+        } else {
+            format!("{command}\n\n{injection}")
+        }
+    };
     match entry.kind {
         FlowKind::Skill => Ok(ManagementCommand::StartSession {
             name: entry.title,
             cwd: entry.cwd,
-            prompt: format!("/skill:{}", entry.name),
+            prompt: compose(format!("/skill:{}", entry.name)),
             model: String::new(),
             thinking: String::new(),
             mode: String::new(),
@@ -417,7 +493,7 @@ pub fn run_flow(dirs: &AppDirs, entry_id: &str) -> Result<ManagementCommand, Str
         FlowKind::Command => Ok(ManagementCommand::StartSession {
             name: entry.title,
             cwd: entry.cwd,
-            prompt: format!("/{}", entry.name),
+            prompt: compose(format!("/{}", entry.name)),
             model: String::new(),
             thinking: String::new(),
             mode: String::new(),
@@ -803,13 +879,46 @@ mod tests {
         assert_eq!(claimed.len(), 2);
         let run_ids: Vec<String> = claimed
             .into_iter()
-            .map(|(_, command)| {
-                let ManagementCommand::StartSession { run_id, .. } = command;
-                run_id
+            .map(|(_, command)| match command {
+                ManagementCommand::StartSession { run_id, .. } => run_id,
+                ManagementCommand::Skipped { run_id, .. } => run_id,
+                ManagementCommand::Failed { run_id, .. } => run_id,
             })
             .collect();
         let unique: std::collections::HashSet<&String> = run_ids.iter().collect();
         assert_eq!(unique.len(), run_ids.len());
+    }
+
+    #[test]
+    fn failed_injection_is_persisted_and_claimed() {
+        let (_temp, dirs) = dirs();
+        upsert_schedule(
+            &dirs,
+            ScheduleTask {
+                id: "bad".into(),
+                cron: "* * * * *".into(),
+                enabled: true,
+                prompt: "hi".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = dirs.data_dir().join("ompdesktop");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ompdesktop-personas.json"), b"{broken").unwrap();
+        let now = ms("2026-01-01 00:05:00");
+        let claimed = claim_due(&dirs, now).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(matches!(
+            &claimed[0].1,
+            ManagementCommand::Failed { schedule_id, error, .. }
+                if schedule_id == "bad" && !error.is_empty()
+        ));
+        let state = load_schedules(&dirs).unwrap();
+        assert_eq!(state.runs.len(), 1);
+        assert_eq!(state.runs[0].status, ScheduleRunStatus::Failed);
+        assert_eq!(state.tasks[0].last_fired_at, now);
+        assert!(claim_due(&dirs, now).unwrap().is_empty());
     }
 
     #[test]
@@ -1075,6 +1184,86 @@ mod tests {
         assert_eq!(stored[0].name, "任务");
         assert_eq!(stored[0].cron, "0 9 * * *");
         assert!(set_schedule_enabled(&dirs, "missing", true).is_err());
+    }
+
+    #[test]
+    fn run_schedule_now_records_skipped_when_already_running() {
+        let (_temp, dirs) = dirs();
+        let task = ScheduleTask {
+            id: "s".into(),
+            name: "任务".into(),
+            cwd: "F:/demo".into(),
+            cron: "0 9 * * *".into(),
+            prompt: "hi".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        upsert_schedule(&dirs, task).unwrap();
+        let first = run_schedule_now(&dirs, "s").unwrap();
+        let ManagementCommand::StartSession { run_id, .. } = first else {
+            unreachable!("首次触发应启动会话")
+        };
+        let second = run_schedule_now(&dirs, "s").unwrap();
+        let ManagementCommand::Skipped { run_id: skip_id, reason, schedule_id } = second else {
+            unreachable!("运行中重入应返回 Skipped")
+        };
+        assert_eq!(schedule_id, "s");
+        assert!(reason.contains("跳过"));
+        let runs = load_schedules(&dirs).unwrap().runs;
+        assert_eq!(runs.len(), 2);
+        let skipped = runs.iter().find(|run| run.id == skip_id).unwrap();
+        assert_eq!(skipped.status, ScheduleRunStatus::Skipped);
+        assert!(skipped.ended_at >= skipped.started_at);
+        assert!(skipped.error.contains("跳过"));
+        finish_schedule_run(&dirs, &run_id, "sess", true, "").unwrap();
+        assert!(matches!(
+            run_schedule_now(&dirs, "s").unwrap(),
+            ManagementCommand::StartSession { .. }
+        ));
+    }
+
+    #[test]
+    fn schedule_prompt_injects_persona_and_language() {
+        let (_temp, dirs) = dirs();
+        let root = dirs.data_dir().join("ompdesktop");
+        let mut state = serde_json::Map::new();
+        state.insert("activeId".into(), serde_json::json!("p1"));
+        state.insert(
+            "personas".into(),
+            serde_json::json!([{
+                "id": "p1",
+                "name": "严谨助手",
+                "body": "回答必须给出依据。",
+                "source": "manual",
+                "enabled": true
+            }]),
+        );
+        prompt_data::save_personas(&root, state).unwrap();
+        let task = ScheduleTask {
+            id: "s".into(),
+            name: "任务".into(),
+            cwd: "F:/demo".into(),
+            cron: "0 9 * * *".into(),
+            prompt: "日报正文".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        upsert_schedule(&dirs, task).unwrap();
+        let ManagementCommand::StartSession { prompt, .. } = run_schedule_now(&dirs, "s").unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(prompt.contains("回答必须给出依据"), "{prompt}");
+        assert!(prompt.contains(language_injection_segment("auto")), "{prompt}");
+        assert!(prompt.ends_with("日报正文"), "{prompt}");
+        assert_eq!(
+            language_injection_segment("zh"),
+            "【语言要求】请始终使用简体中文回复。"
+        );
+        assert_eq!(
+            language_injection_segment("en"),
+            "【语言要求】Always respond in English."
+        );
     }
 
     #[test]

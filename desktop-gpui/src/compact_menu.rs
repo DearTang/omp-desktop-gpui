@@ -417,7 +417,7 @@ impl RenderOnce for CompactMenu {
                         .gap(px(8.0))
                         .min_w_0()
                         .when_some(item.icon.clone(), |this, icon| {
-                            this.child(MyIcon::new(icon).size(px(14.0)).color(text_color))
+                            this.child(MyIcon::new(icon).size(px(crate::ui_metrics::icon::INLINE)).color(text_color))
                         })
                         .child(div().truncate().child(item.label.clone())),
                 )
@@ -431,7 +431,7 @@ impl RenderOnce for CompactMenu {
                     )
                 })
                 .when(has_children, |this| {
-                    this.child(MyIcon::new("ChevronRight").size(px(12.0)).color(p.text_tertiary))
+                    this.child(MyIcon::new("ChevronRight").size(px(crate::ui_metrics::icon::CHEVRON)).color(p.text_tertiary))
                 });
             if !disabled {
                 let click_state = state.clone();

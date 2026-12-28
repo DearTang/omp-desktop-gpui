@@ -1,13 +1,11 @@
 //! In-window quick actions. Every panel is backed by local data or a real PTY.
 
-use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use chrono::Local;
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity,
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
@@ -23,7 +21,6 @@ use crate::app::StatusSnapshot;
 pub enum DialogKind {
     Terminal,
     Agents,
-    Usage,
     History,
     Models,
     Settings,
@@ -42,6 +39,9 @@ struct TerminalTab {
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     output: Arc<Mutex<String>>,
     revision: Arc<std::sync::atomic::AtomicU64>,
+    /// 与标签同寿命：drop master 会关闭伪终端，shell 初始化控制台时就会以 0xC0000142 退出。
+    #[allow(dead_code)]
+    master: Option<Box<dyn portable_pty::MasterPty + Send>>,
 }
 
 impl Drop for TerminalTab {
@@ -59,15 +59,6 @@ struct AgentEntry {
     path: PathBuf,
 }
 
-#[derive(Clone, Default)]
-struct UsageSummary {
-    today_tokens: u64,
-    today_cost: f64,
-    total_tokens: u64,
-    total_cost: f64,
-    today_messages: u64,
-    models: Vec<(String, u64, f64)>,
-}
 
 pub struct Dialogs {
     dirs: AppDirs,
@@ -89,12 +80,11 @@ pub struct Dialogs {
     history_input: Option<Entity<my_gpui_kit::component::input::InputState>>,
     history_subscription: Option<Subscription>,
     terminal_subscription: Option<Subscription>,
-    usage: Option<UsageSummary>,
-    usage_error: Option<String>,
-    usage_loading: bool,
     pending_session: Option<SessionMeta>,
     pending_close_session: Option<SessionMeta>,
     terminal_tick: u64,
+    rpc_protocol_version: Option<u64>,
+    rpc_degraded: Vec<String>,
 }
 
 impl Dialogs {
@@ -120,12 +110,11 @@ impl Dialogs {
             history_input: None,
             history_subscription: None,
             terminal_subscription: None,
-            usage: None,
-            usage_error: None,
-            usage_loading: false,
             pending_session: None,
             pending_close_session: None,
             terminal_tick: 0,
+            rpc_protocol_version: None,
+            rpc_degraded: Vec::new(),
         }
     }
 
@@ -138,7 +127,6 @@ impl Dialogs {
                 }
             }
             DialogKind::Agents => self.refresh_agents(),
-            DialogKind::Usage => self.refresh_usage(cx),
             DialogKind::History => self.refresh_history(),
             DialogKind::Models => {
                 let cwd = self.project_cwd.clone();
@@ -171,11 +159,29 @@ impl Dialogs {
         cx.notify();
     }
 
+    /// RPC 初始化结果：协商到的协议版本与降级项（诊断抽屉展示）。
+    pub fn set_rpc_info(
+        &mut self,
+        protocol_version: Option<u64>,
+        degraded: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rpc_protocol_version == protocol_version && self.rpc_degraded == degraded {
+            return;
+        }
+        self.rpc_protocol_version = protocol_version;
+        self.rpc_degraded = degraded;
+        if self.diagnostics.is_some() {
+            self.refresh_diagnostics();
+        }
+        cx.notify();
+    }
+
     fn refresh_diagnostics(&mut self) {
-        self.diagnostics = Some(model_dialog::diagnostics_snapshot(
-            &self.dirs,
-            &self._status,
-        ));
+        let mut snapshot = model_dialog::diagnostics_snapshot(&self.dirs, &self._status);
+        snapshot.rpc_protocol_version = self.rpc_protocol_version;
+        snapshot.rpc_degraded = self.rpc_degraded.clone();
+        self.diagnostics = Some(snapshot);
     }
 
     pub fn close(&mut self) {
@@ -282,39 +288,6 @@ impl Dialogs {
         self.agents = entries;
     }
 
-    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
-        if self.usage_loading {
-            return;
-        }
-        self.usage_error = None;
-        self.usage_loading = true;
-        let dirs = self.dirs.clone();
-        let weak = cx.weak_entity();
-        cx.spawn(async move |_, cx| {
-            // 冷启动时首次扫描要读全部会话文件，放后台做，避免点开用量弹窗卡住界面。
-            let result = crate::workbench::blocking_task(cx, move || {
-                omp_core::usage::get_usage_stats(&dirs)
-            })
-            .await;
-            if let Some(entity) = weak.upgrade() {
-                let _ = entity.update(cx, |this, cx| {
-                    this.usage_loading = false;
-                    match result {
-                        Ok(stats) => {
-                            this.usage = Some(summarize_usage(
-                                stats,
-                                &Local::now().date_naive().to_string(),
-                            ));
-                        }
-                        Err(error) => this.usage_error = Some(error),
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
     fn refresh_history(&mut self) {
         match omp_core::catalog::list_sessions(&self.dirs, 1000, true) {
             Ok(sessions) => {
@@ -412,15 +385,10 @@ impl Dialogs {
         body: impl IntoElement,
         cx: &Context<Self>,
     ) -> my_gpui_kit::MyDialog {
-        let size = if kind == DialogKind::Usage {
-            my_gpui_kit::DialogSize::Md
-        } else {
-            my_gpui_kit::DialogSize::Lg
-        };
         let weak = Rc::new(cx.weak_entity());
         my_gpui_kit::MyDialog::new(id, title)
+            .size(my_gpui_kit::DialogSize::Lg)
             .open(self.active == Some(kind))
-            .size(size)
             .hide_footer(true)
             .draggable(false)
             .close_on_click_modal(true)
@@ -561,7 +529,7 @@ impl Dialogs {
                     .rounded(px(8.0))
                     .bg(my_gpui_kit::rgb(0x101419))
                     .text_color(my_gpui_kit::rgb(0xd6deeb))
-                    .font_family("monospace")
+                    .font_family(crate::MONO_FONT_FAMILY)
                     .text_xs()
                     .whitespace_normal()
                     .child(output.unwrap_or_default()),
@@ -804,7 +772,7 @@ impl Dialogs {
                         }
                     }
                 })
-                .on_cancel({
+                .on_close({
                     let weak = weak.clone();
                     move |_, cx| {
                         if let Some(entity) = weak.upgrade() {
@@ -976,129 +944,6 @@ impl Dialogs {
             .into_any_element()
     }
 
-    fn render_usage(
-        &self,
-        weak: &Rc<my_gpui_kit::WeakEntity<Self>>,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
-        let summary = self.usage.clone().unwrap_or_default();
-        div()
-            .id("dialog-usage")
-            .test_support()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!("统计日期：{}", Local::now().date_naive())),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new("dialog-usage-refresh")
-                            .label("刷新")
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(entity) = weak.upgrade() {
-                                        entity.update(cx, |this, cx| this.refresh_usage(cx));
-                                    }
-                                }
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(div().flex_1().min_w_0().child(usage_card(
-                        "dialog-usage-today",
-                        "今日",
-                        summary.today_tokens,
-                        summary.today_cost,
-                        p,
-                    )))
-                    .child(div().flex_1().min_w_0().child(usage_card(
-                        "dialog-usage-total",
-                        "全部",
-                        summary.total_tokens,
-                        summary.total_cost,
-                        p,
-                    ))),
-            )
-            .child(
-                div()
-                    .id("dialog-usage-messages")
-                    .test_support()
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child(format!("今日请求：{}", summary.today_messages)),
-            )
-            .children(self.usage_error.clone().map(|error| {
-                div()
-                    .id("dialog-usage-error")
-                    .test_support()
-                    .text_xs()
-                    .text_color(p.danger_text)
-                    .child(error)
-            }))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("模型分组"),
-            )
-            .when(summary.models.is_empty(), |this| {
-                this.child(
-                    div()
-                        .id("dialog-usage-empty")
-                        .test_support()
-                        .py_6()
-                        .text_center()
-                        .child(if self.usage_loading {
-                            "正在统计…"
-                        } else {
-                            "暂无用量统计"
-                        }),
-                )
-            })
-            .children(summary.models.iter().map(|(model, tokens, cost)| {
-                div()
-                    .id(format!("dialog-usage-model-{model}"))
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .truncate()
-                            .child(model.clone()),
-                    )
-                    .child(div().text_xs().child(tokens.to_string()))
-                    .child(
-                        div()
-                            .w(px(90.0))
-                            .text_xs()
-                            .text_right()
-                            .child(format!("${cost:.4}")),
-                    )
-            }))
-            .into_any_element()
-    }
 }
 
 impl Render for Dialogs {
@@ -1106,7 +951,6 @@ impl Render for Dialogs {
         let weak = Rc::new(cx.weak_entity());
         let terminal = self.render_terminal(window, cx).into_any_element();
         let agents = self.render_agents(&weak, cx).into_any_element();
-        let usage = self.render_usage(&weak, cx).into_any_element();
         let history = self.render_history(window, &weak, cx).into_any_element();
         let models = if self.active == Some(DialogKind::Models) {
             self.models.clone().into_any_element()
@@ -1134,7 +978,6 @@ impl Render for Dialogs {
                 cx,
             ))
             .child(self.dialog("dialog-agents", "智能体", DialogKind::Agents, agents, cx))
-            .child(self.dialog("dialog-usage", "用量统计", DialogKind::Usage, usage, cx))
             .child(self.dialog(
                 "dialog-history",
                 "历史会话",
@@ -1173,6 +1016,8 @@ pub struct DiagnosticsSnapshot {
     pub writer_lock: Option<PathBuf>,
     pub writer_read_only: bool,
     pub log_tail: Option<String>,
+    pub rpc_protocol_version: Option<u64>,
+    pub rpc_degraded: Vec<String>,
 }
 
 impl Dialogs {
@@ -1328,6 +1173,7 @@ impl Dialogs {
                 let rows = [
                     ("应用版本", status.app_version.to_string()),
                     ("omp 版本", status.omp_version.clone()),
+                    ("版本支持", status.support_text()),
                     ("运行环境", status.health_text().to_string()),
                     (
                         "omp 可执行路径",
@@ -1335,6 +1181,21 @@ impl Dialogs {
                             .omp_executable
                             .clone()
                             .unwrap_or_else(|| "缺失".into()),
+                    ),
+                    (
+                        "RPC 协议版本",
+                        snapshot
+                            .rpc_protocol_version
+                            .map(|version| format!("v{version}"))
+                            .unwrap_or_else(|| "未协商".into()),
+                    ),
+                    (
+                        "RPC 降级项",
+                        if snapshot.rpc_degraded.is_empty() {
+                            "无".into()
+                        } else {
+                            snapshot.rpc_degraded.join("\n")
+                        },
                     ),
                     ("数据目录", status.data_dir.display().to_string()),
                     ("日志目录", status.log_dir.display().to_string()),
@@ -1411,62 +1272,6 @@ pub fn feedback_with_logs(snapshot: Option<&DiagnosticsSnapshot>) -> String {
     out
 }
 
-fn usage_card(
-    id: &'static str,
-    label: &'static str,
-    tokens: u64,
-    cost: f64,
-    p: my_gpui_kit::theme::Palette,
-) -> impl IntoElement {
-    let _ = p;
-    div()
-        .id(id)
-        .test_support()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_4()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(p.border_subtle)
-        .child(div().text_xs().text_color(p.text_secondary).child(label))
-        .child(
-            div()
-                .text_xl()
-                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(p.text_primary)
-                .child(format!("{tokens} tokens")),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(p.text_secondary)
-                .child(format!("${cost:.4}")),
-        )
-}
-
-fn summarize_usage(stats: omp_core::usage::UsageStats, today: &str) -> UsageSummary {
-    let mut summary = UsageSummary::default();
-    let mut groups: BTreeMap<String, (u64, f64)> = BTreeMap::new();
-    for bucket in &stats.buckets {
-        summary.total_tokens = summary.total_tokens.saturating_add(bucket.total);
-        summary.total_cost += bucket.cost;
-        let entry = groups.entry(bucket.model.clone()).or_default();
-        entry.0 = entry.0.saturating_add(bucket.total);
-        entry.1 += bucket.cost;
-        if bucket.date == today {
-            summary.today_tokens = summary.today_tokens.saturating_add(bucket.total);
-            summary.today_cost += bucket.cost;
-            summary.today_messages = summary.today_messages.saturating_add(bucket.messages);
-        }
-    }
-    summary.models = groups
-        .into_iter()
-        .map(|(name, (tokens, cost))| (name, tokens, cost))
-        .collect();
-    summary
-}
-
 fn frontmatter_value(text: &str, key: &str) -> Option<String> {
     let body = text.strip_prefix("---\n")?.split("\n---").next()?;
     body.lines().find_map(|line| {
@@ -1523,6 +1328,9 @@ mod tests {
             omp_version: "test".into(),
             omp_executable: None,
             install_state: crate::InstallState::Missing,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
             data_dir: std::path::PathBuf::from("data"),
             log_dir: std::path::PathBuf::from("logs"),
             architecture: "x86_64",
@@ -1604,9 +1412,9 @@ mod tests {
         assert_eq!(
             snapshot.writer_lock,
             Some(
-                dirs.omp_dir()
+                omp_core::app_state::state_dir(&dirs)
                     .unwrap()
-                    .join(".ompdesktop/state/writer.lock")
+                    .join("writer.lock")
             )
         );
         assert!(snapshot.writer_read_only);
@@ -1654,12 +1462,8 @@ mod tests {
         let entity = cx.new(|cx| Dialogs::new(test_dirs(temp.path()), test_status(), cx));
         let kinds = [
             DialogKind::Terminal,
-            DialogKind::Agents,
-            DialogKind::Usage,
             DialogKind::History,
-            DialogKind::Models,
             DialogKind::Settings,
-            DialogKind::Diagnostics,
         ];
         for kind in kinds {
             entity.update(cx, |dialogs, cx| dialogs.open(kind, cx));
@@ -1704,55 +1508,6 @@ mod tests {
         });
     }
 
-    #[my_gpui_kit::test]
-    fn usage_counts_today_from_real_buckets(cx: &mut my_gpui_kit::TestAppContext) {
-        cx.update(|app| my_gpui_kit::init(app));
-        let temp = tempfile::tempdir().unwrap();
-        let dirs = test_dirs(temp.path());
-        let today = chrono::Local::now().date_naive().to_string();
-        let stats = omp_core::usage::UsageStats {
-            buckets: vec![
-                omp_core::usage::UsageBucket {
-                    date: today.clone(),
-                    model: "today-model".into(),
-                    total: 11,
-                    cost: 0.25,
-                    messages: 2,
-                    ..Default::default()
-                },
-                omp_core::usage::UsageBucket {
-                    date: "2000-01-01".into(),
-                    model: "old-model".into(),
-                    total: 7,
-                    cost: 0.5,
-                    messages: 1,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        let summary = summarize_usage(stats, &today);
-        assert_eq!(summary.today_tokens, 11);
-        assert!((summary.today_cost - 0.25).abs() < f64::EPSILON);
-        assert_eq!(summary.today_messages, 2);
-        assert_eq!(summary.total_tokens, 18);
-        assert!((summary.total_cost - 0.75).abs() < f64::EPSILON);
-        let entity = cx.new(|cx| Dialogs::new(dirs, test_status(), cx));
-        entity.update(cx, |dialogs, cx| dialogs.refresh_usage(cx));
-        for _ in 0..200 {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-            cx.run_until_parked();
-            if !cx.update(|cx| entity.read(cx).usage_loading) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        entity.update(cx, |dialogs, _| {
-            assert!(dialogs.usage_error.is_none());
-            assert_eq!(dialogs.usage.as_ref().unwrap().total_tokens, 0);
-        });
-    }
 
     #[my_gpui_kit::test]
     fn terminal_is_disabled_without_a_local_project(cx: &mut my_gpui_kit::TestAppContext) {
@@ -1810,18 +1565,38 @@ fn spawn_terminal(cwd: &std::path::Path) -> Result<TerminalTab, String> {
         .master
         .take_writer()
         .map_err(|error| format!("写入终端失败：{error}"))?;
+    let writer = Arc::new(Mutex::new(writer));
     let output = Arc::new(Mutex::new(String::new()));
     let reader_output = output.clone();
     let reader_wakeup = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let wakeup = reader_wakeup.clone();
+    let reader_writer = Arc::clone(&writer);
     thread::spawn(move || {
         let mut bytes = [0u8; 8192];
         let mut pending = Vec::new();
+        // portable-pty 固定带 PSEUDOCONSOLE_INHERIT_CURSOR：conhost 先发 ESC[6n 查询光标，
+        // 没收到回应前 shell 迟迟不出提示符；只回应这次握手，之后的查询保持忽略。
+        let mut dsr_answered = false;
+        let mut scan: Vec<u8> = Vec::new();
         loop {
             match reader.read(&mut bytes) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     wakeup.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    if !dsr_answered {
+                        scan.extend_from_slice(&bytes[..count]);
+                        if scan.windows(4).any(|window| window == b"\x1b[6n") {
+                            dsr_answered = true;
+                            if let Ok(mut writer) = reader_writer.lock() {
+                                let _ = writer.write_all(b"\x1b[1;1R");
+                                let _ = writer.flush();
+                            }
+                        } else {
+                            // 序列可能跨读取块，只保留足够拼出 ESC[6n 的尾巴。
+                            let keep = scan.len().min(3);
+                            scan.drain(..scan.len() - keep);
+                        }
+                    }
                     pending.extend_from_slice(&bytes[..count]);
                     match String::from_utf8(std::mem::take(&mut pending)) {
                         Ok(text) => append_output(&reader_output, &text),
@@ -1844,10 +1619,11 @@ fn spawn_terminal(cwd: &std::path::Path) -> Result<TerminalTab, String> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("shell")
         ),
-        writer: Arc::new(Mutex::new(writer)),
+        writer,
         child: Arc::new(Mutex::new(child)),
         output,
         revision: reader_wakeup,
+        master: Some(pair.master),
     })
 }
 

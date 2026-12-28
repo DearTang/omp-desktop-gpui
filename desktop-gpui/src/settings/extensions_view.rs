@@ -1,0 +1,1827 @@
+//! 扩展设置 6 页：MCP、技能、插件、命令与钩子、工具、子智能体。
+//!
+//! 只读写本地配置（`~/.omp`、项目 `.omp`），不联网、不启动进程；市场刷新与安装由 omp CLI 负责。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use my_gpui_kit::{
+    div, prelude::FluentBuilder as _, px, AnyElement, Context, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, TestSupportExt as _, Window,
+};
+use omp_core::host::AppDirs;
+use omp_core::{expert_teams, mcp_config, plugin_market, skill_market};
+
+use super::form::FormState;
+use super::model::Catalog;
+use super::state::SettingsState;
+
+/// 扩展域 6 个子页（与 settings-fields.json 的 extensions 域一致）。
+pub const EXTENSION_PAGES: [&str; 6] = [
+    "extensions.mcp",
+    "extensions.skills",
+    "extensions.plugins",
+    "extensions.commands",
+    "extensions.tools",
+    "extensions.subagents",
+];
+
+/// 扩展域页面统一渲染入口；非扩展页返回 `None`。
+pub fn render_page(
+    state: &SettingsState,
+    page: &str,
+    window: &mut Window,
+    cx: &mut Context<SettingsState>,
+) -> Option<AnyElement> {
+    if !EXTENSION_PAGES.contains(&page) {
+        return None;
+    }
+    let catalog = Catalog::get();
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .id(format!("settings-extensions-page-{page}"))
+        .test_support();
+    for (_, fields) in catalog.groups_on(page) {
+        let group = fields
+            .first()
+            .map(|field| field.group_label.clone())
+            .unwrap_or_default();
+        content = content.child(
+            div()
+                .text_sm()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .child(group),
+        );
+    }
+    let dirs = state.dirs.clone();
+    let cwd = state.current_workspace.clone();
+    match page {
+        "extensions.mcp" => {
+            let panel = window.use_keyed_state("settings-ext-mcp", cx, |_, cx| {
+                McpPanel::new(&dirs)
+            });
+            if panel.read(cx).cwd() != cwd {
+                panel.update(cx, |panel, cx| panel.set_cwd(cwd, cx));
+            }
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        "extensions.skills" => {
+            let panel = window.use_keyed_state("settings-ext-skills", cx, |_, cx| {
+                SkillsPanel::new(&dirs)
+            });
+            if panel.read(cx).cwd() != cwd {
+                panel.update(cx, |panel, cx| panel.set_cwd(cwd, cx));
+            }
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        "extensions.plugins" => {
+            let panel = window.use_keyed_state("settings-ext-plugins", cx, |_, cx| {
+                PluginsPanel::new(&dirs)
+            });
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        "extensions.commands" => {
+            let panel = window.use_keyed_state("settings-ext-commands", cx, |_, cx| {
+                CommandsPanel::new(&dirs)
+            });
+            if panel.read(cx).cwd() != cwd {
+                panel.update(cx, |panel, cx| panel.set_cwd(cwd, cx));
+            }
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        "extensions.tools" => {
+            let panel = window.use_keyed_state("settings-ext-tools", cx, |_, cx| {
+                ToolsPanel::new(&dirs)
+            });
+            if panel.read(cx).cwd() != cwd {
+                panel.update(cx, |panel, cx| panel.set_cwd(cwd, cx));
+            }
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        "extensions.subagents" => {
+            let panel = window.use_keyed_state("settings-ext-subagents", cx, |_, cx| {
+                SubagentsPanel::new(&dirs)
+            });
+            if panel.read(cx).cwd() != cwd {
+                panel.update(cx, |panel, cx| panel.set_cwd(cwd, cx));
+            }
+            if !panel.read(cx).is_loaded() {
+                panel.update(cx, |panel, cx| panel.refresh(cx));
+            }
+            content = content.child(panel);
+        }
+        _ => {}
+    }
+    Some(content.into_any_element())
+}
+
+// ───────────────────────────── 扫描辅助 ─────────────────────────────
+
+/// 项目级 + 用户级配置根：项目在前，同名条目优先项目级。
+fn config_roots(dirs: &AppDirs, cwd: &str, sub: &str) -> Vec<(PathBuf, &'static str)> {
+    let mut roots = Vec::new();
+    let cwd = cwd.trim();
+    if !cwd.is_empty() {
+        roots.push((Path::new(cwd).join(".omp").join(sub), "project"));
+    }
+    if let Ok(agent) = dirs.omp_dir() {
+        roots.push((agent.join(sub), "user"));
+    }
+    roots
+}
+
+fn frontmatter_description(text: &str) -> String {
+    skill_market::parse_frontmatter(text)
+        .get("description")
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+
+/// 扫描斜杠命令目录下的 `*.md`，读取 frontmatter description。
+pub fn scan_commands(roots: &[(PathBuf, &'static str)]) -> Vec<CommandItem> {
+    let mut items = Vec::new();
+    for (root, source) in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            items.push(CommandItem {
+                name: name.to_string(),
+                description: frontmatter_description(&text),
+                source: (*source).to_string(),
+            });
+        }
+    }
+    items.sort_by(|left, right| left.name.cmp(&right.name));
+    items.dedup_by(|left, right| left.name == right.name);
+    items
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookItem {
+    pub phase: String,
+    pub tool: String,
+    pub file: String,
+    pub source: String,
+}
+
+/// 扫描 `hooks/{pre,post}/<tool>.<ext>`。
+pub fn scan_hooks(roots: &[(PathBuf, &'static str)]) -> Vec<HookItem> {
+    let mut items = Vec::new();
+    for (root, source) in roots {
+        for phase in ["pre", "post"] {
+            let Ok(entries) = fs::read_dir(root.join(phase)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(file) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let tool = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(file);
+                items.push(HookItem {
+                    phase: phase.to_string(),
+                    tool: tool.to_string(),
+                    file: file.to_string(),
+                    source: (*source).to_string(),
+                });
+            }
+        }
+    }
+    items.sort_by(|left, right| {
+        left.phase
+            .cmp(&right.phase)
+            .then_with(|| left.tool.cmp(&right.tool))
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    items
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolItem {
+    pub name: String,
+    pub kind: String,
+    pub source: String,
+}
+
+/// 扫描自定义工具目录下的文件。
+pub fn scan_tools(roots: &[(PathBuf, &'static str)]) -> Vec<ToolItem> {
+    let mut items = Vec::new();
+    for (root, source) in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let kind = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("")
+                .to_string();
+            items.push(ToolItem {
+                name: name.to_string(),
+                kind,
+                source: (*source).to_string(),
+            });
+        }
+    }
+    items.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    items.dedup_by(|left, right| left.name == right.name);
+    items
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentItem {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+}
+
+/// 扫描子智能体目录下的 `*.md`，名称优先取 frontmatter `name`。
+pub fn scan_subagents(roots: &[(PathBuf, &'static str)]) -> Vec<AgentItem> {
+    let mut items = Vec::new();
+    for (root, source) in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            let meta = skill_market::parse_frontmatter(&text);
+            let name = meta
+                .get("name")
+                .filter(|value| !value.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| stem.to_string());
+            let description = meta.get("description").cloned().unwrap_or_default();
+            items.push(AgentItem {
+                name,
+                description,
+                source: (*source).to_string(),
+            });
+        }
+    }
+    items.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.source.cmp(&right.source))
+    });
+    items.dedup_by(|left, right| left.name == right.name);
+    items
+}
+
+fn error_alert(id: &str, error: &str) -> AnyElement {
+    my_gpui_kit::MyAlert::new(id.to_string(), error.to_string())
+        .title("操作失败")
+        .tone(my_gpui_kit::MyTone::Danger)
+        .into_any_element()
+}
+
+fn notice_tag(text: &str) -> AnyElement {
+    my_gpui_kit::MyTag::new(text.to_string())
+        .tone(my_gpui_kit::MyTone::Success)
+        .into_any_element()
+}
+
+fn empty_hint(id: &str, text: &str, p: my_gpui_kit::theme::Palette) -> AnyElement {
+    div()
+        .id(id.to_string())
+        .test_support()
+        .text_xs()
+        .text_color(p.text_tertiary)
+        .child(text.to_string())
+        .into_any_element()
+}
+
+fn section_card(
+    title: &str,
+    p: my_gpui_kit::theme::Palette,
+) -> my_gpui_kit::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p.border_subtle)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .child(title.to_string()),
+        )
+}
+
+// ───────────────────────────── MCP 面板 ─────────────────────────────
+
+struct McpPrefill {
+    name: String,
+    command: String,
+    args: String,
+    url: String,
+    env: String,
+}
+
+pub struct McpPanel {
+    dirs: AppDirs,
+    cwd: String,
+    servers: Vec<mcp_config::McpServerEntry>,
+    error: Option<String>,
+    notice: Option<String>,
+    loaded: bool,
+    form: FormState,
+    transport: String,
+    scope: String,
+    editing: Option<String>,
+    editing_scope: Option<String>,
+    prefill: Option<McpPrefill>,
+}
+
+impl McpPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            cwd: String::new(),
+            servers: Vec::new(),
+            error: None,
+            notice: None,
+            loaded: false,
+            form: FormState::default(),
+            transport: "stdio".into(),
+            scope: "user".into(),
+            editing: None,
+            editing_scope: None,
+            prefill: None,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        self.reload();
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        match mcp_config::list_servers(&self.dirs, cwd) {
+            Ok(servers) => {
+                self.servers = servers;
+                self.error = None;
+            }
+            Err(error) => {
+                self.servers.clear();
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn edit(&mut self, entry: &mcp_config::McpServerEntry) {
+        self.editing = Some(entry.name.clone());
+        self.editing_scope = Some(entry.source.clone());
+        self.transport = entry.transport.clone();
+        self.scope = entry.source.clone();
+        self.prefill = Some(McpPrefill {
+            name: entry.name.clone(),
+            command: entry.command.clone(),
+            args: mcp_config::format_mcp_args(&entry.args),
+            url: entry.url.clone(),
+            env: entry.env.clone(),
+        });
+        self.notice = Some(format!("正在编辑：{}", entry.name));
+    }
+
+    fn reset(&mut self) {
+        self.editing = None;
+        self.editing_scope = None;
+        self.prefill = Some(McpPrefill {
+            name: String::new(),
+            command: String::new(),
+            args: String::new(),
+            url: String::new(),
+            env: String::new(),
+        });
+        self.form.forget("mcp-");
+        self.notice = Some("已清空编辑表单".into());
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let draft = mcp_config::McpServerDraft {
+            name: self.form.input_value(cx, "mcp-name"),
+            transport: self.transport.clone(),
+            command: self.form.input_value(cx, "mcp-command"),
+            args: self.form.input_value(cx, "mcp-args"),
+            url: self.form.input_value(cx, "mcp-url"),
+            env: self.form.textarea_value(cx, "mcp-env"),
+            scope: self.scope.clone(),
+        };
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        let previous = self.editing.clone();
+        let previous_scope = self.editing_scope.clone();
+        match mcp_config::save_server(&self.dirs, cwd, &draft) {
+            Ok(()) => {
+                self.editing = None;
+                self.editing_scope = None;
+                self.error = None;
+                let renamed = previous.as_deref().is_some_and(|old| {
+                    old != draft.name.trim() || previous_scope.as_deref() != Some(draft.scope.as_str())
+                });
+                let mut remove_error = None;
+                if renamed {
+                    if let Some((old, old_scope)) = previous.as_deref().zip(previous_scope.as_deref()) {
+                        if let Err(error) = mcp_config::delete_server(&self.dirs, cwd, old_scope, old) {
+                            remove_error = Some(format!("新条目已保存，但旧条目 {old} 未能移除：{error}"));
+                        }
+                    }
+                }
+                self.notice = Some(format!("已保存 MCP 服务器：{}", draft.name.trim()));
+                self.form.forget("mcp-");
+                self.prefill = Some(McpPrefill {
+                    name: String::new(),
+                    command: String::new(),
+                    args: String::new(),
+                    url: String::new(),
+                    env: String::new(),
+                });
+                self.reload();
+                if remove_error.is_some() {
+                    self.error = remove_error;
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete(&mut self, name: &str, scope: &str, cx: &mut Context<Self>) {
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        match mcp_config::delete_server(&self.dirs, cwd, scope, name) {
+            Ok(()) => {
+                self.notice = Some(format!("已删除 MCP 服务器：{name}"));
+                self.error = None;
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle(&mut self, name: &str, scope: &str, enabled: bool, cx: &mut Context<Self>) {
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        match mcp_config::set_server_enabled(&self.dirs, cwd, scope, name, enabled) {
+            Ok(()) => {
+                self.error = None;
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for McpPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let weak = cx.weak_entity();
+        let mut root = section_card("MCP 服务器", p)
+            .id("settings-mcp-panel")
+            .test_support();
+        root = root.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("读取用户 ~/.omp/agent/mcp.json 与项目 .omp/mcp.json；探活与工具枚举由会话侧完成。"),
+        );
+        if self.servers.is_empty() {
+            root = root.child(empty_hint("mcp-empty", "尚未配置 MCP 服务器", p));
+        }
+        for entry in self.servers.clone() {
+            let name = entry.name.clone();
+            let scope = entry.source.clone();
+            let enabled = entry.enabled;
+            let row = div()
+                .id(format!("mcp-row-{}", entry.name))
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().truncate().child(entry.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .truncate()
+                                .child(entry.endpoint_label()),
+                        ),
+                )
+                .child(
+                    my_gpui_kit::MyTag::new(if scope == "project" { "项目" } else { "用户" })
+                        .outline(),
+                )
+                .child(
+                    my_gpui_kit::MyToggle::new(format!("mcp-toggle-{}", entry.name))
+                        .label("启用")
+                        .checked(enabled)
+                        .on_change({
+                            let weak = weak.clone();
+                            let name = name.clone();
+                            let scope = scope.clone();
+                            move |checked, _, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.toggle(&name, &scope, checked, cx)
+                                    });
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    my_gpui_kit::MyButton::new(format!("mcp-edit-{}", entry.name))
+                        .label("编辑")
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            let entry = entry.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.edit(&entry);
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    my_gpui_kit::MyButton::new(format!("mcp-delete-{}", entry.name))
+                        .label("删除")
+                        .small()
+                        .danger()
+                        .on_click({
+                            let weak = weak.clone();
+                            let name = name.clone();
+                            let scope = scope.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.delete(&name, &scope, cx));
+                                }
+                            }
+                        }),
+                );
+            root = root.child(row);
+        }
+        root = root.child(
+            div()
+                .text_sm()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .child(match &self.editing {
+                    Some(name) => format!("编辑服务器：{name}"),
+                    None => "新增服务器".to_string(),
+                }),
+        );
+        let name_input = self.form.input(window, cx, "mcp-name", "", "服务器名称");
+        let command_input = self.form.input(window, cx, "mcp-command", "", "启动命令（stdio）");
+        let args_input = self.form.input(window, cx, "mcp-args", "", "参数（支持引号与逗号）");
+        let url_input = self.form.input(window, cx, "mcp-url", "", "URL（非 stdio）");
+        let env_area = self.form.textarea(window, cx, "mcp-env", "", "每行 KEY=VALUE");
+        if let Some(prefill) = self.prefill.take() {
+            self.form.set_input(window, cx, "mcp-name", &prefill.name);
+            self.form.set_input(window, cx, "mcp-command", &prefill.command);
+            self.form.set_input(window, cx, "mcp-args", &prefill.args);
+            self.form.set_input(window, cx, "mcp-url", &prefill.url);
+            self.form.set_textarea(window, cx, "mcp-env", &prefill.env);
+            cx.notify();
+        }
+        root = root
+            .child(my_gpui_kit::MyInput::new(&name_input).label("名称"))
+            .child(
+                my_gpui_kit::MySelect::new("mcp-transport")
+                    .option("stdio", "stdio")
+                    .option("sse", "sse")
+                    .option("http", "http")
+                    .selected(Some(match self.transport.as_str() {
+                        "sse" => 1,
+                        "http" => 2,
+                        _ => 0,
+                    }))
+                    .on_change({
+                        let weak = weak.clone();
+                        move |index, _, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.transport = match index {
+                                        1 => "sse".into(),
+                                        2 => "http".into(),
+                                        _ => "stdio".into(),
+                                    };
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }),
+            )
+            .child(my_gpui_kit::MyInput::new(&command_input).label("命令"))
+            .child(my_gpui_kit::MyInput::new(&args_input).label("参数"))
+            .child(my_gpui_kit::MyInput::new(&url_input).label("URL"))
+            .child(my_gpui_kit::MyTextArea::new(&env_area).rows(3).label("环境变量（每行 KEY=VALUE）"))
+            .child(
+                my_gpui_kit::MySelect::new("mcp-scope")
+                    .option("user", "用户级")
+                    .option("project", "项目级")
+                    .selected(Some(if self.scope == "project" { 1 } else { 0 }))
+                    .on_change({
+                        let weak = weak.clone();
+                        move |index, _, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.scope = if index == 1 { "project".into() } else { "user".into() };
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        my_gpui_kit::MyButton::new("mcp-save")
+                            .label("保存服务器")
+                            .primary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.save(cx));
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("mcp-reset")
+                            .label("清空表单")
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.reset();
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("MCP 市场与工具列表（McpMarketPanel/McpToolsDialog）需要网络与运行中的服务器，GPUI 仅管理本地配置（降级登记）。"),
+            );
+        root = root.when_some(self.error.clone(), |root, error| {
+            root.child(error_alert("mcp-error", &error))
+        });
+        root = root.when_some(self.notice.clone(), |root, notice| {
+            root.child(notice_tag(&notice))
+        });
+        root
+    }
+}
+
+// ───────────────────────────── 技能面板 ─────────────────────────────
+
+pub struct SkillsPanel {
+    dirs: AppDirs,
+    cwd: String,
+    skills: Vec<skill_market::SkillEntry>,
+    market: Vec<skill_market::MarketSkill>,
+    error: Option<String>,
+    notice: Option<String>,
+    loaded: bool,
+}
+
+impl SkillsPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            cwd: String::new(),
+            skills: Vec::new(),
+            market: Vec::new(),
+            error: None,
+            notice: None,
+            loaded: false,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        self.reload();
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        self.error = None;
+        self.skills = match skill_market::list_skills(&self.dirs, cwd) {
+            Ok(skills) => skills,
+            Err(error) => {
+                self.error = Some(error);
+                Vec::new()
+            }
+        };
+        self.market = match skill_market::list_market_skills(&self.dirs) {
+            Ok(market) => market,
+            Err(error) => {
+                self.error = Some(error);
+                Vec::new()
+            }
+        };
+    }
+
+    fn delete(&mut self, scope: &str, name: &str, cx: &mut Context<Self>) {
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        match skill_market::delete_skill(&self.dirs, cwd, scope, name) {
+            Ok(()) => {
+                self.notice = Some(format!("已删除技能：{name}"));
+                self.error = None;
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for SkillsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let weak = cx.weak_entity();
+        let mut root = section_card("已安装技能", p)
+            .id("settings-skills-panel")
+            .test_support();
+        if self.skills.is_empty() {
+            root = root.child(empty_hint("skills-empty", "尚未发现技能（~/.omp/agent/skills 或项目 .omp/skills）", p));
+        }
+        for skill in self.skills.clone() {
+            let scope = skill.source.clone();
+            let name = skill.name.clone();
+            root = root.child(
+                div()
+                    .id(format!("skill-row-{}", skill.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(skill.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(skill.description.clone()),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if scope == "project" { "项目" } else { "用户" })
+                            .outline(),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new(format!("skill-delete-{}", skill.name))
+                            .label("删除")
+                            .small()
+                            .danger()
+                            .on_click({
+                                let weak = weak.clone();
+                                let scope = scope.clone();
+                                let name = name.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.delete(&scope, &name, cx));
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        }
+        let mut market = section_card("技能市场（缓存）", p)
+            .id("settings-skill-market")
+            .test_support();
+        if self.market.is_empty() {
+            market = market.child(empty_hint(
+                "skill-market-empty",
+                "市场缓存为空；刷新市场由 omp CLI 负责（降级登记）",
+                p,
+            ));
+        }
+        for skill in self.market.clone() {
+            market = market.child(
+                div()
+                    .id(format!("skill-market-row-{}-{}", skill.marketplace, skill.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(skill.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(format!("{} · {}", skill.marketplace, skill.description)),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if skill.installed { "已安装" } else { "未安装" })
+                            .tone(if skill.installed { my_gpui_kit::MyTone::Success } else { my_gpui_kit::MyTone::Neutral }),
+                    ),
+            );
+        }
+        market = market.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("SkillMarketPanel 的安装/刷新动作由 omp CLI 完成，GPUI 仅展示缓存与本地技能（降级登记）。"),
+        );
+        root = root.child(market);
+        root = root.when_some(self.error.clone(), |root, error| {
+            root.child(error_alert("skills-error", &error))
+        });
+        root = root.when_some(self.notice.clone(), |root, notice| {
+            root.child(notice_tag(&notice))
+        });
+        root
+    }
+}
+
+// ───────────────────────────── 插件面板 ─────────────────────────────
+
+pub struct PluginsPanel {
+    dirs: AppDirs,
+    installed: Vec<plugin_market::InstalledPlugin>,
+    market: Vec<plugin_market::MarketPlugin>,
+    sources: Vec<plugin_market::MarketplaceSource>,
+    teams: Vec<expert_teams::ExpertTeam>,
+    selected: Option<String>,
+    error: Option<String>,
+    notice: Option<String>,
+    loaded: bool,
+}
+
+impl PluginsPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            installed: Vec::new(),
+            market: Vec::new(),
+            sources: Vec::new(),
+            teams: Vec::new(),
+            selected: None,
+            error: None,
+            notice: None,
+            loaded: false,
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        self.error = None;
+        self.installed = match plugin_market::list_installed_plugins(&self.dirs) {
+            Ok(installed) => installed,
+            Err(error) => {
+                self.error = Some(error);
+                Vec::new()
+            }
+        };
+        self.market = match plugin_market::list_market_plugins(&self.dirs) {
+            Ok(market) => market,
+            Err(error) => {
+                self.error = Some(error);
+                Vec::new()
+            }
+        };
+        self.sources = match plugin_market::list_marketplace_sources(&self.dirs) {
+            Ok(sources) => sources,
+            Err(error) => {
+                self.error = Some(error);
+                Vec::new()
+            }
+        };
+        self.teams = expert_teams::list_expert_teams(&self.dirs, None);
+    }
+
+    fn toggle(&mut self, plugin: &plugin_market::InstalledPlugin, enabled: bool, cx: &mut Context<Self>) {
+        let marketplace = (!plugin.marketplace.is_empty()).then_some(plugin.marketplace.as_str());
+        match plugin_market::set_plugin_enabled(&self.dirs, &plugin.name, marketplace, enabled) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(format!(
+                    "{}插件：{}",
+                    if enabled { "已启用" } else { "已禁用" },
+                    plugin.name
+                ));
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_source(&mut self, name: &str, uri: &str, cx: &mut Context<Self>) {
+        match plugin_market::add_marketplace_source(&self.dirs, name, "github", uri) {
+            Ok(_) => {
+                self.error = None;
+                self.notice = Some(format!("已添加市场来源：{name}"));
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_source(&mut self, name: &str, cx: &mut Context<Self>) {
+        match plugin_market::remove_marketplace_source(&self.dirs, name) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(format!("已移除市场来源：{name}"));
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+}
+
+impl Render for PluginsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let weak = cx.weak_entity();
+        let mut root = section_card("已安装插件", p)
+            .id("settings-plugins-panel")
+            .test_support();
+        if self.installed.is_empty() {
+            root = root.child(empty_hint("plugins-empty", "尚未安装插件（~/.omp/plugins/installed_plugins.json）", p));
+        }
+        for plugin in self.installed.clone() {
+            let key = plugin.key.clone();
+            let selected = self.selected.as_deref() == Some(key.as_str());
+            let mut row = div()
+                .id(format!("plugin-row-{}", plugin.key))
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if selected { p.accent } else { p.border_subtle })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_sm().truncate().child(plugin.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .truncate()
+                                        .child(format!(
+                                            "{} · v{} · {}",
+                                            if plugin.marketplace.is_empty() { "本地" } else { plugin.marketplace.as_str() },
+                                            if plugin.version.is_empty() { "-" } else { plugin.version.as_str() },
+                                            plugin.scope
+                                        )),
+                                ),
+                        )
+                        .child(
+                            my_gpui_kit::MyToggle::new(format!("plugin-toggle-{}", plugin.key))
+                                .label("启用")
+                                .checked(plugin.enabled)
+                                .on_change({
+                                    let weak = weak.clone();
+                                    let plugin = plugin.clone();
+                                    move |checked, _, cx| {
+                                        if let Some(panel) = weak.upgrade() {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.toggle(&plugin, checked, cx)
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                        .child(
+                            my_gpui_kit::MyButton::new(format!("plugin-detail-{}", plugin.key))
+                                .label("详情")
+                                .small()
+                                .on_click({
+                                    let weak = weak.clone();
+                                    let key = key.clone();
+                                    move |_, cx| {
+                                        if let Some(panel) = weak.upgrade() {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.selected = if panel.selected.as_deref() == Some(key.as_str()) {
+                                                    None
+                                                } else {
+                                                    Some(key.clone())
+                                                };
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                }),
+                        ),
+                );
+            if selected {
+                row = row.child(
+                    div()
+                        .id(format!("plugin-detail-{}", plugin.key))
+                        .test_support()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(format!(
+                            "锁键：{} · 安装路径：{}",
+                            plugin.key,
+                            if plugin.install_path.is_empty() { "-" } else { plugin.install_path.as_str() }
+                        )),
+                );
+            }
+            root = root.child(row);
+        }
+        let mut market = section_card("插件市场（缓存）", p)
+            .id("settings-plugin-market")
+            .test_support();
+        if self.market.is_empty() {
+            market = market.child(empty_hint("plugin-market-empty", "市场缓存为空；刷新市场由 omp CLI 负责（降级登记）", p));
+        }
+        for plugin in self.market.clone() {
+            market = market.child(
+                div()
+                    .id(format!("plugin-market-row-{}-{}", plugin.marketplace, plugin.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(plugin.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · {} · {}",
+                                        plugin.marketplace,
+                                        if plugin.category.is_empty() { "未分类" } else { plugin.category.as_str() },
+                                        plugin.description
+                                    )),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if plugin.installed { "已安装" } else { "未安装" })
+                            .tone(if plugin.installed { my_gpui_kit::MyTone::Success } else { my_gpui_kit::MyTone::Neutral }),
+                    ),
+            );
+        }
+        root = root.child(market);
+        let mut sources = section_card("市场来源", p)
+            .id("settings-market-sources")
+            .test_support();
+        for source in self.sources.clone() {
+            sources = sources.child(
+                div()
+                    .id(format!("market-source-row-{}", source.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(source.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(format!("{} · {}", source.source_type, source.source_uri)),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new(format!("market-source-remove-{}", source.name))
+                            .label("移除")
+                            .small()
+                            .danger()
+                            .on_click({
+                                let weak = weak.clone();
+                                let name = source.name.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.remove_source(&name, cx));
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        }
+        for (name, source_type, uri) in plugin_market::RECOMMENDED_SOURCES {
+            let exists = self.sources.iter().any(|source| source.name == *name);
+            if exists {
+                continue;
+            }
+            sources = sources.child(
+                div()
+                    .id(format!("market-recommended-{}", name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .truncate()
+                            .child(format!("推荐：{name}（{source_type} · {uri}）")),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new(format!("market-recommended-add-{}", name))
+                            .label("添加")
+                            .small()
+                            .on_click({
+                                let weak = weak.clone();
+                                let name = name.to_string();
+                                let uri = uri.to_string();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.add_source(&name, &uri, cx));
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        }
+        root = root.child(sources);
+        let mut teams = section_card("专家库", p)
+            .id("settings-expert-library")
+            .test_support();
+        if self.teams.is_empty() {
+            teams = teams.child(empty_hint("expert-empty", "尚未发现专家团队（~/.omp/agent/agents/team-*.md）", p));
+        }
+        for team in self.teams.clone() {
+            teams = teams.child(
+                div()
+                    .id(format!("expert-row-{}", team.id))
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .child(div().text_sm().child(team.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(format!(
+                                "{} · 成员：{} · 主理人：{}",
+                                team.description,
+                                team.members.join("、"),
+                                team.lead
+                            )),
+                    ),
+            );
+        }
+        root = root.child(teams);
+        root = root.child(
+            div()
+                .id("settings-evolution-note")
+                .test_support()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("EvolutionPanel：未发现 ~/.omp/agent/evolution 配置，GPUI 仅展示说明（降级登记）。"),
+        );
+        root = root.when_some(self.error.clone(), |root, error| {
+            root.child(error_alert("plugins-error", &error))
+        });
+        root = root.when_some(self.notice.clone(), |root, notice| {
+            root.child(notice_tag(&notice))
+        });
+        root
+    }
+}
+
+// ───────────────────────────── 命令与钩子面板 ─────────────────────────────
+
+pub struct CommandsPanel {
+    dirs: AppDirs,
+    cwd: String,
+    commands: Vec<CommandItem>,
+    hooks: Vec<HookItem>,
+    loaded: bool,
+}
+
+impl CommandsPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            cwd: String::new(),
+            commands: Vec::new(),
+            hooks: Vec::new(),
+            loaded: false,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        self.reload();
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        self.commands = scan_commands(&config_roots(&self.dirs, &self.cwd, "commands"));
+        self.hooks = scan_hooks(&config_roots(&self.dirs, &self.cwd, "hooks"));
+    }
+}
+
+impl Render for CommandsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let mut root = section_card("斜杠命令", p)
+            .id("settings-commands-panel")
+            .test_support();
+        if self.commands.is_empty() {
+            root = root.child(empty_hint("commands-empty", "尚未发现斜杠命令（commands/*.md）", p));
+        }
+        for command in self.commands.clone() {
+            root = root.child(
+                div()
+                    .id(format!("command-row-{}", command.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(format!("/{}", command.name)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(command.description.clone()),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if command.source == "project" { "项目" } else { "用户" })
+                            .outline(),
+                    ),
+            );
+        }
+        let mut hooks = section_card("钩子", p)
+            .id("settings-hooks-panel")
+            .test_support();
+        if self.hooks.is_empty() {
+            hooks = hooks.child(empty_hint("hooks-empty", "尚未发现钩子（hooks/pre 与 hooks/post）", p));
+        }
+        for hook in self.hooks.clone() {
+            hooks = hooks.child(
+                div()
+                    .id(format!("hook-row-{}-{}", hook.phase, hook.file))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(format!("{} · {} · {}", hook.phase, hook.tool, hook.file)),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if hook.source == "project" { "项目" } else { "用户" })
+                            .outline(),
+                    ),
+            );
+        }
+        hooks = hooks.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("禁用命令/钩子需写入 config.yml 的 disabledExtensions，GPUI 当前只读（降级登记）。"),
+        );
+        root = root.child(hooks);
+        root
+    }
+}
+
+// ───────────────────────────── 工具面板 ─────────────────────────────
+
+pub struct ToolsPanel {
+    dirs: AppDirs,
+    cwd: String,
+    tools: Vec<ToolItem>,
+    loaded: bool,
+}
+
+impl ToolsPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            cwd: String::new(),
+            tools: Vec::new(),
+            loaded: false,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        self.reload();
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        self.tools = scan_tools(&config_roots(&self.dirs, &self.cwd, "tools"));
+    }
+}
+
+impl Render for ToolsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let mut root = section_card("自定义工具", p)
+            .id("settings-tools-panel")
+            .test_support();
+        if self.tools.is_empty() {
+            root = root.child(empty_hint("tools-empty", "尚未发现自定义工具（tools/*）", p));
+        }
+        for tool in self.tools.clone() {
+            root = root.child(
+                div()
+                    .id(format!("tool-row-{}", tool.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .child(format!(
+                                "{}{}",
+                                tool.name,
+                                if tool.kind.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(".{}", tool.kind)
+                                }
+                            )),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if tool.source == "project" { "项目" } else { "用户" })
+                            .outline(),
+                    ),
+            );
+        }
+        root = root.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("ToolsPanel 的启停与参数编辑需写入 config.yml，GPUI 当前只读（降级登记）。"),
+        );
+        root
+    }
+}
+
+// ───────────────────────────── 子智能体面板 ─────────────────────────────
+
+pub struct SubagentsPanel {
+    dirs: AppDirs,
+    cwd: String,
+    agents: Vec<AgentItem>,
+    teams: Vec<expert_teams::ExpertTeam>,
+    loaded: bool,
+}
+
+impl SubagentsPanel {
+    pub fn new(dirs: &AppDirs) -> Self {
+        Self {
+            dirs: dirs.clone(),
+            cwd: String::new(),
+            agents: Vec::new(),
+            teams: Vec::new(),
+            loaded: false,
+        }
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn set_cwd(&mut self, cwd: String, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        self.reload();
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.reload();
+        cx.notify();
+    }
+
+    fn reload(&mut self) {
+        self.loaded = true;
+        self.agents = scan_subagents(&config_roots(&self.dirs, &self.cwd, "agents"));
+        let cwd = self.cwd.trim();
+        self.teams = expert_teams::list_expert_teams(&self.dirs, (!cwd.is_empty()).then_some(cwd));
+    }
+}
+
+impl Render for SubagentsPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let mut root = section_card("子智能体", p)
+            .id("settings-subagents-panel")
+            .test_support();
+        if self.agents.is_empty() {
+            root = root.child(empty_hint("subagents-empty", "尚未发现子智能体（agents/*.md）", p));
+        }
+        for agent in self.agents.clone() {
+            root = root.child(
+                div()
+                    .id(format!("subagent-row-{}", agent.name))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().truncate().child(agent.name.clone()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(agent.description.clone()),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyTag::new(if agent.source == "project" { "项目" } else { "用户" })
+                            .outline(),
+                    ),
+            );
+        }
+        if !self.teams.is_empty() {
+            root = root.child(
+                div()
+                    .text_sm()
+                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                    .child("专家团队"),
+            );
+            for team in self.teams.clone() {
+                root = root.child(
+                    div()
+                        .id(format!("subagent-team-row-{}", team.id))
+                        .test_support()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(format!("{}：{}", team.name, team.members.join("、"))),
+                );
+            }
+        }
+        root = root.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("禁用子智能体需写入 config.yml 的 task.disabledAgents，GPUI 当前只读（降级登记）。"),
+        );
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs(home: &Path) -> AppDirs {
+        AppDirs::new(
+            "ext-test",
+            home.join("data"),
+            home.join("config"),
+            home.join("local"),
+            Some(home.to_path_buf()),
+        )
+    }
+
+    #[test]
+    fn extension_pages_match_catalog_domain() {
+        let catalog = Catalog::get();
+        let pages: Vec<&str> = catalog
+            .domain_pages("extensions")
+            .into_iter()
+            .map(|page| page.id.as_str())
+            .collect();
+        assert_eq!(pages, EXTENSION_PAGES.to_vec());
+    }
+
+    #[test]
+    fn scan_commands_reads_frontmatter_and_prefers_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj/.omp/commands");
+        let user = temp.path().join("agent/commands");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        fs::write(
+            project.join("review.md"),
+            "---\ndescription: 项目审查\n---\n正文",
+        )
+        .unwrap();
+        fs::write(user.join("review.md"), "---\ndescription: 用户审查\n---").unwrap();
+        fs::write(user.join("deploy.md"), "---\ndescription: 部署\n---").unwrap();
+        let items = scan_commands(&[(project, "project"), (user, "user")]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "deploy");
+        assert_eq!(items[0].source, "user");
+        assert_eq!(items[1].name, "review");
+        assert_eq!(items[1].description, "项目审查");
+        assert_eq!(items[1].source, "project");
+    }
+
+    #[test]
+    fn scan_hooks_lists_pre_and_post_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("agent/hooks");
+        fs::create_dir_all(root.join("pre")).unwrap();
+        fs::create_dir_all(root.join("post")).unwrap();
+        fs::write(root.join("pre/bash.ps1"), "").unwrap();
+        fs::write(root.join("post/edit.sh"), "").unwrap();
+        let items = scan_hooks(&[(root, "user")]);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].phase, "post");
+        assert_eq!(items[0].tool, "edit");
+        assert_eq!(items[1].phase, "pre");
+        assert_eq!(items[1].tool, "bash");
+        assert_eq!(items[1].file, "bash.ps1");
+    }
+
+    #[test]
+    fn scan_tools_and_subagents_dedup_by_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("proj/.omp/tools");
+        let user = temp.path().join("agent/tools");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        fs::write(project.join("lint.json"), "{}").unwrap();
+        fs::write(user.join("lint.json"), "{}").unwrap();
+        fs::write(user.join("fmt.ps1"), "").unwrap();
+        let tools = scan_tools(&[(project, "project"), (user, "user")]);
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].name, "fmt");
+        assert_eq!(tools[1].name, "lint");
+        assert_eq!(tools[1].source, "project");
+
+        let project_agents = temp.path().join("proj/.omp/agents");
+        let user_agents = temp.path().join("agent/agents");
+        fs::create_dir_all(&project_agents).unwrap();
+        fs::create_dir_all(&user_agents).unwrap();
+        fs::write(
+            project_agents.join("team-a.md"),
+            "---\nname: 团队A\ndescription: 项目团队\n---",
+        )
+        .unwrap();
+        fs::write(user_agents.join("helper.md"), "---\nname: helper\n---").unwrap();
+        let agents = scan_subagents(&[(project_agents, "project"), (user_agents, "user")]);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].name, "helper");
+        assert_eq!(agents[1].name, "团队A");
+        assert_eq!(agents[1].source, "project");
+    }
+
+    #[test]
+    fn config_roots_orders_project_before_user() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let roots = config_roots(&dirs, "F:/work/demo", "commands");
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].1, "project");
+        assert!(roots[0].0.ends_with(".omp/commands") || roots[0].0.ends_with(".omp\\commands"));
+        assert_eq!(roots[1].1, "user");
+    }
+
+    #[test]
+    fn mcp_panel_starts_unloaded() {
+        let temp = tempfile::tempdir().unwrap();
+        let panel = McpPanel::new(&dirs(temp.path()));
+        assert!(!panel.is_loaded());
+        assert!(panel.cwd().is_empty());
+    }
+}

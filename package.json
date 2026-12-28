@@ -8,7 +8,7 @@
   },
   "scripts": {
     "gpui:build:test": "node scripts/package-gpui-test.mjs",
-    "test:scripts": "node --test scripts/package-gpui-test.test.mjs scripts/manual-qa.test.mjs scripts/gpui-shadow-verify.test.mjs",
+    "test:scripts": "node --test scripts/package-gpui-test.test.mjs scripts/manual-qa.test.mjs scripts/gpui-shadow-verify.test.mjs scripts/gen-gpui-feature-inventory.test.mjs",
     "test:manual": "node scripts/manual-qa.mjs",
     "test:manual:sync": "node scripts/manual-qa.mjs render"
   }

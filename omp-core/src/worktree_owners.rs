@@ -31,9 +31,19 @@ fn lock_owners(path: &std::path::Path) -> Arc<Mutex<()>> {
 /// 条目上限：长期使用会累积；超限按插入序淘汰最旧的。
 const MAX_ENTRIES: usize = 200;
 
-/// 与 Web 侧 `normalizeOwnerPath` 一致：分隔符、尾斜杠、大小写。
+/// 与 Web 侧 `normalizeOwnerPath` 一致：去掉 Windows verbatim 前缀、分隔符、尾斜杠、大小写。
 pub fn normalize_owner_path(path: &str) -> String {
-    let mut out = path.trim().replace('\\', "/");
+    let trimmed = path.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .unwrap_or_else(|| {
+            trimmed
+                .strip_prefix(r"\\?\")
+                .unwrap_or(trimmed)
+                .to_string()
+        });
+    let mut out = stripped.replace('\\', "/");
     while out.len() > 1 && out.ends_with('/') {
         out.pop();
     }
@@ -41,7 +51,8 @@ pub fn normalize_owner_path(path: &str) -> String {
     out
 }
 
-fn looks_like_worktree(path: &str) -> bool {
+/// omp 管理的 worktree 目录形态（桌面端与 omp CLI 都落在 ~/.omp/wt 下）。
+pub fn looks_like_worktree(path: &str) -> bool {
     let normalized = normalize_owner_path(path);
     normalized
         .match_indices(".omp/wt/")
@@ -106,6 +117,11 @@ impl WorktreeOwners {
             .map(|(_, source)| source.clone())
     }
 
+    /// 该路径是否属于某个工作树（已知归属，或形态上就是 omp 的 worktree 目录）。
+    pub fn is_worktree_workspace(&self, path: &str) -> bool {
+        looks_like_worktree(path) || self.lookup(path).is_some()
+    }
+
     pub fn entries(&self) -> &IndexMap<String, String> {
         &self.entries
     }
@@ -136,6 +152,11 @@ impl WorktreeOwners {
                     .iter()
                     .any(|item| normalize_owner_path(item) == normalized)
             {
+                continue;
+            }
+            // 已删除或没有 `.git` 的旧 worktree 直接跳过：不为它白起一次 git 子进程
+            // （启动路径上每个会话 cwd 都会走到这里）。
+            if !has_git_entry(path.trim()) {
                 continue;
             }
             pending.push(path.trim().to_string());
@@ -258,10 +279,20 @@ fn isolate_git_environment(command: &mut Command) {
     }
 }
 
+/// worktree 目录的 `.git` 可能是文件（gitdir 指针）也可能是目录；两者都算存在。
+fn has_git_entry(path: &str) -> bool {
+    std::path::Path::new(path).join(".git").exists()
+}
+
 /// 第一条 worktree 即主检出；git 的 porcelain 路径若含特殊字符会加引号。
 fn main_worktree(worktree: &str) -> Result<Option<String>, String> {
     let mut command = Command::new("git");
     command.args(["-C", worktree, "worktree", "list", "--porcelain"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     isolate_git_environment(&mut command);
     let output = command.output().map_err(|error| error.to_string())?;
     if !output.status.success() {
@@ -276,7 +307,7 @@ fn main_worktree(worktree: &str) -> Result<Option<String>, String> {
         .filter(|main| normalize_owner_path(main) != normalize_owner_path(worktree)))
 }
 
-fn unquote_git_path(path: &str) -> Option<String> {
+pub fn unquote_git_path(path: &str) -> Option<String> {
     let path = path.trim();
     if !path.starts_with('"') || !path.ends_with('"') {
         return Some(path.to_string());
@@ -351,6 +382,14 @@ mod tests {
             "c:/users/x/.omp/wt/main-abc"
         );
         assert_eq!(normalize_owner_path("/"), "/");
+        assert_eq!(
+            normalize_owner_path(r"\\?\C:\Users\x\.omp\wt\main-abc"),
+            "c:/users/x/.omp/wt/main-abc"
+        );
+        assert_eq!(
+            normalize_owner_path(r"\\?\UNC\Server\Share\.omp\wt\main-abc"),
+            "//server/share/.omp/wt/main-abc"
+        );
         assert!(looks_like_worktree(r"F:\repo\.omp\wt\main-abc"));
         assert!(!looks_like_worktree("F:/repo/.omp/wt"));
     }
@@ -369,6 +408,9 @@ mod tests {
         );
         assert_eq!(owners.lookup("F:/unknown"), None);
         assert_eq!(owners.lookup(""), None);
+        assert!(owners.is_worktree_workspace(r"C:\Users\x\.omp\wt\MAIN-ABC"));
+        assert!(owners.is_worktree_workspace(r"F:\repo\.omp\wt\unknown"));
+        assert!(!owners.is_worktree_workspace("F:/unknown"));
         owners.hydrate(&IndexMap::new());
         assert!(owners.entries().is_empty());
     }

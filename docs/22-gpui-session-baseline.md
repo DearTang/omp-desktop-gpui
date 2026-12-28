@@ -61,6 +61,11 @@
 - `TranscriptRawOutput`：复制（`omp.copyOk` / `copyFail`）、已保存输出文件卡（行数/字节）、复制路径（`omp.copyRawOutputPath`）、打开文件夹（`openInApp('explorer')`）；状态 `rawOutputPending` / `rawOutputSaving` / `rawOutputSaveFailed`。
 - `SvgChartBlock`：SVG 图表渲染（`omp.svgChartTitle`）、超限 `omp.svgChartTooLarge`、失败 `omp.svgChartRenderFailed`、导出 PNG（`omp.svgChartSaved` / `svgChartSaveFailed`）。
 
+- **GPUI 行为修正（transcript-ui）**：被打断的 assistant `message_end`（`stopReason` 为 aborted / interrupted / cancelled / error / failed 或 `interrupted: true`）会把仍处于 running 的工具收口为 error；正常 `message_end` 不改工具状态（勘误 `.tmp/dev-squad-brief/output.md:102` 旧表述）。
+- **GPUI 行为修正（transcript-ui）**：回到底部按钮以 `ListState::is_following_tail` 作为 pinned 判据（`PIN_GAP=48` / `USER_SCROLL_TTL_MS=600`），点击后 `FollowMode::Tail` + `scroll_to_end` 贴底；渲染模式开关在行数 > 120 时出现在浮动工具条，可切换 `transcript-full-list` 完整渲染。
+- **GPUI 行为修正（三处对齐 Tauri）**：浮动工具条只保留 `.float-tools` 图标栏（渲染模式 / 历史问题 / 侧问 / 回到底部），不再叠加 `transcript_view` 的文字按钮条；扩展状态卡 / 挂件卡只在能力 Popover 内渲染，不常驻输入卡上方；shell 运行输出面板改为右侧「终端」标签（按 HUD 选中项展示，未选中回退最近一次运行），不再常驻底部。
+- **GPUI 行为修正（transcript-ui）**：历史加载中显示「正在加载历史 {loaded}/{total}」，失败显示「历史加载失败：{err}」并提供重试（`ReloadHistory{full:false}`），截断芯片「查看完整会话」触发 `ReloadHistory{full:true}`。
+
 ## 3. 输入栏与队列
 
 `src/views/workbench/components/ComposerBar.vue`（会话态与欢迎态的差异见 21 号基线）：

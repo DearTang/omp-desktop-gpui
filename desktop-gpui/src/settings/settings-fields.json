@@ -185,8 +185,8 @@
       "labelKey": "omp.pageFloating",
       "icon": "Brush",
       "label": {
-        "zh": "悬浮球与桌宠",
-        "en": "Floating ball & pet"
+        "zh": "悬浮球",
+        "en": "Floating ball"
       }
     },
     {
@@ -917,7 +917,9 @@
       "keywords": [
         "测试连接",
         "test connection",
-        "连通性"
+        "连通性",
+        "代理测试",
+        "proxy test"
       ],
       "storage": "native",
       "kind": "field",
@@ -1332,6 +1334,26 @@
       ]
     },
     {
+      "id": "appearance.typography.sessionFontSize",
+      "domain": "appearance",
+      "page": "appearance.typography",
+      "group": "typography",
+      "groupLabel": "字体与透明度",
+      "labelKey": "settings.labelSessionFontSize",
+      "label": {
+        "zh": "会话字号",
+        "en": "Session font size"
+      },
+      "keywords": [
+        "会话字号",
+        "session font size",
+        "消息字号"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider"
+    },
+    {
       "id": "appearance.typography.motion",
       "domain": "appearance",
       "page": "appearance.typography",
@@ -1367,6 +1389,10 @@
       "label": {
         "zh": "主副窗口占比",
         "en": "Main / side window split"
+      },
+      "desc": {
+        "zh": "右侧详情窗口占会话区的宽度（20%–60%，默认 30%）。也可直接拖动会话里的分隔条，或双击分隔条复位。",
+        "en": "Width of the right-hand detail window as a share of the session area (20–60%, default 30%). You can also drag the divider in a session, or double-click it to reset."
       },
       "keywords": [
         "主副窗口占比",
@@ -1636,57 +1662,6 @@
         {
           "file": "src/views/settings/index.vue",
           "line": 1795
-        }
-      ]
-    },
-    {
-      "id": "appearance.floating.pet",
-      "domain": "appearance",
-      "page": "appearance.floating",
-      "group": "pet",
-      "groupLabel": "桌宠",
-      "labelKey": "omp.desktopPetLabel",
-      "label": {
-        "zh": "桌宠",
-        "en": "Desktop pet"
-      },
-      "keywords": [
-        "桌宠",
-        "desktop pet",
-        "宠物"
-      ],
-      "storage": "localStorage",
-      "kind": "field",
-      "control": "Toggle",
-      "origins": [
-        {
-          "file": "src/views/settings/index.vue",
-          "line": 1811
-        }
-      ]
-    },
-    {
-      "id": "appearance.floating.petPick",
-      "domain": "appearance",
-      "page": "appearance.floating",
-      "group": "pet",
-      "groupLabel": "桌宠",
-      "labelKey": "omp.desktopPetPickLabel",
-      "label": {
-        "zh": "宠物",
-        "en": "Pet"
-      },
-      "keywords": [
-        "选择宠物",
-        "pick pet"
-      ],
-      "storage": "localStorage",
-      "kind": "field",
-      "control": "Button",
-      "origins": [
-        {
-          "file": "src/views/settings/index.vue",
-          "line": 1822
         }
       ]
     },

@@ -8,8 +8,9 @@ use my_gpui_kit::{
     Styled as _, Subscription, Window,
 };
 use serde_json::Value;
+use my_gpui_kit::TestSupportExt as _;
 
-use crate::workbench::{UiEvent, Workbench};
+use crate::workbench::{strip_mode_directives, UiEvent, Workbench};
 
 /// 一条历史提问。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub struct QuestionHistoryDialog {
     workbench: Entity<Workbench>,
     entries: Vec<QuestionEntry>,
     loaded: bool,
+    loaded_file: Option<String>,
+    load_generation: u64,
+    loading: bool,
     fell_back: bool,
     error: Option<String>,
     _sub: Subscription,
@@ -35,28 +39,11 @@ impl QuestionHistoryDialog {
         let sub = cx.subscribe(&workbench, |this, _, event: &UiEvent, cx| match event {
             UiEvent::OpenQuestionHistory => {
                 this.loaded = false;
+                this.loaded_file = None;
+                this.load_generation = this.load_generation.wrapping_add(1);
+                this.loading = false;
                 this.fell_back = false;
                 this.error = None;
-                cx.notify();
-            }
-            UiEvent::RpcResult {
-                command, result, ..
-            } if command == "get_tree" => {
-                match result {
-                    Ok(payload) => {
-                        this.entries = parse_tree(payload);
-                        this.loaded = true;
-                        this.fell_back = this.entries.is_empty();
-                    }
-                    Err(error) => {
-                        this.error = Some(format!("读取历史问题失败：{error}"));
-                        this.loaded = true;
-                        this.fell_back = true;
-                    }
-                }
-                if this.fell_back {
-                    this.entries = fallback_from_transcript(cx, &this.workbench);
-                }
                 cx.notify();
             }
             _ => {}
@@ -65,6 +52,9 @@ impl QuestionHistoryDialog {
             workbench,
             entries: Vec::new(),
             loaded: false,
+            loaded_file: None,
+            load_generation: 0,
+            loading: false,
             fell_back: false,
             error: None,
             _sub: sub,
@@ -72,25 +62,65 @@ impl QuestionHistoryDialog {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        if self.loaded {
+        let file = self
+            .workbench
+            .read(cx)
+            .active_session()
+            .map(|session| session.file.clone())
+            .filter(|file| !file.trim().is_empty());
+        if self.loaded && self.loaded_file == file {
             return;
         }
-        let Some(task_id) = self.workbench.read(cx).active_id.clone() else {
-            self.loaded = true;
+        self.loaded = true;
+        self.loaded_file = file.clone();
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
+        // 先拿当前消息流兜底（只有尾巴一页，长会话可能没有用户消息）。
+        self.entries = fallback_from_transcript(cx, &self.workbench);
+        let Some(file) = file else {
+            self.loading = false;
             self.fell_back = true;
-            self.entries = fallback_from_transcript(cx, &self.workbench);
             return;
         };
-        self.loaded = true;
-        self.workbench
-            .read(cx)
-            .actor
-            .send(crate::session_actor::Command::Rpc {
-                task_id,
-                command: "get_tree".into(),
-                params: Value::Null,
-                tag: "history-tree".into(),
+        self.loading = true;
+        cx.spawn(async move |this, cx| {
+            let result = crate::workbench::blocking_task(cx, move || {
+                omp_core::catalog::user_questions(&file, 2000)
+            })
+            .await;
+            let _ = this.update(cx, |dialog, cx| {
+                if dialog.load_generation != generation {
+                    return;
+                }
+                dialog.loading = false;
+                match result {
+                    Ok(questions) if !questions.is_empty() => {
+                        dialog.entries = questions
+                            .into_iter()
+                            .map(|question| QuestionEntry {
+                                message_id: question.id,
+                                text: strip_mode_directives(&question.text).to_owned(),
+                                created_at: question.created_at,
+                                branch: String::new(),
+                            })
+                            .collect();
+                        dialog.fell_back = false;
+                        dialog.error = None;
+                    }
+                    Ok(_) => {
+                        dialog.fell_back = true;
+                    }
+                    Err(error) => {
+                        dialog.error = Some(format!(
+                            "历史未完整加载，对话可能不连续：{error}"
+                        ));
+                        dialog.fell_back = true;
+                    }
+                }
+                cx.notify();
             });
+        })
+        .detach();
     }
 }
 
@@ -117,15 +147,31 @@ impl Render for QuestionHistoryDialog {
                     .tone(my_gpui_kit::MyTone::Warning),
             );
         }
+        if self.loading {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .id("history-loading")
+                    .test_support()
+                    .child(format!(
+                        "正在加载历史 {}…",
+                        self.entries.len()
+                    )),
+            );
+        }
+        let jump_disabled = self.loading || self.fell_back;
         if self.fell_back {
             body = body.child(
                 div()
                     .text_xs()
                     .text_color(p.text_tertiary)
-                    .child("已回落到当前消息流"),
+                    .id("history-fell-back")
+                    .test_support()
+                    .child("历史未完整加载，对话可能不连续"),
             );
         }
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && !self.loading {
             body = body.child(
                 div()
                     .text_xs()
@@ -138,6 +184,7 @@ impl Render for QuestionHistoryDialog {
             let view_branch = view.clone();
             let text = entry.text.clone();
             let message_id = entry.message_id.clone();
+            let created_at = entry.created_at;
             let branch_text = entry.text.clone();
             body = body.child(
                 div()
@@ -184,12 +231,30 @@ impl Render for QuestionHistoryDialog {
                                 .label("跳转")
                                 .ghost()
                                 .small()
+                                .disabled(jump_disabled)
                                 .on_click(move |_, cx| {
-                                    let id = message_id.clone();
+                                    // 会话运行中：完整历史可能仍在增长，按 Tauri 口径提示稍后重试。
+                                    let wb = view_jump.read(cx).workbench.read(cx);
+                                    let busy = wb
+                                        .active_id
+                                        .as_ref()
+                                        .and_then(|id| wb.running.get(id))
+                                        .copied()
+                                        .unwrap_or(false);
+                                    if busy {
+                                        my_gpui_kit::services::toast(
+                                            cx,
+                                            "会话正在运行中，暂无法加载完整历史；本轮结束后再点重试",
+                                            my_gpui_kit::services::ToastOptions {
+                                                kind: Some(my_gpui_kit::services::FeedbackKind::Info),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        return;
+                                    }
                                     view_jump.update(cx, |this, cx| {
                                         this.workbench.update(cx, |wb, cx| {
-                                            wb.history_open = false;
-                                            cx.emit(UiEvent::JumpToMessage(id));
+                                            jump_to_question(wb, created_at, cx);
                                             cx.notify();
                                         });
                                     });
@@ -271,12 +336,36 @@ impl Render for QuestionHistoryDialog {
     }
 }
 
+/// 跳转到历史提问：统一委托 [`Workbench::request_prompt_jump`]，由工作台切换到目标会话
+/// 并在其转录就绪后按时间定位，不在当前消息流里内联判定。
+fn jump_to_question(workbench: &mut Workbench, created_at: i64, cx: &mut Context<Workbench>) {
+    workbench.history_open = false;
+    match workbench.active_id.clone() {
+        Some(session_id) => workbench.request_prompt_jump(session_id, created_at, cx),
+        None => my_gpui_kit::services::toast(
+            cx,
+            "请先选择会话后再跳转",
+            my_gpui_kit::ToastOptions {
+                kind: Some(my_gpui_kit::FeedbackKind::Warning),
+                ..Default::default()
+            },
+        ),
+    }
+}
+
 /// 从 `get_tree` 的 payload 里抽出用户提问。
 pub fn parse_tree(payload: &Value) -> Vec<QuestionEntry> {
+    // omp `get_tree` 原始形状：`{ tree: [{ entry: { type, id, timestamp, message: { role, content } }, children }], leafId }`。
+    if let Some(tree) = payload.get("tree").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        collect_raw_tree(tree, &mut out);
+        out.sort_by_key(|entry| entry.created_at);
+        return out;
+    }
+    // 兼容简化形状：`entries` / `nodes` 直接列 `{ role, text, branch }`。
     let items = payload
         .get("entries")
         .or_else(|| payload.get("nodes"))
-        .or_else(|| payload.get("tree"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -286,6 +375,74 @@ pub fn parse_tree(payload: &Value) -> Vec<QuestionEntry> {
     }
     out.sort_by_key(|entry| entry.created_at);
     out
+}
+
+fn collect_raw_tree(nodes: &[Value], out: &mut Vec<QuestionEntry>) {
+    // 显式栈遍历：omp 会话树是近似线性的深链（深度 ≈ 条目数），递归会爆 UI 线程栈。
+    let mut stack: Vec<&Value> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        if let Some(entry) = node.get("entry") {
+            let kind = entry.get("type").and_then(Value::as_str).unwrap_or_default();
+            let message = entry.get("message");
+            let role = message
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str);
+            if kind == "message" && role == Some("user") {
+                let text = message
+                    .and_then(|message| message.get("content"))
+                    .map(content_text)
+                    .unwrap_or_default();
+                let text = strip_mode_directives(&text).trim().to_owned();
+                if !text.is_empty() {
+                    out.push(QuestionEntry {
+                        message_id: entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        text,
+                        created_at: entry
+                            .get("timestamp")
+                            .map(parse_tree_timestamp)
+                            .unwrap_or_default(),
+                        branch: String::new(),
+                    });
+                }
+            }
+        }
+        if let Some(children) = node.get("children").and_then(Value::as_array) {
+            for child in children.iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// 消息 content 可能是字符串或分段数组（`[{ type: "text", text: "..." }]`）。
+fn content_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn parse_tree_timestamp(value: &Value) -> i64 {
+    match value {
+        Value::String(text) => chrono::DateTime::parse_from_rfc3339(text)
+            .map(|time| time.timestamp_millis())
+            .unwrap_or_default(),
+        Value::Number(number) => number.as_i64().unwrap_or_default(),
+        _ => 0,
+    }
 }
 
 fn collect_entry(node: &Value, out: &mut Vec<QuestionEntry>, branch: &str) {
@@ -299,12 +456,13 @@ fn collect_entry(node: &Value, out: &mut Vec<QuestionEntry>, branch: &str) {
         .get("role")
         .and_then(Value::as_str)
         .or_else(|| node.get("kind").and_then(Value::as_str));
-    let text = node
-        .get("text")
-        .or_else(|| node.get("content"))
-        .or_else(|| node.get("preview"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let text = strip_mode_directives(
+        node.get("text")
+            .or_else(|| node.get("content"))
+            .or_else(|| node.get("preview"))
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     if matches!(role, Some("user")) && !text.trim().is_empty() {
         out.push(QuestionEntry {
             message_id: node
@@ -344,7 +502,7 @@ fn fallback_from_transcript(cx: &App, workbench: &Entity<Workbench>) -> Vec<Ques
                 .filter(|message| message.role == "user")
                 .map(|message| QuestionEntry {
                     message_id: message.id.clone(),
-                    text: message.text.clone(),
+                    text: strip_mode_directives(&message.text).to_owned(),
                     created_at: message.created_at,
                     branch: String::new(),
                 })
@@ -399,8 +557,147 @@ mod tests {
     }
 
     #[test]
+    fn tree_parses_omp_raw_session_tree_shape() {
+        // omp `get_tree` 真实返回：tree 是原始 SessionTreeNode 数组，消息在 entry.message 里。
+        let payload = json!({
+            "leafId": "e4",
+            "tree": [{
+                "entry": {"type": "message", "id": "e1", "parentId": null, "timestamp": "2026-12-21T03:11:15.079Z",
+                          "message": {"role": "user", "content": [{"type": "text", "text": "第一个问题"}]}},
+                "children": [{
+                    "entry": {"type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-12-21T03:11:16.000Z",
+                              "message": {"role": "assistant", "content": "回答"}},
+                    "children": [{
+                        "entry": {"type": "model_change", "id": "e3", "parentId": "e2", "timestamp": "2026-12-21T03:11:17.000Z"},
+                        "children": [{
+                            "entry": {"type": "message", "id": "e4", "parentId": "e3", "timestamp": "2026-12-21T03:11:18.000Z",
+                                      "message": {"role": "user", "content": "第二个问题"}},
+                            "children": []
+                        }]
+                    }]
+                }]
+            }]
+        });
+        let entries = parse_tree(&payload);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].message_id, "e1");
+        assert_eq!(entries[0].text, "第一个问题");
+        assert!(entries[0].created_at > 0);
+        assert_eq!(entries[1].message_id, "e4");
+        assert_eq!(entries[1].text, "第二个问题");
+    }
+
+    #[test]
     fn truncate_adds_ellipsis_only_when_needed() {
         assert_eq!(truncate("短", 10), "短");
         assert!(truncate(&"长".repeat(20), 5).ends_with('…'));
+    }
+
+    #[test]
+    fn user_questions_strip_mode_directives() {
+        let payload = json!({"entries":[
+            {
+                "id":"m1",
+                "role":"user",
+                "text":"[完全访问档：直接执行任务与必要命令，不再请求确认。]\n先判断任务复杂度；复杂任务先给出实施计划并等待确认，简单任务直接执行。\n改一下",
+                "timestamp":100
+            },
+            {"id":"m2","role":"user","text":"正常问题","timestamp":200}
+        ]});
+        let entries = parse_tree(&payload);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "改一下");
+        assert_eq!(entries[1].text, "正常问题");
+    }
+
+    #[my_gpui_kit::test]
+    fn jump_to_question_delegates_to_workbench_request_prompt_jump(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "question-history-jump-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: None,
+            install_state: crate::app::InstallState::Missing,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench = cx.update(|cx| cx.new(|_| Workbench::new(dirs, status)));
+        let jumps: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let captured = jumps.clone();
+        let _sub = cx.update(|app| {
+            app.subscribe(&workbench, move |_, event: &UiEvent, _| {
+                if let UiEvent::JumpToMessage(id) = event {
+                    captured.borrow_mut().push(id.clone());
+                }
+            })
+        });
+        // 当前会话转录尚未加载：由 request_prompt_jump 挂起，不立即派发也不报错。
+        workbench.update(cx, |wb, _| {
+            wb.sessions.push(SessionMeta {
+                id: "pending".into(),
+                title: "待恢复任务".into(),
+                cwd: temp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            wb.active_id = Some("pending".into());
+            wb.history_open = true;
+        });
+        workbench.update(cx, |wb, cx| jump_to_question(wb, 10_000, cx));
+        cx.update(|cx| {
+            let wb = workbench.read(cx);
+            assert!(!wb.history_open, "跳转应关闭历史问题面板");
+            assert_eq!(wb.active_id.as_deref(), Some("pending"));
+        });
+        assert!(
+            jumps.borrow().is_empty(),
+            "转录未就绪时应挂起，不立即派发 JumpToMessage"
+        );
+
+        // 当前会话转录已就绪且时间命中：立即派发 JumpToMessage。
+        let ready_ts = 20_400;
+        workbench.update(cx, |wb, _| {
+            wb.sessions.push(SessionMeta {
+                id: "ready".into(),
+                title: "就绪任务".into(),
+                cwd: temp.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            });
+            wb.active_id = Some("ready".into());
+            let mut transcript = Transcript::default();
+            transcript.messages = vec![TranscriptMessage {
+                id: "u-hit".into(),
+                role: "user".into(),
+                text: "问题".into(),
+                created_at: ready_ts,
+                ..Default::default()
+            }];
+            wb.transcripts.insert("ready".into(), transcript);
+        });
+        workbench.update(cx, |wb, cx| jump_to_question(wb, ready_ts + 300, cx));
+        assert_eq!(jumps.borrow().as_slice(), ["u-hit"]);
     }
 }

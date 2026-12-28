@@ -41,6 +41,8 @@ pub(super) fn diagnostics_snapshot(
         writer_lock,
         writer_read_only: omp_core::app_state::is_read_only(dirs),
         log_tail,
+        rpc_protocol_version: None,
+        rpc_degraded: Vec::new(),
     }
 }
 

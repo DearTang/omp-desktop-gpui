@@ -369,7 +369,7 @@ fn render_rows(
                     .items_center()
                     .gap_2()
                     .when_some(item.icon.clone(), |this, icon| {
-                        this.child(MyIcon::new(icon).size(px(14.)).color(p.text_secondary))
+                        this.child(MyIcon::new(icon).size(px(crate::ui_metrics::icon::INLINE)).color(p.text_secondary))
                     })
                     .child(div().flex().flex_col().child(item.label.clone()).when_some(
                         item.description.clone(),
@@ -390,7 +390,7 @@ fn render_rows(
                     } else {
                         "ChevronRight"
                     })
-                    .size(px(12.)),
+                    .size(px(crate::ui_metrics::icon::CHEVRON)),
                 )
             });
         if item.disabled {
@@ -533,7 +533,7 @@ impl RenderOnce for Dropdown {
             .bg(p.bg_surface)
             .text_color(p.text_primary)
             .child(self.label.clone())
-            .child(MyIcon::new("ChevronDown").size(px(12.)))
+            .child(MyIcon::new("ChevronDown").size(px(crate::ui_metrics::icon::CHEVRON)))
             .into_any_element();
         let inner = self.trigger.unwrap_or(default_trigger);
         let trigger = div()

@@ -28,6 +28,31 @@ pub fn ask_cancellable(
     instruction: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
+    ask_cancellable_with(
+        dirs,
+        cwd,
+        model,
+        instruction,
+        "minimal",
+        oneshot_cli_flags(),
+        crate::session_actor::lean_allowed_tools(),
+        cancel,
+    )
+}
+
+/// 显式指定思考等级 / CLI 旗标 / 可用工具的一次性问答（队列整合等复用同一进程模型）。
+#[allow(clippy::too_many_arguments)]
+pub fn ask_cancellable_with(
+    dirs: &AppDirs,
+    cwd: &str,
+    model: &str,
+    instruction: &str,
+    thinking: &str,
+    cli_flags: Vec<String>,
+    allowed_tools: Vec<String>,
+    cancel: Arc<AtomicBool>,
+) -> Result<String, String> {
+    let _ = dirs;
     check_cancelled(&cancel)?;
     let tab_id = format!(
         "gpui-opt-{}-{}",
@@ -46,6 +71,7 @@ pub fn ask_cancellable(
         on_exit: Some(Arc::new(move |_| {
             exit_flag.store(true, Ordering::Release);
         })),
+        ..Default::default()
     };
     let result = (|| {
         start_agent_process(
@@ -54,9 +80,9 @@ pub fn ask_cancellable(
                 tab_id: tab_id.clone(),
                 cwd: cwd.to_owned(),
                 model: (!model.trim().is_empty()).then(|| model.to_owned()),
-                thinking: Some("minimal".into()),
-                cli_flags: Some(oneshot_cli_flags()),
-                allowed_tools: Some(crate::session_actor::lean_allowed_tools()),
+                thinking: Some(thinking.to_owned()),
+                cli_flags: Some(cli_flags),
+                allowed_tools: Some(allowed_tools),
                 excluded_tools: Some(
                     ["memory_edit", "recall", "reflect", "retain", "learn"]
                         .into_iter()
@@ -77,7 +103,7 @@ pub fn ask_cancellable(
         loop {
             check_cancelled(&cancel)?;
             if Instant::now() >= deadline {
-                return Err("优化提示词超时（120 秒）".into());
+                return Err(TIMEOUT_ERROR.into());
             }
             if exited.load(Ordering::Acquire) {
                 return Err("优化进程提前退出".into());
@@ -85,7 +111,7 @@ pub fn ask_cancellable(
             while let Ok(line) = rx.recv_timeout(Duration::from_millis(50)) {
                 check_cancelled(&cancel)?;
                 if Instant::now() >= deadline {
-                    return Err("优化提示词超时（120 秒）".into());
+                    return Err(TIMEOUT_ERROR.into());
                 }
                 let Ok(frame) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
@@ -148,6 +174,10 @@ pub fn ask_cancellable(
     result
 }
 
+/// 一次性问答的超时与取消错误文案（调用方据此分类，不要另造）。
+pub(crate) const TIMEOUT_ERROR: &str = "优化提示词超时（120 秒）";
+pub(crate) const CANCELLED_ERROR: &str = "优化已取消";
+
 pub(crate) fn oneshot_cli_flags() -> Vec<String> {
     let mut flags = vec!["--no-session".to_owned(), "--no-title".to_owned()];
     flags.extend(
@@ -160,7 +190,7 @@ pub(crate) fn oneshot_cli_flags() -> Vec<String> {
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
-        Err("优化已取消".into())
+        Err(CANCELLED_ERROR.into())
     } else {
         Ok(())
     }

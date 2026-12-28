@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use my_gpui_kit::{
-    div, px, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use my_gpui_shell::{TrayBridge, TrayError, TrayEvent, TrayIcon, TrayOptions, WindowGeometryStore};
 use omp_core::host;
@@ -14,7 +14,7 @@ use crate::APP_VERSION;
 struct SidebarResize;
 struct SidebarResizeGhost;
 
-fn open_path(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn open_path(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         std::process::Command::new("explorer")
@@ -62,12 +62,16 @@ fn open_terminal(cwd: &str) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StatusSnapshot {
     pub app_version: &'static str,
     pub omp_version: String,
     pub omp_executable: Option<String>,
     pub install_state: InstallState,
+    /// 当前 omp 版本相对内嵌推荐/最低版本的判定。
+    pub omp_support: omp_core::omp_env::OmpVersionSupport,
+    pub omp_recommended_version: Option<String>,
+    pub omp_minimum_version: Option<String>,
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
     pub architecture: &'static str,
@@ -94,6 +98,24 @@ impl StatusSnapshot {
             executable,
             host::host().dirs().data_dir().to_path_buf(),
             host::host().dirs().log_dir().to_path_buf(),
+            std::env::consts::ARCH,
+        )
+    }
+
+    /// 冷启动快路径：版本号先读落盘缓存（缺失/过期才同步探测 `omp --version`），
+    /// 窗口不必等这个 ~1s 的子进程；窗口起来后由后台 `probe()` 刷新并回填。
+    pub fn probe_fast() -> Self {
+        #[cfg(windows)]
+        let executable = omp_core::omp_bin::ensure_omp_visible();
+        #[cfg(not(windows))]
+        let executable = None;
+        let dirs = host::host().dirs().clone();
+        Self::from_probe(
+            APP_VERSION,
+            omp_core::omp_env::version_probe_cached_fast(&dirs),
+            executable,
+            dirs.data_dir().to_path_buf(),
+            dirs.log_dir().to_path_buf(),
             std::env::consts::ARCH,
         )
     }
@@ -125,11 +147,19 @@ impl StatusSnapshot {
         } else {
             (InstallState::Ready, probe, None)
         };
+        let omp_support = if install_state == InstallState::Ready {
+            omp_core::omp_env::classify_version(&omp_version)
+        } else {
+            omp_core::omp_env::OmpVersionSupport::Unknown
+        };
         Self {
             app_version,
             omp_version,
             omp_executable: executable,
             install_state,
+            omp_support,
+            omp_recommended_version: omp_core::omp_env::recommended_version(),
+            omp_minimum_version: omp_core::omp_env::minimum_version(),
             data_dir,
             log_dir,
             architecture: std::env::consts::OS,
@@ -145,7 +175,29 @@ impl StatusSnapshot {
             InstallState::ProbeFailed => "omp 版本探测失败",
         }
     }
+
+    /// 版本支持级别的人话描述（状态页与诊断抽屉共用）。
+    pub fn support_text(&self) -> String {
+        if self.install_state != InstallState::Ready {
+            return "—".into();
+        }
+        match self.omp_support {
+            omp_core::omp_env::OmpVersionSupport::Current => "受支持（不低于推荐版本）".into(),
+            omp_core::omp_env::OmpVersionSupport::UpdateAvailable => format!(
+                "可更新（推荐 {}）",
+                self.omp_recommended_version.as_deref().unwrap_or("未知")
+            ),
+            omp_core::omp_env::OmpVersionSupport::TooOld => format!(
+                "版本过旧（最低要求 {}）",
+                self.omp_minimum_version.as_deref().unwrap_or("未知")
+            ),
+            omp_core::omp_env::OmpVersionSupport::Unknown => "无法判定".into(),
+        }
+    }
 }
+
+pub(crate) const SCHEDULE_TICK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 pub struct OmpDesktopApp {
     window: my_gpui_kit::AnyWindowHandle,
@@ -157,14 +209,23 @@ pub struct OmpDesktopApp {
     workbench: Option<Entity<crate::workbench::Workbench>>,
     settings: Option<Entity<crate::settings::state::SettingsState>>,
     dialogs: Option<Entity<crate::dialogs::Dialogs>>,
+    home_dialogs: Option<Entity<crate::home_dialogs::HomeDialogs>>,
     goal_dialog: Option<Entity<crate::goal_dialog::GoalDialog>>,
     git_dialog: Option<Entity<crate::git_dialog::GitDialog>>,
+    app_control_dialog: Option<Entity<crate::app_control_dialog::AppControlDialog>>,
     _git_subscription: Option<Subscription>,
     pending_ai_branch: Option<String>,
     sidebar: Option<Entity<crate::sidebar_view::SidebarView>>,
     _ui_subscription: Option<Subscription>,
     _settings_subscription: Option<Subscription>,
+    _settings_event_subscription: Option<Subscription>,
+    _keystroke_subscription: Option<Subscription>,
+    /// CapsLock 采样：最近一次按键时正在输入的文本框（用于渲染时推导提示条）。
+    capslock_input: Option<crate::capslock_hint::FocusedInput>,
+    float_ball: Option<crate::float_ball::FloatBallHandle>,
+    float_ball_opening: bool,
     frame_scheduled: bool,
+    schedule_tick_scheduled: bool,
     sidebar_drawer: bool,
     sidebar_resize: Option<(f32, f32)>,
     pending_focus_search: bool,
@@ -172,6 +233,53 @@ pub struct OmpDesktopApp {
 }
 
 impl OmpDesktopApp {
+    fn handle_global_keystroke(
+        &mut self,
+        event: &gpui::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 托盘菜单等非主窗口不触发主界面快捷键。
+        if window.window_handle() != self.window {
+            return;
+        }
+        // CapsLock 检测与快捷键无关，单独处理（要在早退之前）。
+        self.sync_capslock_hint(window, cx);
+        let Some(workbench) = self.workbench.clone() else {
+            return;
+        };
+        let ctrl = event.keystroke.modifiers.control;
+        let key = event.keystroke.key.as_str();
+        let composing = workbench
+            .read(cx)
+            .composer
+            .as_ref()
+            .is_some_and(|input| input.read(cx).is_composing());
+        if workbench.read(cx).palette_open {
+            if crate::workbench::palette_close_shortcut(ctrl, key, composing) {
+                workbench.update(cx, |wb, cx| wb.close_command_palette(window, cx));
+            }
+            return;
+        }
+        // 字号快捷键：Ctrl + - / Ctrl + = / Ctrl + 0。
+        // 作用域按鼠标最后落点分流（应用 / 终端 / 会话）。
+        if ctrl && !event.keystroke.modifiers.alt {
+            if let Some(delta) = crate::font_size::font_size_shortcut_delta(key) {
+                let target = workbench.read(cx).resolve_font_size_target();
+                workbench.update(cx, |wb, cx| wb.adjust_font_size(target, delta, false, cx));
+                return;
+            }
+            if key == "0" {
+                let target = workbench.read(cx).resolve_font_size_target();
+                workbench.update(cx, |wb, cx| wb.adjust_font_size(target, 0.0, true, cx));
+                return;
+            }
+        }
+        if let Some(event) = crate::workbench::workbench_shortcut_event(ctrl, key, composing) {
+            workbench.update(cx, |_, cx| cx.emit(event));
+        }
+    }
+
     pub fn new(window: &mut Window, cx: &mut App, status: StatusSnapshot) -> Self {
         let geometry = WindowGeometryStore::new(host::host().dirs().data_file("gpui-windows.json"));
         Self::new_with_geometry(window, cx, status, geometry)
@@ -199,14 +307,22 @@ impl OmpDesktopApp {
             workbench: None,
             settings: Some(settings),
             dialogs: None,
+            home_dialogs: None,
             goal_dialog: None,
             git_dialog: None,
+            app_control_dialog: None,
             _git_subscription: None,
             pending_ai_branch: None,
             sidebar: None,
             _ui_subscription: None,
             _settings_subscription: None,
+            _settings_event_subscription: None,
+            _keystroke_subscription: None,
+            capslock_input: None,
+            float_ball: None,
+            float_ball_opening: false,
             frame_scheduled: false,
+            schedule_tick_scheduled: false,
             sidebar_drawer: false,
             sidebar_resize: None,
             pending_focus_search: false,
@@ -220,21 +336,98 @@ impl OmpDesktopApp {
         }));
     }
 
+    /// 后台版本探测完成后回填状态；快照没变化就什么都不做，避免无谓重绘。
+    pub fn apply_status(&mut self, status: StatusSnapshot, cx: &mut Context<Self>) {
+        if self.status == status {
+            return;
+        }
+        self.status = status.clone();
+        if let Some(settings) = &self.settings {
+            settings.update(cx, |settings, cx| {
+                settings.status = status.clone();
+                cx.notify();
+            });
+        }
+        if let Some(workbench) = &self.workbench {
+            workbench.update(cx, |workbench, cx| {
+                workbench.status = status.clone();
+                workbench.maybe_prewarm_new_session(cx);
+                cx.notify();
+            });
+        }
+        if let Some(home_dialogs) = &self.home_dialogs {
+            home_dialogs.update(cx, |dialogs, cx| dialogs.set_status(status.clone(), cx));
+        }
+        cx.notify();
+    }
+
+    /// 按设置 `appearance.floating.ball` 打开或关闭桌面悬浮球窗口。
+    pub fn sync_float_ball(&mut self, cx: &mut Context<Self>) {
+        let want = self
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.read(cx).values.floating_ball);
+        if !want {
+            if let Some(handle) = self.float_ball.take() {
+                handle.close(cx);
+            }
+            return;
+        }
+        if self.float_ball.is_some() || self.float_ball_opening {
+            return;
+        }
+        let Some(settings) = self.settings.clone() else {
+            return;
+        };
+        self.float_ball_opening = true;
+        let dirs = host::host().dirs().clone();
+        let geometry = self.geometry.clone();
+        let main = self.window;
+        let workbench = self.workbench.as_ref().map(|wb| wb.downgrade());
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_this, cx| {
+            let task = cx.update(|cx| {
+                crate::float_ball::open_float_ball(cx, main, dirs, geometry, settings, workbench)
+            });
+            let result = task.await;
+            let _ = weak.update(cx, |app, cx| {
+                app.float_ball_opening = false;
+                match result {
+                    Ok(handle) => {
+                        let still_wanted = app
+                            .settings
+                            .as_ref()
+                            .is_some_and(|settings| settings.read(cx).values.floating_ball);
+                        if still_wanted {
+                            app.float_ball = Some(handle);
+                        } else {
+                            handle.close(cx);
+                        }
+                    }
+                    Err(error) => log::error!("{error}"),
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn install_tray(&mut self, main: my_gpui_kit::AnyWindowHandle, cx: &mut App) {
         self._tray = match TrayBridge::new(
             cx,
             TrayOptions {
                 tooltip: format!("{} {}", crate::APP_TITLE, APP_VERSION),
                 icon: Some(tray_icon()),
+                menu: Vec::new(),
             },
             move |event, cx| match event {
-                TrayEvent::LeftClick(anchor) => {
-                    let _ = main.update(cx, |_, window, _| window.activate_window());
-                    open_tray_menu(cx, main, anchor);
+                TrayEvent::LeftClick(_anchor) => {
+                    // 对齐 Tauri 版：左键点击托盘图标恢复并置前主窗口。
+                    crate::window_host::show_main_window(main, cx);
                 }
                 TrayEvent::RightClick(anchor) => {
                     open_tray_menu(cx, main, anchor);
                 }
+                _ => {}
             },
         ) {
             Ok(bridge) => Some(bridge),
@@ -316,7 +509,7 @@ impl Render for TrayMenuView {
                     .label("显示主窗口")
                     .variant(my_gpui_kit::MyButtonVariant::Primary)
                     .on_click(move |_, cx| {
-                        let _ = main.update(cx, |_, window, _| window.activate_window());
+                        crate::window_host::show_main_window(main, cx);
                     }),
             )
             .child(
@@ -335,9 +528,14 @@ impl Render for OmpDesktopApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.workbench.is_none() {
             let status = self.status.clone();
+            let settings_for_workbench = self.settings.clone();
             let workbench: Entity<crate::workbench::Workbench> =
-                window.use_keyed_state("omp-workbench", cx, |_, cx| {
-                    crate::workbench::Workbench::new(host::host().dirs().clone(), status)
+                window.use_keyed_state("omp-workbench", cx, move |_, cx| {
+                    let mut workbench =
+                        crate::workbench::Workbench::new(host::host().dirs().clone(), status);
+                    // 侧栏宽度/终端坞高度的拖拽持久化都经 `Workbench.settings` 写回设置。
+                    workbench.settings = settings_for_workbench;
+                    workbench
                 });
             let sidebar: Entity<crate::sidebar_view::SidebarView> =
                 window.use_keyed_state("omp-sidebar", cx, |_, cx| {
@@ -351,6 +549,7 @@ impl Render for OmpDesktopApp {
                     )
                 });
             self.workbench = Some(workbench.clone());
+            workbench.update(cx, |wb, cx| wb.maybe_prewarm_new_session(cx));
             self.sidebar = Some(sidebar);
             let dialogs = cx.new(|cx| {
                 crate::dialogs::Dialogs::new(host::host().dirs().clone(), self.status.clone(), cx)
@@ -367,11 +566,34 @@ impl Render for OmpDesktopApp {
                     )
                 });
             }
+            let home_dialogs = cx.new(|cx| {
+                crate::home_dialogs::HomeDialogs::new(
+                    workbench.clone(),
+                    self.status.clone(),
+                    window,
+                    cx,
+                )
+            });
+            home_dialogs.update(cx, |dialogs, cx| dialogs.check_app_update(cx));
+            home_dialogs.update(cx, |dialogs, cx| dialogs.maybe_auto_update_omp(cx));
+            self.home_dialogs = Some(home_dialogs);
             let goal_dialog =
                 cx.new(|cx| crate::goal_dialog::GoalDialog::new(workbench.clone(), window, cx));
             self.goal_dialog = Some(goal_dialog);
             let git_dialog =
                 cx.new(|cx| crate::git_dialog::GitDialog::new(workbench.clone(), window, cx));
+            let app_control_dialog = cx.new(|cx| {
+                crate::app_control_dialog::AppControlDialog::new(
+                    workbench.clone(),
+                    self.settings
+                        .as_ref()
+                        .expect("settings initialized")
+                        .clone(),
+                    window,
+                    cx,
+                )
+            });
+            self.app_control_dialog = Some(app_control_dialog);
             let subscribed_git = git_dialog.clone();
             let subscription_entity = git_dialog.clone();
             self._git_subscription = Some(cx.subscribe(
@@ -395,10 +617,41 @@ impl Render for OmpDesktopApp {
                 .clone();
             self._settings_subscription = Some(cx.observe(
                 &settings,
-                |_: &mut Self,
-                 _: Entity<crate::settings::state::SettingsState>,
+                |app: &mut Self,
+                 settings: Entity<crate::settings::state::SettingsState>,
                  cx: &mut Context<Self>| {
+                    app.sync_float_ball(cx);
+                    if let Some(workbench) = &app.workbench {
+                        let values = settings.read(cx).values.clone();
+                        workbench.update(cx, |wb, cx| wb.sync_panel_settings(&values, cx));
+                    }
                     cx.notify();
+                },
+            ));
+            self._settings_event_subscription = Some(cx.subscribe(
+                &settings,
+                |app: &mut OmpDesktopApp,
+                 _: Entity<crate::settings::state::SettingsState>,
+                 event: &crate::settings::state::SettingsEvent,
+                 cx: &mut Context<OmpDesktopApp>| {
+                    if let crate::settings::state::SettingsEvent::RpcRequest {
+                        command,
+                        params,
+                        tag,
+                    } = event
+                    {
+                        if let Some(workbench) = &app.workbench {
+                            let task_id = workbench.read(cx).active_id.clone().unwrap_or_default();
+                            workbench.update(cx, |wb, _| {
+                                wb.actor.send(crate::session_actor::Command::Rpc {
+                                    task_id,
+                                    command: command.clone(),
+                                    params: params.clone(),
+                                    tag: tag.clone(),
+                                });
+                            });
+                        }
+                    }
                 },
             ));
             let weak = cx.weak_entity();
@@ -423,9 +676,20 @@ impl Render for OmpDesktopApp {
                 },
             ));
         }
+        // 设置里开着「显示悬浮球」时，首次渲染后补开悬浮球窗口（幂等）。
+        self.sync_float_ball(cx);
+        if self._keystroke_subscription.is_none() {
+            self._keystroke_subscription = Some(cx.observe_keystrokes(
+                |app, event, window, cx| app.handle_global_keystroke(event, window, cx),
+            ));
+        }
         if !self.frame_scheduled {
             self.frame_scheduled = true;
             self.schedule_frame(cx);
+        }
+        if !self.schedule_tick_scheduled {
+            self.schedule_tick_scheduled = true;
+            self.schedule_tick_loop(cx);
         }
         if self.pending_focus_search {
             self.pending_focus_search = false;
@@ -454,15 +718,25 @@ impl Render for OmpDesktopApp {
                     cancel_button_text: None,
                 },
                 move |value, _, cx| {
-                    if let (Some(wb), Ok(())) = (
-                        weak.upgrade(),
-                        crate::project_ops::valid_branch(value.trim()),
-                    ) {
-                        wb.update(cx, |wb, cx| {
-                            wb.select_new_branch(value.trim().to_string());
+                    let Some(wb) = weak.upgrade() else {
+                        return;
+                    };
+                    let branch = value.trim().to_string();
+                    let result = wb.read(cx).validate_new_branch(&branch);
+                    match result {
+                        Ok(()) => wb.update(cx, |wb, cx| {
+                            wb.select_new_branch(branch);
                             wb.worktree = true;
                             cx.notify();
-                        });
+                        }),
+                        Err(error) => my_gpui_kit::services::toast(
+                            cx,
+                            error,
+                            my_gpui_kit::services::ToastOptions {
+                                kind: Some(my_gpui_kit::services::FeedbackKind::Error),
+                                ..Default::default()
+                            },
+                        ),
                     }
                 },
             );
@@ -508,12 +782,19 @@ impl Render for OmpDesktopApp {
             .flex_col()
             .child(workbench.clone())
             .children(self.dialogs.clone())
+            .children(self.home_dialogs.clone())
             .children(self.goal_dialog.clone())
-            .children(self.git_dialog.clone());
+            .children(self.git_dialog.clone())
+            .children(self.app_control_dialog.clone());
         div()
             .size_full()
             .flex()
             .id("omp-root")
+            // CapsLock 切换只会产生 `ModifiersChanged`，不会产生按键事件；
+            // 监听修饰键变化才能在按下 CapsLock 的瞬间发现大写状态翻转。
+            .on_modifiers_changed(cx.listener(|this, event, window, cx| {
+                this.sync_capslock_hint_from_event(event, window, cx);
+            }))
             .on_mouse_up(my_gpui_kit::MouseButton::Left, {
                 let weak = cx.weak_entity();
                 move |_, _, cx| {
@@ -651,10 +932,54 @@ impl Render for OmpDesktopApp {
                     .into_any_element()
             })
             .child(main)
+            .when_some(self.capslock_banner(window, cx), |this, kind| {
+                this.child(crate::capslock_banner::render_banner(cx, kind))
+            })
     }
 }
 
 impl OmpDesktopApp {
+    /// 采样 CapsLock 状态与当前焦点输入框。
+    ///
+    /// 采样点是按键 / 修饰键事件：Windows 后端只在这些事件后刷新 `window.capslock()`，
+    /// 平时读到的可能是陈旧值。
+    fn sync_capslock_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sampled = crate::capslock_hint::focused_input(window, cx);
+        if self.capslock_input != sampled {
+            self.capslock_input = sampled;
+            cx.notify();
+        }
+    }
+
+    /// 修饰键变化事件里直接读事件携带的 CapsLock 状态。
+    ///
+    /// 事件里的 `capslock` 是平台层刚读到的真实值，比 `window.capslock()` 更可靠；
+    /// 这里先把它写回采样点，再采样焦点输入框。
+    fn sync_capslock_hint_from_event(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sampled = if event.capslock.on {
+            crate::capslock_hint::focused_input(window, cx)
+        } else {
+            // 大写已关闭：提示条不需要再展示，清掉采样避免残留。
+            None
+        };
+        if self.capslock_input != sampled {
+            self.capslock_input = sampled;
+            cx.notify();
+        }
+    }
+
+    /// 渲染时推导当前是否展示 CapsLock 提示条。
+    fn capslock_banner(&self, window: &Window, cx: &App) -> Option<crate::capslock_hint::InputKind> {
+        let capslock_on = crate::capslock_hint::capslock_on(window);
+        let current_focus = crate::capslock_hint::current_focus_id(window, cx);
+        crate::capslock_hint::banner_kind(capslock_on, self.capslock_input, current_focus)
+    }
+
     fn show_sidebar_panel(&mut self, panel: crate::sidebar_view::Panel, cx: &mut Context<Self>) {
         if self.sidebar_drawer {
             if let Some(workbench) = &self.workbench {
@@ -664,6 +989,24 @@ impl OmpDesktopApp {
         if let Some(sidebar) = &self.sidebar {
             sidebar.update(cx, |sidebar, cx| sidebar.open_panel(panel, cx));
         }
+    }
+
+    fn schedule_tick_loop(&mut self, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        cx.spawn(async move |_, cx| loop {
+            cx.background_executor().timer(SCHEDULE_TICK_INTERVAL).await;
+            let Some(entity) = weak.upgrade() else {
+                break;
+            };
+            entity.update(cx, |app, cx| {
+                if let Some(sidebar) = &app.sidebar {
+                    sidebar.update(cx, |sidebar, cx| {
+                        sidebar.schedule_tick(cx);
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     fn schedule_frame(&mut self, cx: &mut Context<Self>) {
@@ -705,10 +1048,62 @@ impl OmpDesktopApp {
             crate::completion_notice::notify_if_needed(enabled, window.is_window_active(), window);
             return;
         }
+        if let E::RpcDiagnostics {
+            protocol_version,
+            degraded,
+        } = &event
+        {
+            if let Some(dialogs) = &self.dialogs {
+                let protocol_version = *protocol_version;
+                let degraded = degraded.clone();
+                dialogs.update(cx, |dialogs, cx| {
+                    dialogs.set_rpc_info(protocol_version, degraded, cx)
+                });
+            }
+            return;
+        }
+        match &event {
+            E::OpenAbout => {
+                if let Some(home) = &self.home_dialogs {
+                    home.update(cx, |home, cx| home.open_about(cx));
+                }
+                cx.notify();
+                return;
+            }
+            E::OpenPerf => {
+                if let Some(home) = &self.home_dialogs {
+                    home.update(cx, |home, cx| home.open_perf(cx));
+                }
+                cx.notify();
+                return;
+            }
+            E::OpenRemoteProject => {
+                if let Some(home) = &self.home_dialogs {
+                    home.update(cx, |home, cx| home.open_remote(cx));
+                }
+                cx.notify();
+                return;
+            }
+            E::ReloadSidebarProjects => {
+                if let Some(sidebar) = &self.sidebar {
+                    sidebar.update(cx, |sidebar, cx| sidebar.reload_projects(cx));
+                }
+                cx.notify();
+                return;
+            }
+            // omp desktop：用量入口刷新侧栏用量后跳到设置的用量页，不再开旧弹窗
+            E::OpenUsage | E::OpenStats => {
+                if let Some(sidebar) = &self.sidebar {
+                    sidebar.update(cx, |sidebar, cx| sidebar.open_usage_page(cx));
+                }
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let dialog = match &event {
             E::OpenTerminal => Some(crate::dialogs::DialogKind::Terminal),
             E::OpenAgents => Some(crate::dialogs::DialogKind::Agents),
-            E::OpenUsage | E::OpenStats => Some(crate::dialogs::DialogKind::Usage),
             E::Search | E::OpenRunning => Some(crate::dialogs::DialogKind::History),
             E::ManageModels => Some(crate::dialogs::DialogKind::Models),
             E::OpenSettings => Some(crate::dialogs::DialogKind::Settings),
@@ -727,16 +1122,39 @@ impl OmpDesktopApp {
         match event {
             E::OpenSidebar => workbench.update(cx, |wb, _| wb.sidebar_open = true),
             E::OpenDiagnostics => unreachable!(),
+            E::OpenAbout
+            | E::OpenPerf
+            | E::OpenRemoteProject
+            | E::ReloadSidebarProjects
+            | E::OpenUsage
+            | E::OpenStats => unreachable!(),
             E::CloseDiagnostics => workbench.update(cx, |wb, _| wb.diagnostics = false),
             E::RefreshCatalog => workbench.update(cx, |wb, cx| wb.refresh(cx)),
             E::Stop => workbench.update(cx, |wb, cx| wb.stop(cx)),
             E::Send => workbench.update(cx, |wb, cx| wb.send(cx)),
-            E::UsePrompt(text) => workbench.update(cx, |wb, cx| wb.set_draft(text, cx)),
+            E::UsePrompt(text) => workbench.update(cx, |wb, cx| {
+                if wb.auto_send_prompt {
+                    wb.submit_text(&text, cx);
+                } else {
+                    wb.set_draft(text, cx);
+                }
+            }),
             E::SetModel(value) => workbench.update(cx, |wb, cx| {
                 wb.set_model(value);
                 cx.notify();
             }),
-            E::SetThinking(value) => workbench.update(cx, |wb, _| wb.thinking = value),
+            E::SetThinking(value) => workbench.update(cx, |wb, cx| {
+                wb.thinking = value.clone();
+                my_gpui_kit::services::toast(
+                    cx,
+                    crate::welcome_state::thinking_toast(&value),
+                    my_gpui_kit::services::ToastOptions {
+                        kind: Some(my_gpui_kit::services::FeedbackKind::Info),
+                        ..Default::default()
+                    },
+                );
+                cx.notify();
+            }),
             E::SetMode(value) => {
                 let welcome = workbench.read(cx).active_id.is_none();
                 workbench.update(cx, |wb, cx| wb.set_mode(value.clone(), cx));
@@ -759,9 +1177,13 @@ impl OmpDesktopApp {
                 wb.actor
                     .send(crate::session_actor::Command::RunAutoSwitch(id))
             }),
-            E::SetFastMode(value) => workbench.update(cx, |wb, _| {
+            E::SetFastMode(value) => workbench.update(cx, |wb, cx| {
+                wb.request_fast_mode(value);
+                cx.notify();
+            }),
+            E::SetSlowMode(value) => workbench.update(cx, |wb, _| {
                 if let Some(task_id) = wb.active_id.clone() {
-                    wb.actor.send(crate::session_actor::Command::SetFastMode {
+                    wb.actor.send(crate::session_actor::Command::SetSlowMode {
                         task_id,
                         enabled: value,
                     });
@@ -798,7 +1220,7 @@ impl OmpDesktopApp {
                         ..Default::default()
                     },
                     move |path, _, cx| {
-                        if let (Some(path), Some(wb)) = (path, weak.upgrade()) {
+                        if let (my_gpui_kit::ext::FileDialogOutcome::Picked(path), Some(wb)) = (path, weak.upgrade()) {
                             let path = path.to_string_lossy().into_owned();
                             wb.update(cx, |wb, cx| wb.select_project(path, cx));
                         }
@@ -811,6 +1233,8 @@ impl OmpDesktopApp {
             }),
             E::ToggleWorktree => workbench.update(cx, |wb, cx| {
                 wb.worktree = !wb.worktree;
+                wb.invalidate_prewarm();
+                wb.maybe_prewarm_new_session(cx);
                 cx.notify();
             }),
             E::ToggleLean => workbench.update(cx, |wb, cx| {
@@ -818,8 +1242,12 @@ impl OmpDesktopApp {
                 if wb.lean {
                     wb.thinking = "中".into();
                 }
+                wb.maybe_prewarm_new_session(cx);
                 cx.notify();
             }),
+            E::ToggleAutoSendPrompt => {
+                workbench.update(cx, |wb, cx| wb.toggle_auto_send_prompt(cx))
+            }
             E::SelectPersona(id) => workbench.update(cx, |wb, cx| wb.select_persona(id, cx)),
             E::CommitGoal => {
                 if let Some(dialog) = &self.goal_dialog {
@@ -836,6 +1264,7 @@ impl OmpDesktopApp {
                 let dirs = workbench.read(cx).dirs.clone();
                 let model = workbench.read(cx).selected_model.clone();
                 let weak_app = cx.weak_entity();
+                let branch_workbench = workbench.clone();
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let prompt = format!(
                     "根据以下任务描述，只输出一行简短英文分支名建议，不要解释：{instruction}"
@@ -864,6 +1293,15 @@ impl OmpDesktopApp {
                                         .collect::<Vec<_>>()
                                 })
                                 .unwrap_or_default();
+                            let mut taken = taken;
+                            taken.extend(
+                                branch_workbench
+                                    .read(cx)
+                                    .git
+                                    .occupied_branches
+                                    .iter()
+                                    .cloned(),
+                            );
                             let name = crate::project_ops::unique_branch_name(
                                 &crate::project_ops::sanitize_branch_name(&raw),
                                 &taken,
@@ -916,22 +1354,23 @@ impl OmpDesktopApp {
                         let Some(wb) = weak.upgrade() else {
                             return;
                         };
-                        if let Err(error) = crate::project_ops::valid_branch(value.trim()) {
-                            my_gpui_kit::services::toast(
+                        let branch = value.trim().to_string();
+                        let result = wb.read(cx).validate_new_branch(&branch);
+                        match result {
+                            Ok(()) => wb.update(cx, |wb, cx| {
+                                wb.select_new_branch(branch);
+                                wb.worktree = true;
+                                cx.notify();
+                            }),
+                            Err(error) => my_gpui_kit::services::toast(
                                 cx,
                                 error,
                                 my_gpui_kit::services::ToastOptions {
                                     kind: Some(my_gpui_kit::services::FeedbackKind::Error),
                                     ..Default::default()
                                 },
-                            );
-                            return;
+                            ),
                         }
-                        wb.update(cx, |wb, cx| {
-                            wb.select_new_branch(value.trim().to_string());
-                            wb.worktree = true;
-                            cx.notify();
-                        });
                     },
                 );
             }
@@ -1016,27 +1455,36 @@ impl OmpDesktopApp {
             E::RemoveAttachment(index) => workbench.update(cx, |wb, _| {
                 wb.attachments.remove(index);
             }),
-            E::RemoveImage(index) => workbench.update(cx, |wb, _| {
-                wb.images.remove(index);
-            }),
+            E::RemoveImage(index) => {
+                workbench.update(cx, |wb, _| {
+                    wb.images.remove(index);
+                });
+                crate::welcome_view::adjust_image_preview_after_remove(cx, &workbench, index);
+            }
             E::AcceptCompletion(index) => {
                 workbench.update(cx, |wb, cx| wb.accept_completion(index, cx))
             }
             E::CloseCompletion => workbench.update(cx, |wb, _| wb.completion = Default::default()),
             E::OpenGit => {
-                if let Some(dialog) = &self.git_dialog {
+                let has_session = workbench.read(cx).active_id.is_some();
+                if has_session {
+                    workbench.update(cx, |wb, cx| {
+                        wb.open_side_panel(crate::workbench::SidePanel::Git);
+                        cx.notify();
+                    });
+                } else if let Some(dialog) = &self.git_dialog {
                     dialog.update(cx, |dialog, cx| dialog.show(cx));
                 }
             }
             E::OpenSidePanel(panel) => {
                 let panel = panel.clone();
                 workbench.update(cx, |wb, cx| {
-                    wb.side_panel = Some(panel);
+                    wb.open_side_panel(panel);
                     cx.notify();
                 });
             }
             E::CloseSidePanel => workbench.update(cx, |wb, cx| {
-                wb.side_panel = None;
+                wb.close_side_panel_window();
                 cx.notify();
             }),
             E::ToggleTerminalDock => workbench.update(cx, |wb, cx| {
@@ -1044,12 +1492,17 @@ impl OmpDesktopApp {
                 cx.notify();
             }),
             E::ToggleTaskHud => workbench.update(cx, |wb, cx| {
-                wb.task_hud_collapsed = !wb.task_hud_collapsed;
+                // HUD 折叠态按会话记在 `SessionUiRegistry`。
+                let Some(id) = wb.active_id.clone() else {
+                    return;
+                };
+                wb.session_ui.mutate(&id, |state| state.hud_collapsed = !state.hud_collapsed);
                 cx.notify();
             }),
             E::ToggleSessionDetails => workbench.update(cx, |wb, cx| {
-                wb.info_expanded = true;
-                wb.side_panel = Some(crate::workbench::SidePanel::Changes);
+                if let Some(id) = wb.active_id.clone() {
+                    wb.session_ui.mutate(&id, |state| state.info_open = !state.info_open);
+                }
                 cx.notify();
             }),
             E::OpenMemoriesPanel => workbench.update(cx, |wb, cx| {
@@ -1077,10 +1530,31 @@ impl OmpDesktopApp {
                 wb.live_sessions_open = !wb.live_sessions_open;
                 cx.notify();
             }),
-            E::OpenSessionStats => workbench.update(cx, |wb, cx| {
-                wb.stats_open = true;
+            E::OpenSessionStats(project) => {
+                workbench.update(cx, |wb, cx| wb.open_stats_for(project, cx))
+            }
+            E::OpenContextPanel => workbench.update(cx, |wb, cx| {
+                wb.context_open = true;
+                if let Some(id) = wb.active_id.clone() {
+                    wb.session_ui.mutate(&id, |state| state.info_bar_expanded = Some(true));
+                }
+                wb.refresh_context_sources(cx);
+                wb.refresh_session_stats(cx);
+                wb.refresh_session_ledger(cx);
                 cx.notify();
             }),
+            E::OpenCapabilityPanel => workbench.update(cx, |wb, cx| {
+                wb.capability_open = true;
+                if let Some(id) = wb.active_id.clone() {
+                    wb.session_ui.mutate(&id, |state| state.info_bar_expanded = Some(true));
+                }
+                cx.notify();
+            }),
+            E::OpenFlowPanel => workbench.update(cx, |wb, cx| {
+                wb.flow_open = true;
+                cx.notify();
+            }),
+            E::OpenQueueMerge => workbench.update(cx, |wb, cx| wb.open_queue_merge(cx)),
             E::OpenFeedback => {
                 if let Some(dialogs) = &self.dialogs {
                     dialogs.update(cx, |dialogs, cx| {
@@ -1090,12 +1564,12 @@ impl OmpDesktopApp {
                 }
             }
             E::OpenFileTree => workbench.update(cx, |wb, cx| {
-                wb.side_panel = Some(crate::workbench::SidePanel::Files);
+                wb.open_side_panel(crate::workbench::SidePanel::Files);
                 cx.notify();
             }),
             E::LocateFile(path) => workbench.update(cx, |wb, cx| {
                 wb.preview_file = Some((path.clone(), None));
-                wb.side_panel = Some(crate::workbench::SidePanel::Preview);
+                wb.open_side_panel(crate::workbench::SidePanel::Preview);
                 cx.notify();
             }),
             E::PickProject => workbench.update(cx, |wb, cx| {
@@ -1108,7 +1582,60 @@ impl OmpDesktopApp {
                 cx.notify();
             }),
             E::JumpToMessage(_) => {}
-            E::RpcResult { .. } | E::Frame { .. } => {}
+            E::FontSizeStep(delta) => workbench.update(cx, |wb, cx| {
+                let target = wb.resolve_font_size_target();
+                wb.adjust_font_size(target, delta, false, cx);
+            }),
+            E::FontSizeReset => workbench.update(cx, |wb, cx| {
+                let target = wb.resolve_font_size_target();
+                wb.adjust_font_size(target, 0.0, true, cx);
+            }),
+            E::RpcResult { tag, result, .. } if tag.starts_with("settings-") => {
+                if let Some(settings) = &self.settings {
+                    settings.update(cx, |settings, cx| {
+                        settings.push_rpc_result(tag.clone(), result.clone(), cx)
+                    });
+                }
+            }
+            E::RpcResult { .. } | E::Frame { .. } | E::RpcDiagnostics { .. } => {}
+            E::AppControlRequest(_) => {
+                if let Some(dialog) = &self.app_control_dialog {
+                    dialog.update(cx, |dialog, cx| dialog.notify_request(window, cx));
+                }
+            }
+            E::CrossSessionAwaitingUi {
+                title,
+                message,
+                tab_id,
+                cwd,
+            } => {
+                let workbench = workbench.clone();
+                my_gpui_kit::services::toast(
+                    cx,
+                    message,
+                    my_gpui_kit::services::ToastOptions {
+                        kind: Some(my_gpui_kit::services::FeedbackKind::Warning),
+                        dedupe_key: None,
+                        duration_ms: Some(8000),
+                        action: Some(my_gpui_kit::services::FeedbackAction {
+                            label: "打开会话".into(),
+                            handler: std::rc::Rc::new(move |_, cx| {
+                                let tab_id = tab_id.clone();
+                                let cwd = cwd.clone();
+                                workbench.update(cx, |wb, cx| {
+                                    if wb.sessions.iter().any(|session| session.id == tab_id) {
+                                        wb.open_session_by_id(&tab_id, cx);
+                                    } else {
+                                        wb.new_session(cwd.clone(), cx);
+                                    }
+                                });
+                            }),
+                        }),
+                        closable: Some(true),
+                    },
+                );
+                let _ = title;
+            }
             E::OpenFolder | E::OpenInVsCode => {
                 let cwd = workbench.read(cx).active_cwd.clone().unwrap_or_default();
                 let result = if matches!(event, UiEvent::OpenInVsCode) {
@@ -1138,7 +1665,7 @@ impl OmpDesktopApp {
                     });
                 }
             }
-            E::ToggleInfoBar => workbench.update(cx, |wb, _| wb.info_expanded = !wb.info_expanded),
+            E::ToggleInfoBar => workbench.update(cx, |wb, cx| wb.toggle_info_bar(cx)),
             E::OpenSessionDetails => {
                 let cwd = workbench.read(cx).active_cwd.clone().unwrap_or_default();
                 if let Some(sidebar) = &self.sidebar {
@@ -1153,8 +1680,6 @@ impl OmpDesktopApp {
             E::ManageModels
             | E::OpenTerminal
             | E::OpenAgents
-            | E::OpenUsage
-            | E::OpenStats
             | E::Search
             | E::OpenRunning => unreachable!(),
             E::OpenPrompts => {
@@ -1162,6 +1687,18 @@ impl OmpDesktopApp {
                 self.show_sidebar_panel(crate::sidebar_view::Panel::Prompt(cwd), cx);
             }
             E::Attach => {
+                if workbench.read(cx).is_remote_active() {
+                    my_gpui_kit::services::toast(
+                        cx,
+                        "附件与图片只属于本机会话，不能发送到远端服务器。",
+                        my_gpui_kit::services::ToastOptions {
+                            kind: Some(my_gpui_kit::services::FeedbackKind::Info),
+                            ..Default::default()
+                        },
+                    );
+                    cx.notify();
+                    return;
+                }
                 let weak = weak.clone();
                 let cwd = workbench.read(cx).active_cwd.clone().unwrap_or_default();
                 my_gpui_kit::ext::file_dialog::open_file(
@@ -1172,7 +1709,7 @@ impl OmpDesktopApp {
                         .directory(cwd)
                         .prompt("添加附件"),
                     move |paths, _, cx| {
-                        let Some(paths) = paths else { return };
+                        let my_gpui_kit::ext::FileDialogOutcome::Picked(paths) = paths else { return };
                         if let Some(wb) = weak.upgrade() {
                             wb.update(cx, |wb, cx| wb.add_attachments(paths, cx));
                         }
@@ -1236,6 +1773,81 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn telemetry_consent_dialog_cannot_be_dismissed_without_choice(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::{size, test::TestWindowExt as _, AnyWindowHandle, AppContext as _};
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = host::AppDirs::new(
+            "gpui-telemetry-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        // host 只能安装一次，并发用例可能已占用全局 host；清掉当前 host 的同意记录确保弹窗出现。
+        if let Some(host) = omp_core::host::try_host() {
+            let _ = std::fs::remove_file(host.dirs().data_file("telemetry-consent.json"));
+        }
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+                let app = cx.new(|cx| OmpDesktopApp::new(window, cx, status));
+                my_gpui_kit::component::Root::new(app, window, cx)
+            })
+            .into();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("dialog-confirm-telemetry-consent")
+                    .is_some(),
+                "首次启动应展示遥测同意弹窗"
+            );
+            assert!(
+                window
+                    .try_find("dialog-close-telemetry-consent")
+                    .is_none(),
+                "遥测同意弹窗不应有右上角关闭入口"
+            );
+            window.click_at("sidebar-collapse", my_gpui_kit::point(px(1.0), px(1.0)), cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("dialog-confirm-telemetry-consent")
+                    .is_some(),
+                "点击遮罩不应关闭遥测同意弹窗"
+            );
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("dialog-confirm-telemetry-consent")
+                    .is_some(),
+                "按 Esc 不应关闭遥测同意弹窗"
+            );
+            assert!(window.try_find("dialog-cancel-telemetry-consent").is_some());
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
     fn click_send_without_agent_keeps_composer_draft(cx: &mut my_gpui_kit::TestAppContext) {
         use my_gpui_kit::{size, test::TestWindowExt as _, AnyWindowHandle, AppContext as _};
         let temp = tempfile::tempdir().unwrap();
@@ -1246,6 +1858,7 @@ mod tests {
             temp.path().join("local"),
             Some(temp.path().to_path_buf()),
         );
+        let _ = omp_core::telemetry::acknowledge_consent(&dirs, false);
         crate::install_runtime(dirs.clone());
         cx.update(|app| my_gpui_kit::init(app));
         let geometry = WindowGeometryStore::new(temp.path().join("windows.json"));
@@ -1254,6 +1867,9 @@ mod tests {
             omp_version: "test".into(),
             omp_executable: Some("omp.exe".into()),
             install_state: InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
             data_dir: dirs.data_dir().to_path_buf(),
             log_dir: dirs.log_dir().to_path_buf(),
             architecture: "x86_64",
@@ -1271,6 +1887,25 @@ mod tests {
             .into();
         let app = app_cell.borrow().clone().unwrap();
         cx.run_until_parked();
+        // 并发用例可能改写全局 host 目录，导致首次启动弹窗（遥测同意等）出现；先关掉再走后续点击。
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "dialog-cancel-telemetry-consent",
+                "dialog-cancel-abnormal-sessions",
+                "dialog-cancel-omp-install-guide",
+            ] {
+                if window.try_find(id).is_some() {
+                    window.click(id, cx);
+                }
+            }
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
         app.update(cx, |app, cx| {
             let workbench = app.workbench.as_ref().unwrap().clone();
             workbench.update(cx, |workbench, cx| {
@@ -1306,6 +1941,25 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
+        for _ in 0..50 {
+            app.update(cx, |app, cx| {
+                if let Some(workbench) = &app.workbench {
+                    workbench.update(cx, |workbench, cx| {
+                        workbench.tick(cx);
+                    });
+                }
+            });
+            cx.run_until_parked();
+            let restored = app.update(cx, |app, cx| {
+                app.workbench
+                    .as_ref()
+                    .is_some_and(|workbench| workbench.read(cx).pending_draft.is_some())
+            });
+            if restored {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             app.update(cx, |app, cx| {
@@ -1383,7 +2037,7 @@ mod tests {
     #[test]
     fn branch_suggestion_is_cleaned() {
         let name = crate::project_ops::sanitize_branch_name("分支名：Feature/Add Login");
-        assert_eq!(name, "feature/add-login");
+        assert_eq!(name, "feature/add");
         assert!(crate::project_ops::valid_branch(&name).is_ok());
     }
 
@@ -1393,5 +2047,135 @@ mod tests {
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);
+    }
+
+    /// 聚焦会话输入框并打开 CapsLock 后，底部出现提示条；
+    /// 关掉 CapsLock 后提示条消失。
+    #[my_gpui_kit::test]
+    fn capslock_hint_banner_follows_focus_and_capslock_state(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::{size, test::TestWindowExt as _, AnyWindowHandle, AppContext as _};
+        use my_gpui_kit::InputEvent as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = host::AppDirs::new(
+            "gpui-capslock-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        let _ = omp_core::telemetry::acknowledge_consent(&dirs, false);
+        crate::install_runtime(dirs.clone());
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let app_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let app_build = app_cell.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+                let app = cx.new(|cx| OmpDesktopApp::new(window, cx, status));
+                *app_build.borrow_mut() = Some(app.clone());
+                my_gpui_kit::component::Root::new(app, window, cx)
+            })
+            .into();
+        let app = app_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "dialog-cancel-telemetry-consent",
+                "dialog-cancel-abnormal-sessions",
+                "dialog-cancel-omp-install-guide",
+            ] {
+                if window.try_find(id).is_some() {
+                    window.click(id, cx);
+                }
+            }
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 打开一个会话，让底部输入框存在。
+        app.update(cx, |app, cx| {
+            let workbench = app.workbench.as_ref().unwrap().clone();
+            workbench.update(cx, |workbench, cx| {
+                workbench.new_session("F:/demo".into(), cx);
+            });
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find("session-composer").is_some());
+        })
+        .unwrap();
+
+        // 把焦点交给会话输入框。
+        cx.update_window(window, |_, window, cx| {
+            let app = app.clone();
+            app.update(cx, |app, cx| {
+                let workbench = app.workbench.as_ref().unwrap().clone();
+                let input = workbench.read(cx).composer.clone().unwrap();
+                let focus = input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // 大写开启：应出现提示条。
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                    modifiers: gpui::Modifiers::none(),
+                    capslock: gpui::Capslock { on: true },
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(crate::capslock_banner::BANNER_ID).is_some(),
+                "聚焦输入框且 CapsLock 开启时应展示提示条"
+            );
+        })
+        .unwrap();
+
+        // 关掉大写：提示条应消失。
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent {
+                    modifiers: gpui::Modifiers::none(),
+                    capslock: gpui::Capslock { on: false },
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(crate::capslock_banner::BANNER_ID).is_none(),
+                "关闭 CapsLock 后提示条应消失"
+            );
+        })
+        .unwrap();
     }
 }

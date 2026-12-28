@@ -27,8 +27,8 @@
 
 | 产物 | 性质 | 说明 |
 | --- | --- | --- |
-| `docs/gpui-inventory.json` | 自动生成 | 四主题文件集：模板交互点（行号 / 标签 / 事件 / 处理函数 / 文案 / i18n 键）、函数、组件、import 图、直接命令、可达命令、文案键；以及 `src-tauri/src/lib.rs` 注册命令与前端引用对照 |
-| `docs/20-gpui-feature-inventory.md` | 自动生成 | 台账的阅读版：概览、四主题文件矩阵、全部交互点折叠清单、命令按模块汇总、未引用/未注册命令 |
+| `docs/gpui-inventory.json` | 自动生成 | 八主题文件集：模板交互点（行号 / 标签 / 事件 / 处理函数 / 文案 / i18n 键）、v-model 绑定、函数、组件、import 图、直接命令、可达命令、文案键；以及 `src-tauri/src/lib.rs` 注册命令与前端引用对照 |
+| `docs/20-gpui-feature-inventory.md` | 自动生成 | 台账的阅读版：概览、八主题文件矩阵、全部交互点与 v-model 折叠清单、命令按模块汇总、未引用/未注册命令 |
 | `docs/gpui-feature-status.json` | 人工维护 | 每个主题文件的 GPUI 落点、状态（`migrated` / `partial` / `todo` / `degraded` / `not-applicable`）、说明；主题文件缺登记时 `--check` 失败 |
 
 命令：
@@ -38,12 +38,17 @@ node scripts/gen-gpui-feature-inventory.mjs                    # 重新生成 JS
 node scripts/gen-gpui-feature-inventory.mjs --check            # 校验：产物与源码同步 + 覆盖登记完整
 node scripts/gen-gpui-feature-inventory.mjs --file <文件路径>  # 看单文件交互点/命令明细
 node scripts/gen-gpui-feature-inventory.mjs --init-status      # 给新增主题文件补 todo 登记
+node scripts/gen-gpui-feature-inventory.mjs --tauri-root <目录> # 指定 Tauri 源码目录（默认 reference/tauri-4f710ca）
 ```
 
-当前基线数字（2026-12-24）：主题文件 110（Vue 81 / TS 29）、模板交互点 768、i18n 键 1501、
+当前基线数字（2026-12-24）：Tauri 生产源码 466（功能主题 411：Vue 169 / TS 242；非功能支撑排除 55；未归入主题 0）、
+模板交互点 1434、模板 v-model 绑定 451、i18n 键 3683、
 Tauri 注册命令 333、前端可达命令 321、注册但前端未引用 12、前端引用但未注册 0。
 
 口径：
+- 主题共 8 个：主页、新建会话、侧栏、会话、设置中心、独立窗口（悬浮球/悬浮面板/桌面活动；桌宠已废弃）、业务服务与配置（`services/`、`config/`、`stores/`、`composables/`）、壳层与移动端（`App.vue`/`main.ts`、全局弹窗、layouts 未入四主题的壳层、mobile）；
+- 非功能支撑（`src/utils`、`types`、`api`、`styles`、`icons`、`languages`、`directives`、`routers`、`components/{ECharts,MyUI,KLine}`、`grid-utils.ts`）不进主题，`--check` 要求「未归入主题的功能文件」为 0；
+- 「交互点」只统计 `@xxx` / `v-on:` 事件绑定；`v-model` 单独统计（`extractVModels`，含 `:prop` / `.modifier`），不混入交互点；
 - 「直接命令」= 文件内 `invokeCommand(...)` + 本文件调用的 `@/api/omp/commands` 导出函数所触发的命令；
 - 「可达命令」= 沿本地 import 图闭包（含子组件、composable 间接依赖），是**能力面**不是运行时精确序列；
 - 台账只证明「被看见」；行为语义以主题基线为准。
@@ -114,7 +119,7 @@ GPUI 侧需要测试钩子 / 控制桥转 trace。在驱动落地前，每个切
 
 ## 3. 基线冻结与同步
 
-- 冻结基准：`2026-12-24` 工作树（HEAD `18a350b` 所在分支 `gpui-new` + 当日未提交的 Tauri 改动）。台账与 18/21/22 均从该工作树抽取。
+- 冻结基准：旧仓 `../ompDesktop` 提交 `4f710ca`（`gpui-new` 分支，2026-12-24），已导出快照到本仓 `reference/tauri-4f710ca/`（`src/` + `src-tauri/src/lib.rs`）；台账与 18/21/22 均从该工作树抽取。默认读快照，`--tauri-root` 或 `OMP_TAURI_ROOT` 可改指其他 Tauri 源码目录。
 - Tauri 侧任何新增/修改交互后：
   1. `node scripts/gen-gpui-feature-inventory.mjs` 重新生成台账；
   2. 对照 `docs/20` 的新增交互点，更新对应主题基线（18 / 21 / 22）；
@@ -130,10 +135,10 @@ GPUI 侧需要测试钩子 / 控制桥转 trace。在驱动落地前，每个切
 2. **写验收**：从对应基线抄该切片的验收项 + expected trace（commands/rpc/控件/持久化/磁盘）。
 3. **实现**：GPUI 界面 + 行为 + 后端命令；缺失的纯 GPUI 能力登记到 §6，不允许静默省略。
 4. **验证**：
-   - 静态：`pnpm test:scripts`（台账 + 影子脚本测试）、相关 `cargo test -p desktop-gpui` / 前端测试；
+   - 静态：`pnpm test:scripts`（台账 + 影子脚本测试）、相关 `cargo test -p desktop-gpui`；
    - 界面：真实 GPUI 窗口截图（参照 `docs/19` 的 PrintWindow 取证方式），对照基线结构位置；
    - 行为：隔离沙箱里跑操作序列，收集命令/RPC 日志与磁盘快照 → actual trace → `compare` 通过；
-   - 如果改动碰到共享代码或 Tauri 前端规范，按 AGENTS.md 相应门禁走（如 `pnpm test:typecheck`、`tests/remote-web-compat.test.ts` 等）。
+   - 如果改动碰到共享代码或 Tauri 前端规范，按 AGENTS.md 相应门禁走。
 5. **收口**：更新 `docs/gpui-feature-status.json`（状态、gpui 落点、被委托的类/函数）、必要时更新基线（仅当 Tauri 行为变了）、
    追加 `RELEASE_NOTES_STAGING.md` 待发布条目、更新 `docs/19` 的差异台账（若该切片属于主页/侧栏）。
 
@@ -169,14 +174,25 @@ GPUI 侧需要测试钩子 / 控制桥转 trace。在驱动落地前，每个切
 
 | 能力 | Tauri 现状 | 纯 GPUI 约束 | 处置（待逐项确认） |
 | --- | --- | --- | --- |
+| 等待用户弹窗的 editor 语言高亮 | `UiRequestDialog.vue` 的 editor 弹窗带语法高亮 | GPUI 编辑器控件暂无语言高亮 | 降级为纯文本编辑（m13 判范围外）；其余多选 + Other 自动收卷链、form 媒体字段与预览、自适应分页与草稿跨页、`formIncomplete` 提示均已在第 3 轮对齐（见 docs/19 §5.8.2）；台账 UiRequestDialog.vue 条目 note 已列明；另披露越界新增 `omp-core/src/session_ui_state.rs:22-23` 的 `hud_agents_open` / `hud_my_terminal_open` 供 HUD 分区开合按会话持久化 |
 | 内嵌浏览器预览（`BrowserPreviewPanel`） | WebView / iframe | GPUI 无内嵌浏览器控件 | 降级为「外部浏览器打开 + 复制地址」或接入系统 WebView（需评估） |
 | 远程端同源 Web（手机/浏览器访问桌面） | relay 托管 `dist-mobile/` 同一份 `src/` | GPUI 应用不天然提供 Web 端 | 单独保留/说明，不计入纯 GPUI 复刻 |
-| 托盘 / 悬浮球 / 桌宠 / 桌面活动 | Tauri 多窗口与系统集成 | GPUI 尚无对等窗口管理能力 | 后续专项；首轮不迁移并登记 |
+| 托盘 / 悬浮球 / 悬浮面板 / 桌面活动 | Tauri 多窗口与系统集成 | GPUI 尚无对等窗口管理能力 | 后续专项；首轮不迁移，台账中 3 个窗口文件（悬浮球/悬浮面板/桌面活动）与桌面活动服务标 `degraded`；桌宠功能废弃，`desktop-pet` 窗口、4 个 pet 服务与 `PetBrowser` 标 `not-applicable` |
 | 窗口材质（透明 / 毛玻璃）与系统集成 | Tauri 窗口 API | 依赖 GPUI 平台支持 | 按平台可用能力降级 |
 | 无障碍树（屏幕阅读器语义） | DOM / ARIA | GPUI 可访问性 API 覆盖有限 | 保留键盘可达与焦点可见；其余登记 |
 | 富文本 / IME 细节（输入法候选、组合输入、复杂选区） | WebView 原生 | GPUI 文本输入需自实现 | 逐点实测；不达标的交互登记降级 |
 | 系统听写 / 语音输入（若依赖 WebView Speech API） | Web API 或命令 | 需调用系统能力 | 确认后决定降级或接系统接口 |
-| 设置中心 6 域 35 子页 | 完整 | GPUI 只覆盖少数页 | 后续主题基线（16），首轮四主题之外 |
+| Hermes 网关 / 远程开发 | `src/services/hermes/*` 与远程会话桥 | GPUI 尚未接通 relay 与 Hermes 网关（`remote_access.rs` 仅只读配置） | 降级：`src/services/hermes/*`、`src/services/omp/remote-*.ts`、`model-sync.ts`、`dictation-model.ts` 标 `degraded`；远程项目/远程会话见 `docs/24-rpc-compat.md` |
+| 设置中心 6 域 35 子页 | 完整 | GPUI 已完成 35 页 / 148 字段：此前已有通用与外观 / 默认值 / 可靠性 / 上下文与记忆 / 提示词与人格；S3 模型与对话（供应商/默认值/可靠性/上下文/提示词/压缩阈值）、工作区（项目/终端/远程开发/omp 配置/远程访问）、数据与系统（用量/回收站与 omp gc/配置目录/应用控制/关于/配额）；S4 通用 8 页（语言/启动/运行时/网络/通知/快捷键/隐私/诊断）、外观 5 页（主题与配色/字体与密度/布局与信息/窗口与背景/悬浮球）、扩展 6 页（MCP/技能/插件/命令与钩子/工具/子智能体） | 全部 35 页在台账标 `partial`（未影子验收，`docs/gpui-feature-status.json` 与本节一致）；远程访问 relay 与配额查询仅读写本地配置/不发起网络请求，MCP 探活与市场刷新依赖 omp CLI，已在面板内提示；桌宠功能废弃，无 pet 字段；规范见 16 |
+| 会话统计 / 上下文与能力面板（session-stats 切片） | `SessionStatsDialog.vue`、`ContextPanel.vue`、`CapabilityPanel.vue` 完整支持 | 未实测项：omp 不支持 `set_auto_compaction` 时的失败 toast + 回滚已用窗口测试断言（kit `overlay_state(cx).toasts`），但未实测真实引擎；`clear_context` 入口按 omp ≥ 19.4.1 门控（Tauri `supportsClearContext` 同阈值），低版本不显示；回合结束 `TurnFinished` 与进行中回合的 3s / 30s 定时器均触发 `get_session_stats` 400ms 防抖刷新（已测）；顶栏 context / capability 按钮的弹层承载（`MyPopover` 包裹 `context_popover_content` / `capability_popover_content`）归 transcript-ui 的状态条；图表与回合汇总 / 运行胶囊中属数据源的部分归 transcript-ui（范围外，本切片只提供 `parse_session_stats` / `SessionLedger` 数据） | 降级：台账 ContextPanel.vue / CapabilityPanel.vue / SessionStatsDialog.vue / stats-*.ts 条目保持 `partial` 并在 note 写明；行为差异见 `docs/19` §5.8.3 |
+
+| 会话输入栏队列拖拽排序 / 慢速模式等 composer-queue 剩余项 | `ComposerBar.vue` 拖拽、`set_slow_mode` + `slowModeSupported` | kit 暂无排序列表原语 | 降级：队列保留 ↑/⤒/↓/⤓ 按钮重排；慢速模式已接（welcome_view 模式菜单 + workbench slow_modes/active_slow_mode + session_actor SetSlowMode RPC）；planAutoEnter/Exit、approvePlanByTyping、保存为流程、规则角标、ModelPicker 常用前 3/上限 12、PersonaChip 搜索/market、极速·思考 toast、窄宽收纳分包、草稿快照含图片 20 份、选中文字拖入 6px、exited 态门控在 docs/19 §5.8.4 列为遗留，feature-status 对应条目保持 `partial` |
+| MCP 会话级热重载与临时解禁（reliability-notice） | `use-workbench-sessions.ts`：overlay 写 `set_session_mcp_allowed` + 等 900ms + `/mcp reload`；全局停用服务器写用户级 `enabledServers` | 本仓 `omp-recommended.json` 无 `liveMcpReloadMinVersion`、`omp-core` 未暴露该键（`live_mcp_reload_supported` 恒为 false）；`mcp_config` 无 `enabledServers` 写入 API | 默认走重启路径：待应用表 1s 轮询空闲后 `--resume` 重启会话保留历史；不提供本会话临时解禁全局停用服务器 |
+| 会话恢复自动探测 / 连接告警条 UI / maxTokens 自动修复（reliability-notice） | `session-recovery.ts` 超时中止与恢复队列；`index.vue` 告警条重连 / 结束按钮；`auto-retry.ts` maxTokens 修复 | 本轮未接通 actor 恢复循环与 workbench 告警条视图（仅有状态、文案与纯逻辑模块） | 降级：会话进程退出告警条仅有 `connection_lost` 状态与 toast，无重连 / 结束按钮；恢复阶段常量与文案已备但不自动触发；`maxTokensRepaired` 不自动改配置 |
+| 用户消息 `blob:` 图片缩略图（transcript-ui） | `MessageRow.vue` 支持 WebView `blob:` URL | GPUI 桌面端无 `URL.createObjectURL` / `blob:` 协议，图片以本地路径或 `http(s)` 引用呈现 | `not-applicable`：`http(s)` 引用缩略图与多图切换已实现；`blob:` 不适用（台账 MessageRow.vue note 已写明） |
+| 落盘「保存中」中间态（transcript-ui） | 超长工具输出异步落盘期间显示 saving | core-frames 在 `end` 帧同步完成落盘并直接给出 `ToolFileOutput::Saved / Failed`，GPUI 无 saving 中间态 | `not-applicable`：仅渲染 Saved / Failed 两态，已在 ToolCard.vue / TranscriptRawOutput.vue note 写明 |
+| 渲染模式开关完整渲染回退（transcript-ui） | Tauri 用 `renderAllMessages` 作为 DOM 虚拟化逃生口 | GPUI ListState 虚拟化由列表自行管理，但已提供 `transcript-full-list` 非虚拟化列作为排障 / 屏幕阅读器回退 | 已实现：行数 > `VIRTUALIZE_AFTER=120` 显示开关；未登记降级 |
+| 等待用户弹窗 editor 语言高亮 + HUD 分区开合持久化（ui-request-hud） | `UiRequestDialog.vue` editor 弹窗带语法高亮；HUD 分区开合按会话持久化 | GPUI 编辑器控件暂无语言高亮；HUD 分区开合新增 `omp-core/src/session_ui_state.rs` 的 `hud_agents_open` / `hud_my_terminal_open` 字段（越界改动已披露） | 降级为纯文本编辑（m13 判范围外）；其余 select/form/媒体/分页/键盘游标与 HUD 计数已对齐，见 docs/19 §5.8.2 |
 
 ## 7. 速查
 
@@ -185,6 +201,7 @@ GPUI 侧需要测试钩子 / 控制桥转 trace。在驱动落地前，每个切
 node scripts/gen-gpui-feature-inventory.mjs
 node scripts/gen-gpui-feature-inventory.mjs --check
 node scripts/gen-gpui-feature-inventory.mjs --file src/layouts/WorkbenchSidebar.vue
+node scripts/gen-gpui-feature-inventory.mjs --tauri-root <Tauri源码目录>
 # 脚本测试（含台账解析与影子比对）
 pnpm test:scripts
 # 影子验收

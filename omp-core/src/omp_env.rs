@@ -845,7 +845,167 @@ static VERSION_PROBE_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<(String,
 
 /// 带 60 秒缓存的版本探测（成功与失败都缓存，避免退出路径反复超时等待）。
 pub fn version_probe_cached() -> String {
-    probe_with_cache(&VERSION_PROBE_CACHE, Instant::now(), version_probe_sync)
+    let before = VERSION_PROBE_CACHE.lock().ok().and_then(|guard| guard.clone());
+    let value = probe_with_cache(&VERSION_PROBE_CACHE, Instant::now(), version_probe_sync);
+    let probed_now = match &before {
+        None => true,
+        Some((cached, at)) => cached != &value || at.elapsed() >= VERSION_PROBE_CACHE_TTL,
+    };
+    if probed_now {
+        if let Some(host) = crate::host::try_host() {
+            write_version_disk_cache(host.dirs(), &value);
+        }
+    }
+    value
+}
+
+/* ---------- 版本探测的落盘缓存（冷启动快路径） ---------- */
+
+/// `omp --version` 子进程在本机要 ~1s；落盘缓存让窗口先出来，不必等它。
+const VERSION_DISK_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VersionDiskCache {
+    version: String,
+    probed_at_ms: u64,
+}
+
+fn version_disk_cache_path(dirs: &crate::host::AppDirs) -> std::path::PathBuf {
+    dirs.data_dir().join("omp-version-cache.json")
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 读落盘缓存：过期、损坏或上次探测失败都返回 None（调用方退回同步探测）。
+pub fn read_version_disk_cache(dirs: &crate::host::AppDirs) -> Option<String> {
+    let text = std::fs::read_to_string(version_disk_cache_path(dirs)).ok()?;
+    let cache: VersionDiskCache = serde_json::from_str(&text).ok()?;
+    if unix_ms().saturating_sub(cache.probed_at_ms) > VERSION_DISK_CACHE_TTL.as_millis() as u64 {
+        return None;
+    }
+    if cache.version.trim().is_empty() || cache.version.starts_with("探测失败") {
+        return None;
+    }
+    Some(cache.version)
+}
+
+/// 写回落盘缓存；失败或探测失败不落盘（下次冷启动退回同步探测）。
+pub fn write_version_disk_cache(dirs: &crate::host::AppDirs, version: &str) {
+    if version.trim().is_empty() || version.starts_with("探测失败") {
+        return;
+    }
+    let cache = VersionDiskCache {
+        version: version.to_string(),
+        probed_at_ms: unix_ms(),
+    };
+    let Ok(text) = serde_json::to_string(&cache) else {
+        return;
+    };
+    let path = version_disk_cache_path(dirs);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, text);
+}
+
+/// 冷启动快路径：内存缓存 → 落盘缓存 → 都没有才同步探测并写回落盘缓存。
+pub fn version_probe_cached_fast(dirs: &crate::host::AppDirs) -> String {
+    if let Ok(guard) = VERSION_PROBE_CACHE.lock() {
+        if let Some((value, at)) = guard.as_ref() {
+            if at.elapsed() < VERSION_PROBE_CACHE_TTL {
+                return value.clone();
+            }
+        }
+    }
+    if let Some(cached) = read_version_disk_cache(dirs) {
+        return cached;
+    }
+    let probed = version_probe_cached();
+    write_version_disk_cache(dirs, &probed);
+    probed
+}
+
+/* ---------- 版本支持判定 ---------- */
+
+/// 编译期内嵌的推荐 omp 版本（`omp-recommended.json` 的 `recommendedOmpVersion`）。
+pub fn recommended_version() -> Option<String> {
+    recommended_field("recommendedOmpVersion")
+}
+
+/// 编译期内嵌的最低受支持 omp 版本（`omp-recommended.json` 的 `minimumOmpVersion`）。
+pub fn minimum_version() -> Option<String> {
+    recommended_field("minimumOmpVersion")
+}
+
+fn recommended_field(key: &str) -> Option<String> {
+    let raw = include_str!("../../omp-recommended.json");
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析版本号：容忍 `omp/19.8.11（退出码 Some(0)）`、`omp/19.3.0`、`v19.3.0-beta.1` 等形态。
+pub fn version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim();
+    let start = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let core = trimmed[start..]
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OmpVersionSupport {
+    /// 不低于推荐版本。
+    Current,
+    /// 高于最低要求但低于推荐版本。
+    UpdateAvailable,
+    /// 低于最低要求。
+    TooOld,
+    /// 探测失败或无法解析。
+    Unknown,
+}
+
+fn classify_version_against(
+    actual: (u64, u64, u64),
+    recommended: Option<(u64, u64, u64)>,
+    minimum: Option<(u64, u64, u64)>,
+) -> OmpVersionSupport {
+    if let Some(minimum) = minimum {
+        if actual < minimum {
+            return OmpVersionSupport::TooOld;
+        }
+    }
+    match recommended {
+        Some(recommended) if actual < recommended => OmpVersionSupport::UpdateAvailable,
+        Some(_) => OmpVersionSupport::Current,
+        None => OmpVersionSupport::Unknown,
+    }
+}
+
+/// 按内嵌的推荐/最低版本判定一次探测输出（`version_probe_sync` 的返回形态）。
+pub fn classify_version(probe: &str) -> OmpVersionSupport {
+    let Some(actual) = version_tuple(probe) else {
+        return OmpVersionSupport::Unknown;
+    };
+    classify_version_against(
+        actual,
+        recommended_version().as_deref().and_then(version_tuple),
+        minimum_version().as_deref().and_then(version_tuple),
+    )
 }
 
 /* ---------- 静默更新 ---------- */
@@ -2650,11 +2810,21 @@ pub async fn omp_gc_preview(flags: Vec<String>) -> Result<OmpGcResult, String> {
         .unwrap_or_else(|err| Err(format!("清理预览任务异常：{err}")))
 }
 
+/// 同步预览，供没有 tokio runtime 的调用方（如 GPUI 后台线程）使用。
+pub fn omp_gc_preview_sync(flags: Vec<String>) -> Result<OmpGcResult, String> {
+    run_gc(false, &flags)
+}
+
 /// 真正执行清理（`omp gc --apply`，不可逆：会归档/压缩/回收）。
 pub async fn omp_gc_apply(flags: Vec<String>) -> Result<OmpGcResult, String> {
     tokio::task::spawn_blocking(move || run_gc(true, &flags))
         .await
         .unwrap_or_else(|err| Err(format!("清理任务异常：{err}")))
+}
+
+/// 同步执行，供没有 tokio runtime 的调用方使用；调用前必须完成用户二次确认。
+pub fn omp_gc_apply_sync(flags: Vec<String>) -> Result<OmpGcResult, String> {
+    run_gc(true, &flags)
 }
 
 /* ---------- omp commit：让引擎生成提交信息（只预览，绝不自动提交） ---------- */
@@ -2752,6 +2922,295 @@ pub async fn omp_commit_generate(
     tokio::task::spawn_blocking(move || run_commit_generate(cwd, model))
         .await
         .unwrap_or_else(|err| Err(format!("生成提交信息任务异常：{err}")))
+}
+
+/* ---------- 安装引导辅助 / 最新版本查询 / omp 自动更新开关 ---------- */
+
+/// 官方文档与安装脚本地址（安装引导的文档链接与手动命令共用）。
+pub const OMP_DOC_URL: &str = "https://omp.sh";
+/// 官方 PowerShell 安装命令。
+pub const OMP_OFFICIAL_INSTALL_COMMAND: &str = "irm https://omp.sh/install.ps1 | iex";
+/// npm 最新版本查询的超时：版本检查是交互触发的轻量请求，不能久等。
+const LATEST_VERSION_TIMEOUT: Duration = Duration::from_secs(8);
+const OMP_NPM_PACKAGE: &str = "@oh-my-pi/pi-coding-agent";
+const OMP_GITHUB_LATEST_URL: &str =
+    "https://api.github.com/repos/can1357/oh-my-pi/releases/latest";
+
+/// 定位 omp 可执行文件（Windows：where + 已知安装目录兜底）。
+pub fn resolve_omp_executable() -> Option<String> {
+    locate_omp()
+}
+
+/// 安装引导里展示的手动安装命令（按渠道与平台选择，未知渠道回落官方脚本）。
+pub fn manual_install_command(channel: &str, platform: &str) -> String {
+    match channel.trim() {
+        "bun" => "bun install -g @oh-my-pi/pi-coding-agent".to_string(),
+        "npm" => "npm install -g @oh-my-pi/pi-coding-agent".to_string(),
+        "brew" if platform != "windows" => "brew install can1357/tap/omp".to_string(),
+        "nix" if platform != "windows" => "nix profile install github:can1357/oh-my-pi".to_string(),
+        "mise" if platform != "windows" => "mise use -g github:can1357/oh-my-pi".to_string(),
+        _ if platform == "windows" => OMP_OFFICIAL_INSTALL_COMMAND.to_string(),
+        _ => "curl -fsSL https://omp.sh/install | sh".to_string(),
+    }
+}
+
+/// 更新失败时的回退手动更新命令。
+pub fn manual_update_command(channel: &str) -> String {
+    match channel.trim() {
+        "bun" => "bun update -g @oh-my-pi/pi-coding-agent".to_string(),
+        "npm" => "npm install -g @oh-my-pi/pi-coding-agent@latest".to_string(),
+        "brew" => "brew update && brew upgrade omp".to_string(),
+        "nix" => "nix profile upgrade omp".to_string(),
+        "mise" => "mise use -g github:can1357/oh-my-pi@latest".to_string(),
+        _ => "omp update".to_string(),
+    }
+}
+
+/// 安装引导的诊断文案：优先解释「已安装但起不来」的运行时原因，其次安装错误。
+pub fn diagnose_install_failure(status: &OmpInstallStatus) -> String {
+    if !status.runtime_error.trim().is_empty() {
+        return diagnose_runtime_error(&status.runtime_error);
+    }
+    if !status.error.trim().is_empty() {
+        return status.error.trim().to_string();
+    }
+    "未知原因，可执行手动命令查看输出。".to_string()
+}
+
+/// 把底层运行时错误翻成人话；无法识别时原样保留。
+pub fn diagnose_runtime_error(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return "未知原因，可执行手动命令查看输出。".to_string();
+    }
+    if let Some((required, found)) = parse_bun_gate(raw) {
+        return format!(
+            "omp 需要的 Bun 运行时至少为 {required}，本机检测到 {found}。请升级 Bun 或改用手动命令修复。"
+        );
+    }
+    raw.to_string()
+}
+
+/// 识别 omp 的 Bun 版本门槛报错：`Bun runtime must be >= 1.3.0 ... found v1.2.0`。
+fn parse_bun_gate(raw: &str) -> Option<(String, String)> {
+    const MARKER: &str = "Bun runtime must be >=";
+    let start = raw.find(MARKER)? + MARKER.len();
+    let take_token = |text: &str| -> Option<String> {
+        let token: String = text
+            .trim_start()
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+            .collect();
+        let token = token.trim_start_matches(['v', 'V']).to_string();
+        (!token.is_empty()).then_some(token)
+    };
+    let required = take_token(&raw[start..])?;
+    let found_index = raw[start..].find("found")? + start + "found".len();
+    let found = take_token(&raw[found_index..])?;
+    Some((required, found))
+}
+
+/// 截取输出的最后 `max_lines` 行（失败现场展示用）。
+pub fn output_tail(output: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n").trim().to_string()
+}
+
+/// 渠道对齐后的 omp 最新版本。
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OmpLatestVersion {
+    /// 当前安装渠道应当升级到的版本（已与平台原生包对齐）。
+    pub version: String,
+    /// 上游 GitHub 最新版本（用于解释渠道滞后）。
+    pub upstream: Option<String>,
+    /// 版本来源：`github` 或 `npm:<registry>`。
+    pub source: String,
+}
+
+fn http_get_text(url: &str, timeout: Duration) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|error| format!("初始化 HTTP 客户端失败：{error}"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("创建异步运行时失败：{error}"))?;
+    let response = runtime
+        .block_on(async { client.get(url).send().await })
+        .map_err(|error| format!("请求 {url} 失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("请求 {url} 失败：HTTP {}", response.status().as_u16()));
+    }
+    runtime
+        .block_on(response.text())
+        .map_err(|error| format!("读取 {url} 响应失败：{error}"))
+}
+
+fn github_latest_omp_version() -> Result<String, String> {
+    let text = http_get_text(OMP_GITHUB_LATEST_URL, LATEST_VERSION_TIMEOUT)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("解析 GitHub 发布信息失败：{error}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|tag| tag.as_str())
+        .ok_or_else(|| "GitHub 发布信息缺少 tag_name".to_string())?;
+    let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        return Err("GitHub 发布信息版本号为空".to_string());
+    }
+    Ok(version)
+}
+
+fn npm_latest_version(registry: &str, package: &str) -> Result<String, String> {
+    let url = format!("{}/{}/latest", registry.trim_end_matches('/'), package);
+    let text = http_get_text(&url, LATEST_VERSION_TIMEOUT)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("解析 npm 版本信息失败：{error}"))?;
+    let version = value
+        .get("version")
+        .and_then(|version| version.as_str())
+        .map(|version| version.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| format!("npm 包 {package} 缺少 version 字段"))?;
+    Ok(version)
+}
+
+fn npm_platform(platform: &str) -> &str {
+    match platform {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    }
+}
+
+fn npm_arch(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn version_parts(text: &str) -> Option<Vec<u64>> {
+    let core = text.trim().trim_start_matches(['v', 'V']);
+    let core = core.split(['-', '+']).next().unwrap_or_default();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for segment in core.split('.') {
+        let digits: String = segment.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        parts.push(digits.parse().ok()?);
+    }
+    Some(parts)
+}
+
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_parts = version_parts(left).unwrap_or_default();
+    let right_parts = version_parts(right).unwrap_or_default();
+    let len = left_parts.len().max(right_parts.len());
+    for index in 0..len {
+        let a = left_parts.get(index).copied().unwrap_or(0);
+        let b = right_parts.get(index).copied().unwrap_or(0);
+        if a != b {
+            return a.cmp(&b);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// 主包与平台原生包版本对齐：取所有可用版本中的最低者（原生包滞后时不要把
+/// 主包版本推给用户，否则装出来的 omp 起不来）。
+pub fn pick_aligned_latest(main: Option<&str>, natives: &[Option<&str>]) -> Option<String> {
+    let mut aligned = main?.trim().trim_start_matches(['v', 'V']).to_string();
+    if version_parts(&aligned).is_none() {
+        return None;
+    }
+    for native in natives.iter().flatten() {
+        let candidate = native.trim().trim_start_matches(['v', 'V']);
+        if version_parts(candidate).is_none() {
+            continue;
+        }
+        if compare_versions(candidate, &aligned) == std::cmp::Ordering::Less {
+            aligned = candidate.to_string();
+        }
+    }
+    Some(aligned)
+}
+
+/// 同步查询 omp 最新版本：npm/bun 等渠道看用户实际使用的 npm registry 并做原生包
+/// 对齐；script 渠道看 GitHub 最新发布。
+pub fn latest_omp_version_sync(
+    channel: &str,
+    npm_registry: Option<&str>,
+    platform: &str,
+    arch: &str,
+) -> Result<OmpLatestVersion, String> {
+    let channel = channel.trim();
+    let upstream = github_latest_omp_version().ok();
+    if matches!(channel, "" | "unknown" | "script") {
+        let version = upstream
+            .clone()
+            .ok_or_else(|| "获取 omp 最新版本失败：无法访问 GitHub 发布接口".to_string())?;
+        return Ok(OmpLatestVersion {
+            version: version.clone(),
+            upstream: Some(version),
+            source: "github".to_string(),
+        });
+    }
+    let registry = npm_registry
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(NPM_OFFICIAL_REGISTRY)
+        .trim_end_matches('/')
+        .to_string();
+    let main = npm_latest_version(&registry, OMP_NPM_PACKAGE)
+        .map_err(|error| format!("获取 omp 最新版本失败：{error}"))?;
+    let natives_package = format!(
+        "@oh-my-pi/pi-natives-{}-{}",
+        npm_platform(platform),
+        npm_arch(arch)
+    );
+    let natives = npm_latest_version(&registry, &natives_package).ok();
+    let version = pick_aligned_latest(Some(&main), &[natives.as_deref()]).unwrap_or(main);
+    Ok(OmpLatestVersion {
+        version,
+        upstream,
+        source: format!("npm:{registry}"),
+    })
+}
+
+/// 后台查询 omp 最新版本（线程池执行，避免阻塞 UI）。
+pub async fn latest_omp_version(
+    channel: String,
+    npm_registry: Option<String>,
+    platform: String,
+    arch: String,
+) -> Result<OmpLatestVersion, String> {
+    tokio::task::spawn_blocking(move || {
+        latest_omp_version_sync(&channel, npm_registry.as_deref(), &platform, &arch)
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("版本查询任务异常：{error}")))
+}
+
+/// 读取 omp 配置里的自动更新开关（`update.auto`，缺失按关闭处理）。
+pub fn omp_auto_update_enabled(dirs: &crate::host::AppDirs) -> Result<bool, String> {
+    let snapshot = crate::omp_config::read_config(dirs, None)?;
+    Ok(snapshot.update_auto.unwrap_or(false))
+}
+
+/// 写回 omp 自动更新开关，返回落盘后的实际值。
+pub fn set_omp_auto_update(dirs: &crate::host::AppDirs, enabled: bool) -> Result<bool, String> {
+    let patch = crate::omp_config::update_auto_patch(Some(enabled));
+    let snapshot = crate::omp_config::save_config_patch(dirs, None, &patch)?;
+    Ok(snapshot.update_auto.unwrap_or(enabled))
 }
 
 #[cfg(test)]
@@ -3638,6 +4097,55 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
+    #[test]
+    fn version_tuple_parses_probe_and_suffix_forms() {
+        assert_eq!(version_tuple("omp/19.3.0"), Some((19, 3, 0)));
+        assert_eq!(version_tuple("v18.14.1-beta.2"), Some((18, 14, 1)));
+        assert_eq!(
+            version_tuple("omp/19.8.11（退出码 Some(0)）"),
+            Some((19, 8, 11))
+        );
+        assert_eq!(version_tuple("探测失败：os error 2"), None);
+        assert!(version_tuple("18.14.0") < version_tuple("18.14.1"));
+    }
+
+    #[test]
+    fn classify_version_orders_against_recommended_and_minimum() {
+        let recommended = Some((19, 8, 0));
+        let minimum = Some((18, 12, 0));
+        assert_eq!(
+            classify_version_against((19, 8, 11), recommended, minimum),
+            OmpVersionSupport::Current
+        );
+        assert_eq!(
+            classify_version_against((19, 7, 9), recommended, minimum),
+            OmpVersionSupport::UpdateAvailable
+        );
+        assert_eq!(
+            classify_version_against((18, 12, 0), recommended, minimum),
+            OmpVersionSupport::UpdateAvailable
+        );
+        assert_eq!(
+            classify_version_against((18, 11, 9), recommended, minimum),
+            OmpVersionSupport::TooOld
+        );
+        assert_eq!(
+            classify_version_against((19, 8, 0), None, minimum),
+            OmpVersionSupport::Unknown
+        );
+    }
+
+    #[test]
+    fn embedded_version_bounds_are_present() {
+        assert!(recommended_version().is_some());
+        assert!(minimum_version().is_some());
+        assert_ne!(
+            classify_version("omp/19.8.11"),
+            OmpVersionSupport::Unknown
+        );
+        assert_eq!(classify_version("探测失败：boom"), OmpVersionSupport::Unknown);
+    }
+
     /* ---------- omp gc 的 argv 白名单 ---------- */
 
     #[test]
@@ -4065,5 +4573,149 @@ mod tests {
         );
         // 本机 omp 装好的情况下NotFound也不该给提示（没有损坏现场）
         assert!(spawn_enoent_hint(&std::io::Error::from(std::io::ErrorKind::NotFound)).is_empty());
+    }
+
+    #[test]
+    fn manual_commands_follow_channel_and_platform() {
+        assert_eq!(
+            manual_install_command("unknown", "windows"),
+            "irm https://omp.sh/install.ps1 | iex"
+        );
+        assert_eq!(
+            manual_install_command("unknown", "linux"),
+            "curl -fsSL https://omp.sh/install | sh"
+        );
+        assert_eq!(
+            manual_install_command("bun", "windows"),
+            "bun install -g @oh-my-pi/pi-coding-agent"
+        );
+        assert_eq!(
+            manual_install_command("npm", "macos"),
+            "npm install -g @oh-my-pi/pi-coding-agent"
+        );
+        assert_eq!(
+            manual_install_command("brew", "windows"),
+            "irm https://omp.sh/install.ps1 | iex",
+            "Windows 不支持 brew，回落官方安装脚本"
+        );
+        assert_eq!(manual_update_command("script"), "omp update");
+        assert_eq!(
+            manual_update_command("npm"),
+            "npm install -g @oh-my-pi/pi-coding-agent@latest"
+        );
+    }
+
+    #[test]
+    fn diagnosis_translates_bun_gate_failure() {
+        let raw = "Bun runtime must be >= 1.3.0 to run omp (found v1.2.0)";
+        let text = diagnose_runtime_error(raw);
+        assert!(text.contains("至少为 1.3.0"), "{text}");
+        assert!(text.contains("1.2.0"), "{text}");
+        assert_eq!(
+            diagnose_runtime_error(""),
+            "未知原因，可执行手动命令查看输出。"
+        );
+        assert_eq!(
+            diagnose_runtime_error("permission denied"),
+            "permission denied"
+        );
+        let status = OmpInstallStatus {
+            runtime_error: raw.to_string(),
+            error: "ignored when runtime error exists".to_string(),
+            ..not_installed(
+                String::new(),
+                arch_key(),
+                NPM_OFFICIAL_REGISTRY.to_string(),
+                String::new(),
+            )
+        };
+        assert!(diagnose_install_failure(&status).contains("1.3.0"));
+        let status = OmpInstallStatus {
+            error: "未找到 omp 可执行文件".to_string(),
+            ..not_installed(
+                String::new(),
+                arch_key(),
+                NPM_OFFICIAL_REGISTRY.to_string(),
+                String::new(),
+            )
+        };
+        assert_eq!(diagnose_install_failure(&status), "未找到 omp 可执行文件");
+    }
+
+    #[test]
+    fn output_tail_keeps_last_lines_only() {
+        let text = "line1\nline2\nline3\nline4";
+        assert_eq!(output_tail(text, 2), "line3\nline4");
+        assert_eq!(output_tail(text, 10), text);
+        assert_eq!(output_tail("", 3), "");
+    }
+
+    #[test]
+    fn aligned_latest_picks_lowest_of_main_and_natives() {
+        assert_eq!(
+            pick_aligned_latest(Some("19.8.14"), &[Some("19.8.12")]).as_deref(),
+            Some("19.8.12")
+        );
+        assert_eq!(
+            pick_aligned_latest(Some("19.8.12"), &[Some("19.8.14")]).as_deref(),
+            Some("19.8.12")
+        );
+        assert_eq!(
+            pick_aligned_latest(Some("v19.8.14"), &[None]).as_deref(),
+            Some("19.8.14")
+        );
+        assert_eq!(pick_aligned_latest(None, &[Some("19.8.14")]), None);
+        assert_eq!(
+            pick_aligned_latest(Some("19.8.14"), &[Some("garbage")]).as_deref(),
+            Some("19.8.14")
+        );
+    }
+
+    #[test]
+    fn npm_platform_and_arch_map_to_native_suffix() {
+        assert_eq!(npm_platform("windows"), "win32");
+        assert_eq!(npm_platform("macos"), "darwin");
+        assert_eq!(npm_platform("linux"), "linux");
+        assert_eq!(npm_arch("x86_64"), "x64");
+        assert_eq!(npm_arch("aarch64"), "arm64");
+    }
+
+    #[test]
+    fn auto_update_setting_round_trips_and_defaults_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = crate::host::AppDirs::new(
+            "test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().join("home")),
+        );
+        assert!(crate::app_state::initialize(&dirs));
+        assert_eq!(omp_auto_update_enabled(&dirs).unwrap(), false);
+        assert_eq!(set_omp_auto_update(&dirs, true).unwrap(), true);
+        assert_eq!(omp_auto_update_enabled(&dirs).unwrap(), true);
+        assert_eq!(set_omp_auto_update(&dirs, false).unwrap(), false);
+        assert_eq!(omp_auto_update_enabled(&dirs).unwrap(), false);
+        crate::app_state::reset_writer_for_tests(&dirs);
+    }
+
+    #[test]
+    fn version_disk_cache_round_trips_and_rejects_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = crate::host::AppDirs::new(
+            "test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().join("home")),
+        );
+        assert!(read_version_disk_cache(&dirs).is_none());
+        write_version_disk_cache(&dirs, "探测失败：timeout");
+        assert!(read_version_disk_cache(&dirs).is_none(), "探测失败不落盘");
+        write_version_disk_cache(&dirs, "omp/19.8.11（退出码 Some(0)）");
+        assert_eq!(
+            read_version_disk_cache(&dirs).as_deref(),
+            Some("omp/19.8.11（退出码 Some(0)）")
+        );
     }
 }

@@ -114,8 +114,52 @@ fn remove_lock_if_owned(path: &Path) -> bool {
     read_lock_pid(path) == Some(std::process::id()) && fs::remove_file(path).is_ok()
 }
 
-pub fn state_dir(dirs: &AppDirs) -> Result<PathBuf, String> {
+fn legacy_state_dir(dirs: &AppDirs) -> Result<PathBuf, String> {
     Ok(dirs.omp_dir()?.join(".ompdesktop/state"))
+}
+
+/// 每个应用标识使用独立状态目录，避免多版本共用同一把 `writer.lock`。
+pub fn state_dir(dirs: &AppDirs) -> Result<PathBuf, String> {
+    Ok(legacy_state_dir(dirs)?.join(dirs.identifier()))
+}
+
+/// 首次进入新状态目录时复制旧共享目录的状态文件；只补缺失文件，不覆盖已有文件，
+/// 不复制 `writer.lock` 与子目录。
+fn migrate_legacy_state(dirs: &AppDirs, target: &Path) {
+    let Ok(legacy) = legacy_state_dir(dirs) else {
+        return;
+    };
+    if legacy == target {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&legacy) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        if name == "writer.lock" {
+            continue;
+        }
+        let dest = target.join(name);
+        if dest.exists() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if let Err(error) = crate::file_storage::atomic_write(&dest, &bytes) {
+            log::warn!("迁移旧状态文件失败 {}: {error}", dest.display());
+        }
+    }
 }
 
 /// Acquire the same `state/writer.lock` protocol used by Tauri; false means read-only.
@@ -158,6 +202,9 @@ pub fn initialize(dirs: &AppDirs) -> bool {
             }
             Err(_) => break,
         }
+    }
+    if acquired {
+        migrate_legacy_state(dirs, &dir);
     }
     writer.read_only.store(!acquired, Ordering::SeqCst);
     acquired
@@ -404,8 +451,12 @@ pub(crate) fn merge_known(existing: &mut Value, incoming: Value) {
                         merge_archived_sessions(old, value);
                     }
                     Some(old) if key == "projects" => {
-                        clear_restored_projects(old, &value);
-                        merge_known(old, value);
+                        merge_projects(old, value);
+                    }
+                    Some(old) if is_replaced_map_key(&key) => {
+                        // 按 id / 路径记账的映射：删键本身就是用户操作（取消置顶、取消折叠、
+                        // 清名/清标注、移除项目），必须用新表整体替换，逐键合并会让已删条目复活。
+                        *old = value;
                     }
                     Some(old) => merge_known(old, value),
                     None => {
@@ -416,6 +467,60 @@ pub(crate) fn merge_known(existing: &mut Value, incoming: Value) {
         }
         (old, incoming) => *old = incoming,
     }
+}
+
+fn is_replaced_map_key(key: &str) -> bool {
+    matches!(
+        key,
+        "pinnedSessions"
+            | "pinnedProjects"
+            | "sessionLabels"
+            | "projectLabels"
+            | "sessionNames"
+            | "sessionPersonas"
+            | "collapsedGroups"
+            | "collapsedTags"
+            | "tagProjectOrder"
+            | "workspaceAliases"
+    )
+}
+
+const KNOWN_PROJECT_KEYS: &[&str] = &[
+    "path",
+    "type",
+    "typeChosen",
+    "name",
+    "lastBranch",
+    "archivedAt",
+    "tags",
+    "extraDirs",
+    "expertAgentNames",
+    "remote",
+];
+
+/// 项目登记表：新表决定哪些项目保留（移除登记 / 清空字段必须落盘），
+/// 命中旧条目的未知字段继续保留，供新旧版本互相兼容。
+fn merge_projects(existing: &mut Value, incoming: Value) {
+    let (Some(old_map), Some(new_map)) = (existing.as_object(), incoming.as_object()) else {
+        *existing = incoming;
+        return;
+    };
+    let mut merged = serde_json::Map::new();
+    for (path, new_meta) in new_map {
+        let mut meta = new_meta.clone();
+        if let (Some(old_meta), Some(new_obj)) = (
+            old_map.get(path).and_then(Value::as_object),
+            meta.as_object_mut(),
+        ) {
+            for (key, value) in old_meta {
+                if !KNOWN_PROJECT_KEYS.contains(&key.as_str()) && !new_obj.contains_key(key) {
+                    new_obj.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        merged.insert(path.clone(), meta);
+    }
+    *existing = Value::Object(merged);
 }
 
 /// The incoming list decides which entries remain (restore/delete/expire must persist);
@@ -447,21 +552,6 @@ fn merge_archived_sessions(existing: &mut Value, incoming: Value) {
     *old_items = merged;
 }
 
-/// `ProjectMeta.archived_at` is omitted when restored, so drop the stored key to let it clear.
-fn clear_restored_projects(existing: &mut Value, incoming: &Value) {
-    let (Some(existing), Some(incoming)) = (existing.as_object_mut(), incoming.as_object()) else {
-        return;
-    };
-    for (path, new_meta) in incoming {
-        if new_meta.get("archivedAt").is_some() {
-            continue;
-        }
-        if let Some(old_meta) = existing.get_mut(path).and_then(Value::as_object_mut) {
-            old_meta.remove("archivedAt");
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) fn reset_writer_for_tests(dirs: &AppDirs) {
     release_writer(dirs);
@@ -491,6 +581,80 @@ mod tests {
         let (temp, dirs) = dirs();
         assert!(initialize(&dirs));
         (temp, dirs)
+    }
+
+    #[test]
+    fn different_identifiers_share_home_without_lock_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let first = AppDirs::new(
+            "app-a",
+            home.join("data"),
+            home.join("config"),
+            home.join("local"),
+            Some(home.clone()),
+        );
+        let second = AppDirs::new(
+            "app-b",
+            home.join("data"),
+            home.join("config"),
+            home.join("local"),
+            Some(home),
+        );
+        assert!(initialize(&first));
+        assert!(initialize(&second));
+        assert!(!is_read_only(&first));
+        assert!(!is_read_only(&second));
+        assert_ne!(state_dir(&first).unwrap(), state_dir(&second).unwrap());
+        release_writer(&first);
+        assert!(!state_dir(&first).unwrap().join("writer.lock").exists());
+        assert!(state_dir(&second).unwrap().join("writer.lock").exists());
+        release_writer(&second);
+    }
+
+    #[test]
+    fn legacy_state_is_copied_once_into_identifier_dir() {
+        let (_temp, dirs) = dirs();
+        let legacy = legacy_state_dir(&dirs).unwrap();
+        fs::create_dir_all(legacy.join("legacy-backup")).unwrap();
+        fs::write(
+            legacy.join("projects.json"),
+            r#"{"schemaVersion":1,"data":{"projects":{}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy.join("writer.lock"),
+            r#"{"pid":4294967295,"startedAt":1}"#,
+        )
+        .unwrap();
+        fs::write(legacy.join("legacy-backup/projects.json"), "{}").unwrap();
+
+        assert!(initialize(&dirs));
+        let state = state_dir(&dirs).unwrap();
+        assert_eq!(
+            fs::read_to_string(state.join("projects.json")).unwrap(),
+            r#"{"schemaVersion":1,"data":{"projects":{}}}"#
+        );
+        assert!(!state.join("legacy-backup").exists());
+        assert!(legacy.join("writer.lock").exists());
+        assert_eq!(
+            read_lock_pid(&state.join("writer.lock")),
+            Some(std::process::id())
+        );
+
+        // 旧目录后续变化不得覆盖新目录已有文件。
+        fs::write(
+            legacy.join("projects.json"),
+            r#"{"schemaVersion":1,"data":{"changed":true}}"#,
+        )
+        .unwrap();
+        release_writer(&dirs);
+        assert!(initialize(&dirs));
+        assert_eq!(
+            fs::read_to_string(state.join("projects.json")).unwrap(),
+            r#"{"schemaVersion":1,"data":{"projects":{}}}"#
+        );
+        release_writer(&dirs);
     }
 
     #[test]

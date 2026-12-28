@@ -649,6 +649,519 @@ pub fn apply_rule(
     plan
 }
 
+/// 空回合每个 user 回合最多自动催促次数。
+pub const EMPTY_TURN_RESUME_LIMIT: u32 = 1;
+/// 桌面重试发出 `/retry` 后等待引擎真正起回合的上限。
+pub const TURN_START_TIMEOUT_MS: u64 = 10_000;
+/// 会话恢复：首次响应超时。
+pub const FIRST_RESPONSE_TIMEOUT_MS: u64 = 180_000;
+/// 会话恢复：回合停滞超时。
+pub const TURN_STALL_TIMEOUT_MS: u64 = 900_000;
+/// 会话恢复：等待中止生效的上限。
+pub const RECOVERY_ABORT_TIMEOUT_MS: u64 = 10_000;
+/// 会话恢复：检查间隔。
+pub const RECOVERY_CHECK_INTERVAL_MS: u64 = 15_000;
+/// 会话恢复：最多尝试次数。
+pub const MAX_RECOVERY_ATTEMPTS: u32 = 2;
+
+/// 桌面层是否接管引擎重试：开关开启且错误码在清单里时独占；远程/镜像会话不接管。
+pub fn desktop_owns_engine_retry(retry_enabled: bool, code: u16, codes: &[u16], remote: bool) -> bool {
+    retry_enabled && !remote && RetryPolicy::should_retry(code, codes)
+}
+
+pub fn engine_retry_waiting(attempt: u32, max_attempts: u32, seconds: u64) -> String {
+    let attempt = if attempt == 0 { "?".to_string() } else { attempt.to_string() };
+    let total = if max_attempts == 0 {
+        "?".to_string()
+    } else {
+        max_attempts.to_string()
+    };
+    format!("请求失败，{seconds} 秒后自动重试（第 {attempt}/{total} 次）")
+}
+
+/// 引擎 `auto_retry_end` 的三态文案：success 缺失报中性，false 时仅前缀匹配取消。
+pub fn engine_retry_end(success: Option<bool>, final_error: &str) -> Option<String> {
+    match success {
+        Some(true) => Some("引擎自动重试成功，本轮继续".into()),
+        Some(false) => {
+            let detail = final_error.trim();
+            if detail.to_lowercase().starts_with("retry canceled")
+                || detail.to_lowercase().starts_with("retry cancelled")
+            {
+                Some("已取消引擎的自动重试".into())
+            } else if detail.is_empty() {
+                Some("引擎自动重试失败，本轮已结束".into())
+            } else {
+                Some(format!("引擎自动重试失败：{detail}"))
+            }
+        }
+        None => Some("引擎自动重试结束".into()),
+    }
+}
+
+pub fn engine_compact_start(idle: bool) -> &'static str {
+    if idle {
+        "空闲冷恢复，引擎正在自动压缩上下文…"
+    } else {
+        "上下文接近上限，引擎正在自动压缩…"
+    }
+}
+
+/// 压缩结束帧：顺序 aborted → skipped（errorMessage 作说明）→ errorMessage 失败 → done。
+pub fn compact_end(prefixed: &str, aborted: bool, skipped: bool, error: &str) -> String {
+    let detail = error.trim();
+    if aborted {
+        format!("{prefixed}已中断")
+    } else if skipped {
+        if detail.is_empty() {
+            if prefixed.starts_with("引擎") {
+                "引擎检查后无需压缩".into()
+            } else {
+                "无需压缩".into()
+            }
+        } else if prefixed.starts_with("引擎") {
+            format!("引擎检查后无需压缩：{detail}")
+        } else {
+            format!("无需压缩：{detail}")
+        }
+    } else if !detail.is_empty() {
+        format!("{prefixed}失败：{detail}")
+    } else if prefixed.starts_with("引擎") {
+        "引擎上下文压缩完成".into()
+    } else {
+        "上下文压缩完成".into()
+    }
+}
+
+pub fn manual_compact_start(mode: Option<&str>) -> String {
+    match mode.map(str::trim).filter(|mode| !mode.is_empty()) {
+        Some(mode) => format!("正在压缩上下文（{mode}）…"),
+        None => "正在压缩上下文…".into(),
+    }
+}
+
+pub fn retry_fallback_applied_text(from: &str, to: &str, role: &str, reason: &str) -> Option<String> {
+    let to = to.trim();
+    if to.is_empty() {
+        return None;
+    }
+    let origin = if from.trim().is_empty() { to } else { from.trim() };
+    let role = role.trim();
+    let reason = reason.trim();
+    Some(if !role.is_empty() {
+        if !reason.is_empty() {
+            format!("模型降级：{origin} → {to}（{role}）· {reason}")
+        } else {
+            format!("模型降级：{origin} → {to}（{role}）")
+        }
+    } else {
+        format!("模型降级：{origin} → {to}")
+    })
+}
+
+pub fn retry_fallback_succeeded_text(model: &str) -> Option<String> {
+    let model = model.trim();
+    (!model.is_empty()).then(|| format!("降级模型已接管本轮：{model}"))
+}
+
+pub fn auto_retry_scheduled(attempt: u32, total: u32, seconds: u64, code: u16) -> String {
+    format!("请求失败（错误码 {code}），{seconds} 秒后自动重试（第 {attempt}/{total} 次）")
+}
+
+pub fn auto_retry_blocked(rule: &str, code: u16) -> String {
+    format!("命中不重试规则「{rule}」，本轮失败不再重试（HTTP {code}）")
+}
+
+pub fn auto_retry_exhausted(n: u32) -> String {
+    format!("自动重试已达上限（{n} 次），请稍后手动重试或检查模型服务")
+}
+
+pub fn auto_retry_failed(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "自动重试失败".into()
+    } else {
+        format!("自动重试失败：{detail}")
+    }
+}
+
+pub fn auto_retry_fallback_switched(from: &str, to: &str, n: u32) -> String {
+    format!("模型降级：{from} → {to}（备用模型第 {n} 个），重试次数重新从第 1 次计")
+}
+
+pub fn auto_retry_fallback_failed(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "自动重试失败".into()
+    } else {
+        format!("自动降级切换模型失败：{detail}")
+    }
+}
+
+pub fn auto_retry_fallback_exhausted(n: usize) -> String {
+    format!("自动降级已到偏好列表最后一个模型（已尝试 {n} 个模型）")
+}
+
+pub fn empty_turn_resume(n: u32, max: u32) -> String {
+    format!("本轮模型只输出了思考，没有正文和工具调用，已自动发送「继续」（{n}/{max}）。")
+}
+
+pub fn empty_turn_gave_up(n: u32) -> String {
+    format!("模型连续只输出思考、没有正文；已自动催促 {n} 次后停止。建议压缩上下文或换模型再试。")
+}
+
+pub fn auto_recovery_started(kind: &str, attempt: u32, max: u32) -> String {
+    format!("检测到回合{kind}，正在自动恢复（{attempt}/{max}）。")
+}
+
+pub fn auto_recovery_in_progress(attempt: u32) -> String {
+    format!("正在自动恢复会话（第 {attempt} 次）…")
+}
+
+pub fn auto_recovery_done_text() -> &'static str {
+    "会话已自动恢复，正在继续执行。"
+}
+
+pub fn auto_recovery_failed_text() -> &'static str {
+    "自动恢复失败，请手动重开会话后再继续。"
+}
+
+pub fn auto_switched(rule: &str, model: &str) -> String {
+    format!("自动切换「{rule}」→ {model}")
+}
+
+pub fn ttsr_triggered_text(rules: &[String]) -> String {
+    let names: Vec<&str> = rules
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        "流规则命中，引擎已中断并按规则重发".into()
+    } else {
+        format!("流规则命中并重发（{}）", names.join("、"))
+    }
+}
+
+pub fn config_warning_text(warnings: &[String]) -> Option<String> {
+    let texts: Vec<&str> = warnings
+        .iter()
+        .map(|item| item.trim())
+        .filter(|item| !item.is_empty())
+        .collect();
+    (!texts.is_empty()).then(|| format!("配置警告：{}", texts.join("；")))
+}
+
+pub fn advisor_yielded_text() -> &'static str {
+    "顾问模型审查完成（笔记见下方提示行）"
+}
+
+pub fn extension_error_text(message: &str) -> String {
+    let message = if message.trim().is_empty() {
+        "扩展执行出错"
+    } else {
+        message.trim()
+    };
+    format!("扩展错误：{message}")
+}
+
+fn frame_str<'a>(frame: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| frame.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn frame_list_text(frame: &serde_json::Value, keys: &[&str], fields: &[&str]) -> Vec<String> {
+    let raw = keys.iter().find_map(|key| frame.get(*key).and_then(serde_json::Value::as_array));
+    let mut out = Vec::new();
+    if let Some(items) = raw {
+        for item in items {
+            let text = if let Some(text) = item.as_str() {
+                Some(text.trim().to_string())
+            } else if item.is_object() {
+                frame_str(item, fields).map(str::to_string)
+            } else {
+                None
+            };
+            if let Some(text) = text.filter(|text| !text.is_empty()) {
+                if !out.contains(&text) {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    if let Some(fallback) = frame_str(frame, &["message", "text", "warning"]) {
+        if !out.iter().any(|text| text == fallback) {
+            out.insert(0, fallback.to_string());
+        }
+    }
+    out
+}
+
+/// 帧对应的系统行（kind, text）：引擎重试/压缩、降级切换、扩展错误、流规则与配置警告。
+/// 返回 None 的帧不改系统行（含桌面接管的引擎重试帧、todo_auto_clear、降级成功接管）。
+pub fn frame_system_line(
+    kind: &str,
+    frame: &serde_json::Value,
+    retry_takeover: bool,
+) -> Option<(&'static str, String)> {
+    match kind {
+        "auto_compaction_start" => {
+            let idle = frame_str(frame, &["reason"]) == Some("idle");
+            Some(("compact", engine_compact_start(idle).to_string()))
+        }
+        "auto_compaction_end" => {
+            let aborted = frame.get("aborted").and_then(serde_json::Value::as_bool) == Some(true);
+            let skipped = frame.get("skipped").and_then(serde_json::Value::as_bool) == Some(true);
+            let failure = frame_str(frame, &["errorMessage", "error"]).unwrap_or_default();
+            Some(("compact", compact_end("引擎自动压缩", aborted, skipped, failure)))
+        }
+        "manual_compaction_start" => {
+            Some(("compact", manual_compact_start(frame_str(frame, &["mode"]))))
+        }
+        "manual_compaction_end" => {
+            let aborted = frame.get("aborted").and_then(serde_json::Value::as_bool) == Some(true);
+            let skipped = frame.get("skipped").and_then(serde_json::Value::as_bool) == Some(true);
+            let failure = frame_str(frame, &["errorMessage", "error"]).unwrap_or_default();
+            Some(("compact", compact_end("上下文压缩", aborted, skipped, failure)))
+        }
+        "auto_retry_start" => {
+            if retry_takeover {
+                return None;
+            }
+            let attempt = frame.get("attempt").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+            let max = frame
+                .get("maxAttempts")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0) as u32;
+            let delay_ms = frame
+                .get("delayMs")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)
+                .max(0) as u64;
+            let seconds = ((delay_ms + 999) / 1000).max(1);
+            Some(("retry", engine_retry_waiting(attempt, max, seconds)))
+        }
+        "auto_retry_end" => {
+            if retry_takeover {
+                return None;
+            }
+            let success = frame.get("success").and_then(serde_json::Value::as_bool);
+            let detail = frame_str(frame, &["finalError", "error"]).unwrap_or_default();
+            engine_retry_end(success, detail).map(|text| ("retry", text))
+        }
+        "retry_fallback_applied" => retry_fallback_applied_text(
+            frame_str(frame, &["from"]).unwrap_or_default(),
+            frame_str(frame, &["to"]).unwrap_or_default(),
+            frame_str(frame, &["role"]).unwrap_or_default(),
+            frame_str(frame, &["reason"]).unwrap_or_default(),
+        )
+        .map(|text| ("fallback", text)),
+        "retry_fallback_succeeded" => {
+            retry_fallback_succeeded_text(frame_str(frame, &["model"]).unwrap_or_default())
+                .map(|text| ("fallback", text))
+        }
+        "extension_error" => {
+            let message = frame_str(frame, &["error", "message", "content"]).unwrap_or_default();
+            Some(("extension-error", extension_error_text(message)))
+        }
+        "ttsr_triggered" => {
+            let names = frame_list_text(frame, &["rules"], &["name", "id", "rule"]);
+            Some(("ttsr", ttsr_triggered_text(&names)))
+        }
+        "config_warnings_changed" => {
+            let warnings = frame_list_text(
+                frame,
+                &["warnings", "entries"],
+                &["message", "text", "warning", "key"],
+            );
+            config_warning_text(&warnings).map(|text| ("config-warning", text))
+        }
+        "advisor_yielded" => Some(("advisor", advisor_yielded_text().to_string())),
+        _ => None,
+    }
+}
+
+/// 上游 max_tokens 上限的报错解析（对齐 Tauri error-explain.ts）。
+pub fn parse_max_tokens_ceiling(detail: &str) -> Option<u64> {
+    let re = Regex::new(r"(?i)invalid\s+max_?tokens?\s+value[^[]*\[\s*(\d+)\s*,\s*(\d+)\s*\]").unwrap();
+    let caps = re.captures(detail)?;
+    let upper = caps.get(2)?.as_str().parse::<u64>().ok()?;
+    (upper > 0).then_some(upper)
+}
+
+/// 按首个 `/` 拆模型选择器为 (provider, modelId)；空串无候选。
+pub fn split_selector(selector: &str) -> Option<(String, String)> {
+    let text = selector.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.split_once('/') {
+        Some((provider, model)) => Some((provider.trim().to_string(), model.trim().to_string())),
+        None => Some((String::new(), text.to_string())),
+    }
+}
+
+/// 修复后的 max_tokens = max(1, floor(ceiling * 0.98))。
+pub fn repair_value_for(ceiling: u64) -> u64 {
+    if ceiling == 0 {
+        return 0;
+    }
+    ((ceiling as f64 * 0.98).floor() as u64).max(1)
+}
+
+/// 仅当上游给出上限且当前值超过上限时修复。
+pub fn should_repair_max_tokens(current: u64, ceiling: u64) -> bool {
+    ceiling > 0 && current > ceiling
+}
+
+fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn max_tokens_repaired_text(model: &str, value: u64) -> String {
+    format!(
+        "已把 {model} 的最大输出改为 {}（上游上限）。omp 只在启动时读取该配置，新开会话或重新打开本会话后生效。",
+        format_thousands(value)
+    )
+}
+
+pub fn max_tokens_repaired_toast(value: u64) -> String {
+    format!(
+        "已修正模型的最大输出为 {}，新开或重开会话后生效",
+        format_thousands(value)
+    )
+}
+
+pub fn retry_not_started_fallback_text() -> &'static str {
+    "重试请求已发出，但引擎没有启动回合；已改发一条「继续」"
+}
+
+pub fn model_switch_nothing_to_resume_text() -> &'static str {
+    "切换模型成功，但没有可继续的回合"
+}
+
+/// 参与「回合有进展」判定的帧类型（对齐 Tauri PROGRESS_FRAMES）。
+pub const PROGRESS_FRAMES: &[&str] = &[
+    "agent_start",
+    "message_start",
+    "message_update",
+    "message_end",
+    "tool_execution_start",
+    "tool_execution_update",
+    "tool_execution_end",
+    "turn_end",
+    "auto_compaction_start",
+    "auto_compaction_end",
+    "manual_compaction_start",
+    "manual_compaction_end",
+    "auto_retry_start",
+    "auto_retry_end",
+    "advisor_catchup_start",
+    "advisor_catchup_end",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnActivity {
+    pub generation: u64,
+    pub started_at: u64,
+    pub last_progress_at: u64,
+    pub responded: bool,
+    pub active: bool,
+}
+
+impl TurnActivity {
+    pub fn note_turn_start(&mut self, now: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        self.started_at = now;
+        self.last_progress_at = now;
+        self.responded = false;
+        self.active = true;
+    }
+
+    pub fn note_turn_progress(&mut self, kind: &str, now: u64) {
+        if !self.active || !PROGRESS_FRAMES.contains(&kind) {
+            return;
+        }
+        self.last_progress_at = now;
+        if kind != "agent_start" {
+            self.responded = true;
+        }
+    }
+
+    pub fn mark_inactive(&mut self) {
+        self.active = false;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnStallKind {
+    FirstResponse,
+    Streaming,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurnStallInput {
+    pub attempts: u32,
+    pub exited: bool,
+    pub streaming: bool,
+    pub awaiting_response: bool,
+    pub retrying: bool,
+    pub compacting: bool,
+    pub recent_aux_activity: bool,
+}
+
+/// 判定是否应自动恢复：未回应超 180s、有回应后停滞超 900s，且无阻断。
+pub fn diagnose_turn_stall(
+    activity: &TurnActivity,
+    input: TurnStallInput,
+    now: u64,
+) -> Option<TurnStallKind> {
+    if !activity.active
+        || input.attempts >= MAX_RECOVERY_ATTEMPTS
+        || input.exited
+        || (!input.streaming && !input.awaiting_response)
+        || input.retrying
+        || input.compacting
+        || input.recent_aux_activity
+    {
+        return None;
+    }
+    let anchor = if activity.responded {
+        activity.last_progress_at
+    } else {
+        activity.started_at
+    };
+    let waited = now.saturating_sub(anchor);
+    let timeout = if activity.responded {
+        TURN_STALL_TIMEOUT_MS
+    } else {
+        FIRST_RESPONSE_TIMEOUT_MS
+    };
+    if waited >= timeout {
+        Some(if activity.responded {
+            TurnStallKind::Streaming
+        } else {
+            TurnStallKind::FirstResponse
+        })
+    } else {
+        None
+    }
+}
+
+pub fn recovery_continue_prompt() -> &'static str {
+    "继续"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1003,6 +1516,222 @@ mod tests {
         });
         assert!(state.tick(999, false, &s).is_empty());
         assert!(state.pending_retry.is_none());
+    }
+
+    #[test]
+    fn 计时与恢复常量与_tauri_口径一致() {
+        assert_eq!(EMPTY_TURN_RESUME_LIMIT, 1);
+        assert_eq!(TURN_START_TIMEOUT_MS, 10_000);
+        assert_eq!(FIRST_RESPONSE_TIMEOUT_MS, 180_000);
+        assert_eq!(TURN_STALL_TIMEOUT_MS, 900_000);
+        assert_eq!(RECOVERY_ABORT_TIMEOUT_MS, 10_000);
+        assert_eq!(RECOVERY_CHECK_INTERVAL_MS, 15_000);
+        assert_eq!(MAX_RECOVERY_ATTEMPTS, 2);
+        assert_eq!(crate::mcp_pending::MCP_PENDING_POLL_MS, 1_000);
+    }
+
+    #[test]
+    fn 引擎重试文案覆盖等待成功取消失败与中性结束() {
+        assert_eq!(
+            engine_retry_waiting(1, 3, 1),
+            "请求失败，1 秒后自动重试（第 1/3 次）"
+        );
+        assert_eq!(
+            engine_retry_waiting(0, 0, 2),
+            "请求失败，2 秒后自动重试（第 ?/? 次）"
+        );
+        assert_eq!(
+            engine_retry_end(Some(true), "").as_deref(),
+            Some("引擎自动重试成功，本轮继续")
+        );
+        assert_eq!(
+            engine_retry_end(Some(false), "Retry cancelled by user").as_deref(),
+            Some("已取消引擎的自动重试")
+        );
+        assert_eq!(
+            engine_retry_end(Some(false), "upstream context canceled").as_deref(),
+            Some("引擎自动重试失败：upstream context canceled"),
+            "上游报错里的 canceled 不能误报成取消"
+        );
+        assert_eq!(
+            engine_retry_end(Some(false), "").as_deref(),
+            Some("引擎自动重试失败，本轮已结束")
+        );
+        assert_eq!(engine_retry_end(None, "").as_deref(), Some("引擎自动重试结束"));
+    }
+
+    #[test]
+    fn 引擎与手动压缩结束帧按中断跳过失败成功顺序回执() {
+        let start = serde_json::json!({"type":"auto_compaction_start","reason":"idle"});
+        assert_eq!(
+            frame_system_line("auto_compaction_start", &start, false),
+            Some(("compact", "空闲冷恢复，引擎正在自动压缩上下文…".to_string()))
+        );
+        let idle = serde_json::json!({"type":"auto_compaction_end","skipped":true,"errorMessage":"Nothing to compact"});
+        assert_eq!(
+            frame_system_line("auto_compaction_end", &idle, false).unwrap().1,
+            "引擎检查后无需压缩：Nothing to compact",
+            "skipped 优先于 errorMessage，不得报成失败"
+        );
+        let aborted = serde_json::json!({"type":"auto_compaction_end","aborted":true,"errorMessage":"x"});
+        assert_eq!(
+            frame_system_line("auto_compaction_end", &aborted, false).unwrap().1,
+            "引擎自动压缩已中断"
+        );
+        let failed = serde_json::json!({"type":"auto_compaction_end","errorMessage":"overflow"});
+        assert_eq!(
+            frame_system_line("auto_compaction_end", &failed, false).unwrap().1,
+            "引擎自动压缩失败：overflow"
+        );
+        let done = serde_json::json!({"type":"auto_compaction_end"});
+        assert_eq!(
+            frame_system_line("auto_compaction_end", &done, false).unwrap().1,
+            "引擎上下文压缩完成"
+        );
+        let manual_start = serde_json::json!({"type":"manual_compaction_start","mode":"summary"});
+        assert_eq!(
+            frame_system_line("manual_compaction_start", &manual_start, false).unwrap().1,
+            "正在压缩上下文（summary）…"
+        );
+        assert_eq!(
+            frame_system_line("manual_compaction_start", &serde_json::json!({"type":"manual_compaction_start"}), false).unwrap().1,
+            "正在压缩上下文…"
+        );
+        let manual_done = serde_json::json!({"type":"manual_compaction_end"});
+        assert_eq!(
+            frame_system_line("manual_compaction_end", &manual_done, false).unwrap().1,
+            "上下文压缩完成"
+        );
+        let manual_skip = serde_json::json!({"type":"manual_compaction_end","skipped":true,"errorMessage":"too small"});
+        assert_eq!(
+            frame_system_line("manual_compaction_end", &manual_skip, false).unwrap().1,
+            "无需压缩：too small"
+        );
+        let manual_abort = serde_json::json!({"type":"manual_compaction_end","aborted":true});
+        assert_eq!(
+            frame_system_line("manual_compaction_end", &manual_abort, false).unwrap().1,
+            "上下文压缩已中断"
+        );
+        let manual_fail = serde_json::json!({"type":"manual_compaction_end","errorMessage":"boom"});
+        assert_eq!(
+            frame_system_line("manual_compaction_end", &manual_fail, false).unwrap().1,
+            "上下文压缩失败：boom"
+        );
+    }
+
+    #[test]
+    fn 自动重试系统行在桌面接管时静音且其余按帧文案输出() {
+        let start = serde_json::json!({"type":"auto_retry_start","attempt":2,"maxAttempts":3,"delayMs":500});
+        assert_eq!(
+            frame_system_line("auto_retry_start", &start, false),
+            Some(("retry", "请求失败，1 秒后自动重试（第 2/3 次）".to_string()))
+        );
+        assert_eq!(frame_system_line("auto_retry_start", &start, true), None);
+        let end = serde_json::json!({"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"});
+        assert_eq!(
+            frame_system_line("auto_retry_end", &end, false).unwrap().1,
+            "已取消引擎的自动重试"
+        );
+        assert_eq!(frame_system_line("auto_retry_end", &end, true), None);
+        assert!(desktop_owns_engine_retry(true, 429, &[429], false));
+        assert!(!desktop_owns_engine_retry(true, 429, &[429], true), "远程会话不接管");
+        assert!(!desktop_owns_engine_retry(true, 500, &[429], false));
+        assert!(!desktop_owns_engine_retry(false, 429, &[429], false));
+    }
+
+    #[test]
+    fn 降级切换与自动切换文案对齐_tauri_键() {
+        let applied = serde_json::json!({"type":"retry_fallback_applied","from":"p/a","to":"p/b","role":"fallback","reason":"429"});
+        assert_eq!(
+            frame_system_line("retry_fallback_applied", &applied, false).unwrap().1,
+            "模型降级：p/a → p/b（fallback）· 429"
+        );
+        let plain = serde_json::json!({"type":"retry_fallback_applied","to":"p/b"});
+        assert_eq!(
+            frame_system_line("retry_fallback_applied", &plain, false).unwrap().1,
+            "模型降级：p/b → p/b"
+        );
+        let succeeded = serde_json::json!({"type":"retry_fallback_succeeded","model":"p/b"});
+        assert_eq!(
+            frame_system_line("retry_fallback_succeeded", &succeeded, false).unwrap().1,
+            "降级模型已接管本轮：p/b"
+        );
+        assert_eq!(
+            auto_retry_fallback_switched("p/a", "p/b", 1),
+            "模型降级：p/a → p/b（备用模型第 1 个），重试次数重新从第 1 次计"
+        );
+        assert_eq!(
+            auto_retry_fallback_failed("setModel failed"),
+            "自动降级切换模型失败：setModel failed"
+        );
+        assert_eq!(
+            auto_retry_fallback_failed(""),
+            "自动重试失败"
+        );
+        assert_eq!(
+            auto_retry_fallback_exhausted(3),
+            "自动降级已到偏好列表最后一个模型（已尝试 3 个模型）"
+        );
+        assert_eq!(auto_switched("夜间", "p/b"), "自动切换「夜间」→ p/b");
+    }
+
+    #[test]
+    fn 桌面续期提示覆盖计划拦截穷尽与空回合() {
+        assert_eq!(
+            auto_retry_scheduled(1, 3, 2, 429),
+            "请求失败（错误码 429），2 秒后自动重试（第 1/3 次）"
+        );
+        assert_eq!(
+            auto_retry_blocked("已达到 5 小时的使用上限", 429),
+            "命中不重试规则「已达到 5 小时的使用上限」，本轮失败不再重试（HTTP 429）"
+        );
+        assert_eq!(
+            auto_retry_exhausted(3),
+            "自动重试已达上限（3 次），请稍后手动重试或检查模型服务"
+        );
+        assert_eq!(auto_retry_failed("timeout"), "自动重试失败：timeout");
+        assert_eq!(auto_retry_failed(""), "自动重试失败");
+        assert_eq!(
+            empty_turn_resume(1, 1),
+            "本轮模型只输出了思考，没有正文和工具调用，已自动发送「继续」（1/1）。"
+        );
+        assert_eq!(
+            empty_turn_gave_up(1),
+            "模型连续只输出思考、没有正文；已自动催促 1 次后停止。建议压缩上下文或换模型再试。"
+        );
+        assert!(auto_recovery_started("长时间未开始回应", 1, 2).contains("（1/2）"));
+        assert_eq!(auto_recovery_in_progress(2), "正在自动恢复会话（第 2 次）…");
+    }
+
+    #[test]
+    fn 未处理帧映射到系统行含扩展错误与配置警告() {
+        let ext = serde_json::json!({"type":"extension_error","error":"boom"});
+        assert_eq!(
+            frame_system_line("extension_error", &ext, false),
+            Some(("extension-error", "扩展错误：boom".to_string()))
+        );
+        let ext_empty = serde_json::json!({"type":"extension_error"});
+        assert_eq!(frame_system_line("extension_error", &ext_empty, false).unwrap().1, "扩展错误：扩展执行出错");
+        let ttsr = serde_json::json!({"type":"ttsr_triggered","rules":[{"name":"no-secret"},"no-emoji"]});
+        assert_eq!(
+            frame_system_line("ttsr_triggered", &ttsr, false).unwrap().1,
+            "流规则命中并重发（no-secret、no-emoji）"
+        );
+        assert_eq!(
+            frame_system_line("ttsr_triggered", &serde_json::json!({"type":"ttsr_triggered"}), false).unwrap().1,
+            "流规则命中，引擎已中断并按规则重发"
+        );
+        let warnings = serde_json::json!({"type":"config_warnings_changed","warnings":[{"message":"bad key"},"missing provider"]});
+        assert_eq!(
+            frame_system_line("config_warnings_changed", &warnings, false).unwrap().1,
+            "配置警告：bad key；missing provider"
+        );
+        assert_eq!(frame_system_line("config_warnings_changed", &serde_json::json!({"type":"config_warnings_changed","warnings":[]}), false), None);
+        assert_eq!(
+            frame_system_line("advisor_yielded", &serde_json::json!({"type":"advisor_yielded"}), false).unwrap().1,
+            "顾问模型审查完成（笔记见下方提示行）"
+        );
+        assert_eq!(frame_system_line("todo_auto_clear", &serde_json::json!({"type":"todo_auto_clear"}), false), None);
     }
 
     #[test]

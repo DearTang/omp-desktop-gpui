@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::file_storage::atomic_write_credential;
 use crate::omp_bin::{decode_child_output, kill_process_tree};
+use crate::omp_env::{recommended_version, version_tuple};
 use serde::{Deserialize, Serialize};
 
 const SSH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -452,29 +453,6 @@ pub fn output_error(output: &Output) -> String {
     line.to_string()
 }
 
-/// 建议版本在编译期内嵌；改仓库根的 omp-recommended.json 后重新构建即生效。
-pub fn recommended_version() -> Option<String> {
-    let raw = include_str!("../../omp-recommended.json");
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    value
-        .get("recommendedOmpVersion")
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-}
-
-fn version_tuple(raw: &str) -> Option<(u64, u64, u64)> {
-    let value = raw
-        .trim()
-        .trim_start_matches("omp/")
-        .trim_start_matches('v');
-    let core = value.split('-').next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
-    Some((major, minor, patch))
-}
-
 pub(crate) fn probe_remote(host: &RemoteHost) -> Result<RemoteProbe, String> {
     let recommended = recommended_version();
     let output = match run_output(ssh_command(host, &remote_shell_script("omp --version"))) {
@@ -835,9 +813,35 @@ pub async fn remote_host_list_dirs(
 ) -> Result<Vec<RemoteDirEntry>, String> {
     tokio::task::spawn_blocking(move || {
         let host = find_host(&host_id)?;
-        let path = normalize_remote_path(&path)?;
-        // 跳过含控制字符的名字：当前协议按行分隔，无法无损表示这种罕见名字。
-        let script = format!(
+        list_remote_dirs_sync(&host, &path)
+    })
+    .await
+    .map_err(|error| format!("浏览远端目录任务异常：{error}"))?
+}
+
+/// 目录选择器的上一级：`/` 与 `~` 返回空串表示不再上移。
+pub fn parent_remote_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "~" {
+        return String::new();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) if parent.is_empty() => "/".into(),
+        Some((parent, _)) if parent == "~" => "~".into(),
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    }
+}
+
+/// 同步版远端目录列表，供 GPUI 在后台线程里直接调用。
+pub fn list_remote_dirs_sync(
+    host: &RemoteHost,
+    raw_path: &str,
+) -> Result<Vec<RemoteDirEntry>, String> {
+    let host = host.clone();
+    let path = normalize_remote_path(raw_path)?;
+    // 跳过含控制字符的名字：当前协议按行分隔，无法无损表示这种罕见名字。
+    let script = format!(
             "{setup}\n\
              cd \"$_omp_path\" 2>/dev/null || exit 3\n\
              count=0\n\
@@ -879,47 +883,51 @@ pub async fn remote_host_list_dirs(
             })
             .take(MAX_DIR_ENTRIES)
             .collect();
-        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-        Ok(entries)
-    })
-    .await
-    .map_err(|error| format!("浏览远端目录任务异常：{error}"))?
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(entries)
 }
 
 pub async fn remote_path_resolve(host_id: String, path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let host = find_host(&host_id)?;
-        let path = normalize_remote_path(&path)?;
-        // pwd -P 取物理路径：远端会话头记录的是 omp 进程的 cwd（物理路径），
-        // 项目登记必须与它同形，侧栏分组键才对得上；`$PWD` 在符号链接下是逻辑路径。
-        let script = format!(
-            "{}\ncd \"$_omp_path\" 2>/dev/null || exit 3\npwd -P",
-            remote_path_setup(&path)
-        );
-        let output = run_output(ssh_command(&host, &remote_shell_script(&script)))?;
-        if !output.status.success() {
-            return Err(match output.status.code() {
-                Some(3) => "远端目录不存在或不可访问".into(),
-                _ => output_error(&output),
-            });
-        }
-        Ok(output_text(&output).trim().to_string())
+        resolve_remote_path_sync(&host, &path)
     })
     .await
     .map_err(|error| format!("解析远端路径任务异常：{error}"))?
 }
 
+/// 同步版远端路径规范化（`pwd -P`），与 `remote_path_resolve` 语义一致。
+pub fn resolve_remote_path_sync(host: &RemoteHost, raw_path: &str) -> Result<String, String> {
+    let path = normalize_remote_path(raw_path)?;
+    // pwd -P 取物理路径：远端会话头记录的是 omp 进程的 cwd（物理路径），
+    // 项目登记必须与它同形，侧栏分组键才对得上；`$PWD` 在符号链接下是逻辑路径。
+    let script = format!(
+        "{}\ncd \"$_omp_path\" 2>/dev/null || exit 3\npwd -P",
+        remote_path_setup(&path)
+    );
+    let output = run_output(ssh_command(host, &remote_shell_script(&script)))?;
+    if !output.status.success() {
+        return Err(match output.status.code() {
+            Some(3) => "远端目录不存在或不可访问".into(),
+            _ => output_error(&output),
+        });
+    }
+    Ok(output_text(&output).trim().to_string())
+}
+
+pub fn remote_host_import_ssh_config_sync() -> Result<Vec<SshConfigHost>, String> {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .ok_or_else(|| "无法定位用户目录".to_string())?;
+    let path = PathBuf::from(home).join(".ssh").join("config");
+    let text = fs::read_to_string(path).unwrap_or_default();
+    Ok(parse_ssh_config(&text))
+}
+
 pub async fn remote_host_import_ssh_config() -> Result<Vec<SshConfigHost>, String> {
-    tokio::task::spawn_blocking(|| {
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .ok_or_else(|| "无法定位用户目录".to_string())?;
-        let path = PathBuf::from(home).join(".ssh").join("config");
-        let text = fs::read_to_string(path).unwrap_or_default();
-        Ok(parse_ssh_config(&text))
-    })
-    .await
-    .map_err(|error| format!("导入 SSH 配置任务异常：{error}"))?
+    tokio::task::spawn_blocking(remote_host_import_ssh_config_sync)
+        .await
+        .map_err(|error| format!("导入 SSH 配置任务异常：{error}"))?
 }
 
 fn parse_ssh_config(text: &str) -> Vec<SshConfigHost> {
@@ -1900,6 +1908,16 @@ mod tests {
         assert!(HOSTS_LOCK.try_lock().is_err());
         drop(lock);
         assert!(HOSTS_LOCK.try_lock().is_ok());
+    }
+
+    #[test]
+    fn parent_remote_path_walks_up_to_root() {
+        assert_eq!(parent_remote_path("/home/u/app/"), "/home/u");
+        assert_eq!(parent_remote_path("/home"), "/");
+        assert_eq!(parent_remote_path("/"), "");
+        assert_eq!(parent_remote_path("~/app"), "~");
+        assert_eq!(parent_remote_path("~"), "");
+        assert_eq!(parent_remote_path(""), "");
     }
 
     #[test]
