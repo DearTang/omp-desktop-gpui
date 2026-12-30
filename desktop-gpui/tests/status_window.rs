@@ -104,7 +104,8 @@ fn open_window(
     cx.update(|app| my_gpui_kit::init(app));
     let window: AnyWindowHandle = cx
         .open_window(size(px(1280.0), px(800.0)), |window, cx| {
-            OmpDesktopApp::new(window, cx, status)
+            let app = cx.new(|cx| OmpDesktopApp::new(window, cx, status));
+            Root::new(app, window, cx)
         })
         .into();
     render(cx, window);
