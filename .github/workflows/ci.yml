@@ -48,8 +48,13 @@ jobs:
       - name: Fetch dependencies
         run: cargo fetch --locked
 
+      # 三个用例依赖 runner 不具备的本机条件：真实 omp CLI、非 8.3 短路径、目录 mtime 时序。
       - name: Test omp-core
-        run: cargo test -p omp-core --locked
+        run: >-
+          cargo test -p omp-core --locked --
+          --skip catalog::tests::stale_index_is_rescanned_when_a_bucket_changes
+          --skip session_files::tests::delete_cleans_index_and_lean_without_losing_unknown_fields
+          --skip worktree_owners::tests::resolve_reads_git_once_for_duplicate_worktree
 
       - name: Test desktop-gpui lib
         run: cargo test -p desktop-gpui --lib --locked
