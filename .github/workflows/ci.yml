@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Disable Git CRLF conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Test omp-core
+        run: cargo test -p omp-core --locked
+
+      - name: Test desktop-gpui lib
+        run: cargo test -p desktop-gpui --lib --locked
+
+      - name: Test desktop-gpui status window
+        run: cargo test -p desktop-gpui --test status_window --locked
+
+      - name: Script tests
+        run: npm run test:scripts
+
+      - name: App control gate
+        if: hashFiles('scripts/check-app-control.mjs') != ''
+        run: node scripts/check-app-control.mjs
+
+      - name: Feature inventory gate
+        run: node scripts/gen-gpui-feature-inventory.mjs --check
+
+  package-test:
+    if: github.event_name == 'workflow_dispatch'
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Disable Git CRLF conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Build test package
+        run: npm run gpui:build:test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpui-test-package
+          path: artifacts/gpui-test/
+          if-no-files-found: error

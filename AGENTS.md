@@ -44,7 +44,7 @@ pnpm gpui:build:test                             # 测试包 → artifacts/gpui-
 - 测试包：`scripts/package-gpui-test.mjs` 设 `OMP_BUILD_CHANNEL=test` 跑 `cargo build -p desktop-gpui --release --locked --offline`，产物 `artifacts/gpui-test/OMP-Desktop-GPUI-<ver>-test-windows-x64.zip` + `.sha256`（ZIP 由 `scripts/package-gpui-archive.ps1` 创建/校验/解压，`extract` 带路径穿越防护）。`--locked --offline` 要求本机已缓存 git 依赖与 crates。
 - 影子验收：`node scripts/gpui-shadow-verify.mjs fixture|snapshot|compare --expected --actual [--report] [--strict-disk]`（归一化沙箱路径/HOME/动态 ID，逐维比对 commands/rpc/steps/ui.controls/ui.screenshots/persistence/disk）。
 - 功能台账：`node scripts/gen-gpui-feature-inventory.mjs [--check|--file <路径>|--init-status|--tauri-root <目录>]`，从 `reference/tauri-4f710ca/` 生成 `docs/gpui-inventory.json` + `docs/20-gpui-feature-inventory.md`，并校验 `docs/gpui-feature-status.json` 主题登记与未分类文件为 0。
-- 无 `.github`/`.gitee`/`.gitlab-ci.yml` CI 配置，门禁靠人工执行。
+- GitHub Actions：`.github/workflows/ci.yml` 在 `push`/`pull_request`（`main`）与 `workflow_dispatch` 时跑 Rust 测试、脚本测试、应用控制门禁与功能台账校验；手动触发额外构建测试包并上传 artifact。
 
 ## Code Conventions & Common Patterns
 
