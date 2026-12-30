@@ -62,13 +62,8 @@ jobs:
           --skip catalog::tests::stale_index_is_rescanned_when_a_bucket_changes
           --skip session_files::tests::delete_cleans_index_and_lean_without_losing_unknown_fields
 
-      # 三个 sidebar 渲染用例在 runner 上因定时 tick/布局时序拿不到会话行，跳过以跑通其余测试。
       - name: Test desktop-gpui lib
-        run: >-
-          cargo test -p desktop-gpui --lib --locked --
-          --skip sidebar_view::tests::compact_context_menu_groups_and_dispatches_selection
-          --skip sidebar_view::tests::session_row_click_opens_session
-          --skip sidebar_view::tests::time_view_shows_project_name_under_title
+        run: cargo test -p desktop-gpui --lib --locked
 
       - name: Test desktop-gpui status window
         run: cargo test -p desktop-gpui --test status_window --locked

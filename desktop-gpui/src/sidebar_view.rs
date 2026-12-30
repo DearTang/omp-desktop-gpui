@@ -7866,9 +7866,14 @@ mod tests {
             Some(temp.path().to_path_buf()),
         );
         assert!(omp_core::app_state::initialize(&dirs));
-        omp_core::sidebar_state::ProjectsState::default()
-            .save(&dirs)
-            .unwrap();
+        // SessionActor 线程会异步启用桌面会话白名单；显式关掉默认的 only_desktop_sessions，
+        // 避免 desktop_filter_active 随线程时序翻转后把测试会话（owned=false）全过滤掉。
+        omp_core::sidebar_state::ProjectsState {
+            only_desktop_sessions: false,
+            ..Default::default()
+        }
+        .save(&dirs)
+        .unwrap();
         cx.update(|app| my_gpui_kit::init(app));
         let settings_cell = Rc::new(std::cell::RefCell::new(None));
         let sidebar_cell = Rc::new(std::cell::RefCell::new(None));
