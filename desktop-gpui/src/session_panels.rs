@@ -260,6 +260,63 @@ impl ContextSummary {
     }
 }
 
+/// 引擎上下文分类用量（`get_context_breakdown` 回包）：按 `/context` 分类的真实 token。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContextBreakdown {
+    pub context_window: u64,
+    pub used_tokens: u64,
+    pub free_tokens: u64,
+    pub threshold_tokens: Option<u64>,
+    pub categories: Vec<ContextCategory>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContextCategory {
+    pub id: String,
+    pub label: String,
+    pub tokens: u64,
+}
+
+impl ContextBreakdown {
+    /// 解析 `get_context_breakdown` 回包；缺 `categories` 视为无效（老版本或错误回包）。
+    pub fn parse(payload: &Value) -> Option<Self> {
+        let categories = payload.get("categories")?.as_array()?;
+        Some(Self {
+            context_window: payload
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            used_tokens: payload
+                .get("usedTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            free_tokens: payload
+                .get("freeTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            threshold_tokens: payload.get("thresholdTokens").and_then(Value::as_u64),
+            categories: categories
+                .iter()
+                .filter_map(|category| {
+                    let label = category.get("label").and_then(Value::as_str)?;
+                    Some(ContextCategory {
+                        id: category
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        label: label.to_string(),
+                        tokens: category
+                            .get("tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    })
+                })
+                .collect(),
+        })
+    }
+}
+
 /// 当前上下文占用 token：只用引擎上报值；`context_percent` 与 `context_window` 都齐时按其反推。
 pub fn context_tokens(transcript: &Transcript) -> Option<u64> {
     transcript.context_tokens.or_else(|| {
@@ -304,6 +361,8 @@ pub fn context_summary(transcript: &Transcript) -> ContextSummary {
     let turns = compute_turn_summaries(&transcript.messages, 0, false);
     let mut session_tokens = 0u64;
     let mut session_output_tokens = 0u64;
+    let mut session_generation_ms = 0u64;
+    let mut session_generation_tokens = 0u64;
     let mut session_ms = 0u64;
     for turn in &turns {
         if let Some(used) = turn.tokens.filter(|used| *used > 0) {
@@ -311,13 +370,25 @@ pub fn context_summary(transcript: &Transcript) -> ContextSummary {
         }
         if let Some(used) = turn.output_tokens.filter(|used| *used > 0) {
             session_output_tokens += used as u64;
+            if turn.output_duration_ms > 0 {
+                session_generation_tokens += used as u64;
+            }
+        }
+        if turn.output_duration_ms > 0 {
+            session_generation_ms += turn.output_duration_ms as u64;
         }
         if turn.duration_ms > 0 {
             session_ms += turn.duration_ms as u64;
         }
     }
-    let average_speed = (session_output_tokens > 0 && session_ms > 0).then(|| {
-        average_tokens_per_second(session_output_tokens as i64, session_ms as i64)
+    // 生成口径的分子分母必须成对：只有既报 token 又报生成耗时的轮才计入速度。
+    let (speed_tokens, speed_ms) = if session_generation_ms > 0 && session_generation_tokens > 0 {
+        (session_generation_tokens, session_generation_ms)
+    } else {
+        (session_output_tokens, session_ms)
+    };
+    let average_speed = (speed_tokens > 0 && speed_ms > 0).then(|| {
+        average_tokens_per_second(speed_tokens as i64, speed_ms as i64)
     });
     let speed = transcript
         .tokens_per_second
@@ -636,7 +707,7 @@ pub fn context_popover_content(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let Some(workbench) = weak.upgrade() else {
         return div().into_any_element();
     };
@@ -736,6 +807,24 @@ pub fn context_popover_content(
     } else {
         panel = panel
             .child(div().text_color(p.text_tertiary).child("模型上下文窗口未知"));
+    }
+    if let Some(breakdown) = wb
+        .context_breakdown
+        .as_ref()
+        .filter(|breakdown| !breakdown.categories.is_empty())
+    {
+        let total = breakdown.used_tokens.max(1);
+        panel = panel
+            .child(popover_divider(p))
+            .child(popover_head("引擎上下文分类", "get_context_breakdown", p));
+        for category in &breakdown.categories {
+            let share = category.tokens as f64 / total as f64 * 100.0;
+            panel = panel.child(popover_row(
+                &category.label,
+                format!("{} · {:.1}%", count(category.tokens), share),
+                p,
+            ));
+        }
     }
     if !speed.is_empty() {
         panel = panel
@@ -928,7 +1017,7 @@ pub fn capability_popover_content(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let Some(workbench) = weak.upgrade() else {
         return div().into_any_element();
     };
@@ -1143,6 +1232,30 @@ mod tests {
             total: input + output + cache_read + cache_write,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn context_breakdown_parses_categories_and_rejects_missing_list() {
+        let breakdown = ContextBreakdown::parse(&serde_json::json!({
+            "contextWindow": 200000,
+            "usedTokens": 50000,
+            "freeTokens": 150000,
+            "thresholdTokens": 160000,
+            "categories": [
+                {"id": "systemPrompt", "label": "系统提示词", "tokens": 12000},
+                {"id": "messages", "label": "消息", "tokens": 38000}
+            ]
+        }))
+        .expect("完整回包应可解析");
+        assert_eq!(breakdown.context_window, 200000);
+        assert_eq!(breakdown.used_tokens, 50000);
+        assert_eq!(breakdown.free_tokens, 150000);
+        assert_eq!(breakdown.threshold_tokens, Some(160000));
+        assert_eq!(breakdown.categories.len(), 2);
+        assert_eq!(breakdown.categories[0].id, "systemPrompt");
+        assert_eq!(breakdown.categories[0].label, "系统提示词");
+        assert_eq!(breakdown.categories[1].tokens, 38000);
+        assert!(ContextBreakdown::parse(&serde_json::json!({"contextWindow": 1})).is_none());
     }
 
     #[test]

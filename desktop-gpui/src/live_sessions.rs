@@ -44,8 +44,8 @@ impl LiveSessions {
 }
 
 impl Render for LiveSessions {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = my_gpui_kit::palette(cx);
         let workbench = self.workbench.clone();
         let view = cx.entity();
         let open = self.workbench.read(cx).live_sessions_open;
@@ -62,33 +62,59 @@ impl Render for LiveSessions {
             .iter()
             .filter(|item| item.tone == Tone::Failed)
             .count();
+        let counts_label = [
+            (running, "运行中"),
+            (done, "已完成"),
+            (failed, "失败"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{label} {count}"))
+        .collect::<Vec<_>>()
+        .join(" · ");
         let trigger = div()
             .id("live-sessions-trigger")
             .test_support()
             .h(px(26.0))
-            .px_2()
+            .px(px(4.0))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .rounded(px(8.0))
             .cursor_pointer()
             .bg(if open { p.bg_elevated } else { p.bg_surface })
             .text_xs()
             .text_color(p.text_secondary)
-            .child(my_gpui_kit::MyIcon::new("Monitor").size(px(crate::ui_metrics::icon::INLINE)))
-            .child(div().child("运行中会话"))
-            .child(counter("live-count-running", running, p.success))
-            .when(done > 0, |this| {
-                this.child(counter("live-count-done", done, p.warning))
+            .aria_label(if counts_label.is_empty() {
+                "运行中会话".to_string()
+            } else {
+                format!("运行中会话 · {counts_label}")
             })
-            .when(failed > 0, |this| {
-                this.child(counter("live-count-failed", failed, p.danger))
+            .child(
+                my_gpui_kit::MyIcon::new("CollectionTag")
+                    .size(px(crate::ui_metrics::icon::INLINE)),
+            )
+            .when(running + done + failed > 0, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .ml(px(2.0))
+                        .when(running > 0, |this| {
+                            this.child(counter("live-count-running", running, p.success_text))
+                        })
+                        .when(done > 0, |this| {
+                            this.child(counter("live-count-done", done, p.warning_text))
+                        })
+                        .when(failed > 0, |this| {
+                            this.child(counter("live-count-failed", failed, p.danger_text))
+                        }),
+                )
             });
         let mut list = div()
             .id("live-sessions-list")
             .w_full()
-            .max_h(px(320.0))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
@@ -179,12 +205,11 @@ impl Render for LiveSessions {
                         .accessibility_label("结束会话")
                         .tooltip("结束会话")
                         .on_click(move |_, cx| {
+                            cx.stop_propagation();
                             let id = close_id.clone();
                             close_entity.update(cx, |this, cx| {
-                                this.workbench
-                                    .read(cx)
-                                    .actor
-                                    .send(crate::session_actor::Command::Shutdown { task_id: id });
+                                let workbench = this.workbench.clone();
+                                workbench.update(cx, |wb, _| wb.shutdown_session(&id));
                                 my_gpui_kit::services::toast(
                                     cx,
                                     "已结束会话进程",
@@ -207,6 +232,19 @@ impl Render for LiveSessions {
                     }),
             );
         }
+        let list_scroll: my_gpui_kit::ScrollHandle = window
+            .use_keyed_state("live-sessions-scroll", cx, |_, _| {
+                my_gpui_kit::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let list = crate::overlay::scroll_area(
+            "live-sessions-list",
+            crate::overlay::overlay_content_height(window, 320.0),
+            &list_scroll,
+            list,
+            cx,
+        );
         let weak = workbench;
         my_gpui_kit::MyPopover::new("live-sessions-popover")
             .placement(my_gpui_kit::PopoverPlacement::BottomEnd)
@@ -227,11 +265,18 @@ impl Render for LiveSessions {
 fn counter(id: &'static str, count: usize, color: my_gpui_kit::Hsla) -> impl IntoElement {
     div()
         .id(id)
-        .px_1()
-        .rounded(px(4.0))
-        .bg(my_gpui_kit::with_alpha(color, 0.18))
+        .test_support()
+        .h(px(16.0))
+        .px(px(5.0))
+        .rounded_full()
+        .bg(my_gpui_kit::with_alpha(color, 0.14))
+        .font_family(crate::MONO_FONT_FAMILY)
         .text_xs()
         .text_color(color)
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(color.opacity(0.9)))
         .child(count.to_string())
 }
 
@@ -241,10 +286,11 @@ fn live_tone(alive: bool, failed: bool, running: bool, has_history: bool) -> Opt
     if !alive {
         return None;
     }
-    Some(if failed {
-        Tone::Failed
-    } else if running {
+    // 运行中优先于历史失败：与侧栏 `run_state` 同口径，旧报错不能让正在跑的会话变红。
+    Some(if running {
         Tone::Running
+    } else if failed {
+        Tone::Failed
     } else if has_history {
         Tone::Done
     } else {
@@ -262,6 +308,7 @@ pub fn live_sessions(cx: &App, workbench: &Entity<Workbench>) -> Vec<LiveSession
         .sessions
         .iter()
         .filter(|session| !archived.iter().any(|item| &item.id == &session.id))
+        .filter(|session| !workbench.is_hidden_prewarm_session(&session.id))
         .filter_map(|session| {
             let tone = live_tone(
                 workbench.alive.contains(&session.id),
@@ -288,15 +335,30 @@ pub fn live_sessions(cx: &App, workbench: &Entity<Workbench>) -> Vec<LiveSession
 
 /// 存活会话上限（`enforceLiveLimit`）：超过 `limit` 时关闭最久未活动的非运行/非保活/非当前会话。
 pub fn enforce_live_limit(workbench: &mut Workbench, limit: usize) -> Vec<String> {
-    let active = workbench.active_id.clone();
+    // active_id 与 alive 键可能一边是临时 id 一边是真实 id：统一解析后再比较，当前会话永不被驱逐。
+    let active = workbench
+        .active_id
+        .as_deref()
+        .map(|id| workbench.resolve_session_id(id).to_owned());
     let candidates: Vec<omp_core::auto_compact::LiveCandidate> = workbench
         .alive
         .iter()
-        .map(|id| omp_core::auto_compact::LiveCandidate {
-            tab_id: id.clone(),
-            busy: workbench.is_session_busy(id),
-            keep_alive: workbench.keep_alive.contains(id),
-            last_frame_at_ms: workbench.last_frame_at.get(id).copied().unwrap_or(0),
+        .filter(|id| !workbench.is_hidden_prewarm_session(id))
+        .map(|id| {
+            let resolved = workbench.resolve_session_id(id).to_owned();
+            omp_core::auto_compact::LiveCandidate {
+                tab_id: id.clone(),
+                busy: workbench.is_session_busy(&resolved),
+                keep_alive: workbench.keep_alive.contains(id)
+                    || workbench.keep_alive.contains(&resolved)
+                    || active.as_deref() == Some(resolved.as_str()),
+                last_frame_at_ms: workbench
+                    .last_frame_at
+                    .get(id)
+                    .or_else(|| workbench.last_frame_at.get(&resolved))
+                    .copied()
+                    .unwrap_or(0),
+            }
         })
         .collect();
     let evicted = omp_core::auto_compact::select_live_evictions(
@@ -315,10 +377,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tone_is_stable_for_failed_before_running() {
-        // 失败判定必须优先于运行中：一个还在跑的会话失败了要立刻显示红点。
-        let failed = Tone::Failed;
-        assert_ne!(failed, Tone::Running);
+    fn running_wins_over_stale_failure() {
+        // 会话正常运行（running）时，历史遗留的失败标记不能让「运行中会话」面板判成红点。
+        assert_eq!(live_tone(true, true, true, true), Some(Tone::Running));
+        assert_eq!(live_tone(true, true, true, false), Some(Tone::Running));
     }
 
     #[test]

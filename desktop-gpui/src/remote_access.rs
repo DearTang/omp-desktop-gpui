@@ -21,7 +21,7 @@ pub struct RemoteAccessInfo {
 }
 
 pub fn render_panel(dirs: &AppDirs, cx: &App) -> impl IntoElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let info = read_info(dirs);
     div()
         .id("remote-access-panel")

@@ -1,5 +1,6 @@
 {
-  "recommendedOmpVersion": "19.8.0",
+  "recommendedOmpVersion": "19.9.0",
   "minimumOmpVersion": "18.12.0",
-  "updatedAt": "2026-12-18"
+  "liveMcpReloadMinVersion": "19.9.0",
+  "updatedAt": "2026-12-31"
 }

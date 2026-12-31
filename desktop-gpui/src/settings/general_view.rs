@@ -33,7 +33,7 @@ pub fn render_page(
     if !GENERAL_PAGES.contains(&page) {
         return None;
     }
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let catalog = Catalog::get();
     let mut content = div()
         .flex()
@@ -65,7 +65,7 @@ pub fn render_page(
         }
         "general.startup" => {
             content = content.child(note(
-                "开机自启与启动选择器目前只保存偏好；写入系统启动项尚未接线（降级登记）。",
+                "开机自启目前只保存偏好；写入系统启动项尚未接线（降级登记）。",
                 p,
             ));
         }
@@ -190,7 +190,15 @@ fn telemetry_panel(state: &SettingsState, p: my_gpui_kit::theme::Palette) -> Any
                 .child(telemetry_summary(&status)),
         )
         .child(note(
-            "本机未配置上传端点（configured=false），开关只记录同意状态到 telemetry-consent.json，不发送数据。",
+            if status.configured {
+                if status.mandatory {
+                    "当前为测试构建强制遥测模式；事件仅包含封闭枚举、分桶与匿名指纹，上报前经字段白名单校验。"
+                } else {
+                    "上报仅包含封闭枚举、分桶与匿名指纹；不包含提示词、会话正文、文件路径、URL 或原始错误文本。"
+                }
+            } else {
+                "本机未配置上传端点（configured=false），开关只记录同意状态到 telemetry-consent.json，不发送数据。"
+            },
             p,
         ))
         .into_any_element()
@@ -198,13 +206,21 @@ fn telemetry_panel(state: &SettingsState, p: my_gpui_kit::theme::Palette) -> Any
 
 /// 遥测状态摘要（供面板与单测共用）。
 pub fn telemetry_summary(status: &omp_core::telemetry::TelemetryStatus) -> String {
-    format!(
+    let mut text = format!(
         "启用：{} · 已确认：{} · 需要同意：{} · 已配置端点：{}",
         yes_no(status.enabled),
         yes_no(!status.consent_required),
         yes_no(status.consent_required),
         yes_no(status.configured)
-    )
+    );
+    text.push_str(&format!(" · 待发送：{}", status.pending));
+    if let Some(last_sent) = status.last_sent_at {
+        text.push_str(&format!(" · 最近发送：{last_sent}"));
+    }
+    if let Some(error) = status.last_error.as_deref().filter(|value| !value.is_empty()) {
+        text.push_str(&format!(" · 最近错误：{error}"));
+    }
+    text
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -306,6 +322,9 @@ mod tests {
             enabled: true,
             consent_required: true,
             mandatory: false,
+            pending: 0,
+            last_sent_at: None,
+            last_error: None,
         };
         let text = telemetry_summary(&status);
         assert!(text.contains("启用：是"));

@@ -36,7 +36,7 @@ pub fn render_page(
     if !APPEARANCE_PAGES.contains(&page) {
         return None;
     }
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let catalog = Catalog::get();
     let mut content = div()
         .flex()
@@ -77,7 +77,7 @@ pub fn render_page(
         }
         "appearance.floating" => {
             content = content.child(note(
-                "悬浮球为独立 64×64 透明置顶小窗：拖拽移动（位置落盘）、悬停显示配额面板、单击固定/取消固定、双击唤起主界面、右键菜单可隐藏。GPUI 端暂未接入配额查询适配器，面板仅展示配额源配置状态。",
+                "悬浮球为独立 64×64 透明置顶小窗：拖拽移动（位置落盘）、悬停显示配额面板、单击固定/取消固定、双击唤起主界面、右键菜单可隐藏。配额每 30 秒自动刷新，球心双环展示主配额源前两档占比，面板可切换配额源并查看各档用量与补充指标。",
                 p,
             ));
         }
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn pet_fields_do_not_exist_in_catalog() {
         let catalog = Catalog::get();
-        assert_eq!(catalog.fields.len(), 149);
+        assert_eq!(catalog.fields.len(), 151);
         assert_eq!(catalog.pages.len(), 35);
         for field in &catalog.fields {
             let lower = field.id.to_ascii_lowercase();

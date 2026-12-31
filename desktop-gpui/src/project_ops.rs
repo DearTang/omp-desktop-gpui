@@ -14,8 +14,6 @@ pub enum WorktreeMode {
     Existing,
     /// Create a branch and check it out in a new worktree.
     New,
-    /// Create a default `wt/<timestamp>` branch and check it out in a new worktree.
-    NewDefault,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -447,9 +445,7 @@ pub fn create_worktree(
     branch: &str,
     mode: WorktreeMode,
 ) -> Result<WorktreeCreation, String> {
-    if mode != WorktreeMode::NewDefault {
-        valid_branch(branch)?;
-    }
+    valid_branch(branch)?;
     let source = canonical_workspace(workspace)?;
     let root = repo_root(&source)?;
     let source_cwd = plain_path(&root);
@@ -467,22 +463,10 @@ pub fn create_worktree(
         });
     }
     ensure_committed(&root)?;
-    let branch = if mode == WorktreeMode::NewDefault {
-        let mut candidate = format!("wt/{}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        if branch_exists(&root, &candidate)? {
-            let taken: Vec<String> = list_branches(&root)?
-                .into_iter()
-                .map(|item| item.name)
-                .collect();
-            candidate = unique_branch_name(&candidate, &taken);
-        }
-        candidate
-    } else {
-        branch.to_owned()
-    };
+    let branch = branch.to_owned();
     let exists = branch_exists(&root, &branch)?;
     match mode {
-        WorktreeMode::New | WorktreeMode::NewDefault if exists => {
+        WorktreeMode::New if exists => {
             return Err(format!("分支已存在，不能新建：{branch}"));
         }
         WorktreeMode::Existing if !exists => {
@@ -535,7 +519,7 @@ pub fn create_worktree(
     }
     let target_arg = plain_path(&target);
     let args = match mode {
-        WorktreeMode::New | WorktreeMode::NewDefault => vec![
+        WorktreeMode::New => vec![
             "worktree".into(),
             "add".into(),
             "-b".into(),
@@ -906,30 +890,6 @@ mod tests {
         )
         .unwrap_err()
         .contains("分支已存在"));
-    }
-
-    #[test]
-    fn isolated_default_creates_wt_timestamp_branch_worktree() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        std::fs::create_dir(&home).unwrap();
-        let _env = isolated_env(&home);
-        let (_repo_temp, repo) = repo();
-        let created = create_worktree(repo.to_str().unwrap(), "", WorktreeMode::NewDefault).unwrap();
-        assert!(created.branch.starts_with("wt/"), "{}", created.branch);
-        assert_ne!(norm(Path::new(&created.workspace)), norm(&repo));
-        assert!(norm(Path::new(&created.workspace))
-            .starts_with(&norm(&home.join(".omp/wt"))));
-        assert_eq!(current_branch(&repo).unwrap().as_deref(), Some("main"));
-        assert_eq!(
-            current_branch(Path::new(&created.workspace))
-                .unwrap()
-                .as_deref(),
-            Some(created.branch.as_str())
-        );
-        let worktrees = list_worktrees(repo.to_str().unwrap()).unwrap();
-        assert_eq!(worktrees.len(), 2);
-        assert!(worktrees[1].managed);
     }
 
     #[test]

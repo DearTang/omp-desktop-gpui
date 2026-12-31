@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::host::AppDirs;
 
 /// 发布页地址：关于对话框「打开发布页」与版本检查共用。
-pub const RELEASES_URL: &str = "https://gitee.com/argustang/omp-desktop/releases";
+pub const RELEASES_URL: &str = "https://gitee.com/argustang/omp-desktop-gpui/releases";
 const RELEASES_PAGE: &str = RELEASES_URL;
 const RELEASES_ORIGIN: &str = "https://gitee.com";
 const PAGE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -344,7 +344,7 @@ pub fn parse_release_page(html: &str, platform: &str) -> Option<AppRelease> {
     if version.is_empty() {
         return None;
     }
-    let url = format!("{RELEASES_ORIGIN}/argustang/omp-desktop/releases/tag/{tag}");
+    let url = format!("{RELEASES_ORIGIN}/argustang/omp-desktop-gpui/releases/tag/{tag}");
     let changelog = extract_changelog(block);
     let (asset_url, asset_name) = pick_platform_asset(block, platform);
 
@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(release.tag, "v2.18.0");
         assert_eq!(
             release.url,
-            "https://gitee.com/argustang/omp-desktop/releases/tag/v2.18.0"
+            "https://gitee.com/argustang/omp-desktop-gpui/releases/tag/v2.18.0"
         );
         assert!(release.changelog.starts_with("## 2.18.0 - 2026-12-25"));
         assert!(release.changelog.contains("新增：A & B"), "{}", release.changelog);

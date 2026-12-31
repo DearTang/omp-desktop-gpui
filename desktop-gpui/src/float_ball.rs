@@ -3,7 +3,8 @@
 //! - 左键拖拽移动（后台移动线程 `SetWindowPos` 跟随系统光标），位置持久化到 `gpui-windows.json`；
 //! - 悬停弹出配额面板；单击固定/取消固定（右上角小亮点）；双击唤起主窗口；
 //! - 右键菜单：显示主界面 / 固定 / 隐藏悬浮球；
-//! - GPUI 端暂未接入配额查询适配器：无配额数据时球心显示脉冲点。
+//! - 配额数据来自 `quota_store::QuotaStore`（30 秒后台轮询）：有占比档时球心画双环
+//!   与百分比，无数据时球心显示脉冲点；悬停面板展示各启用源的主配额与补充指标。
 //!
 //! 悬浮球窗口由 `app.rs` 按设置 `appearance.floating.ball` 打开/关闭；面板与菜单
 //! 各自是独立的 PopUp 小窗（球窗只有 64×64，窗口内浮层会被边界裁掉）。
@@ -20,19 +21,21 @@ use std::time::{Duration, Instant};
 
 use my_gpui_kit::prelude::FluentBuilder as _;
 use my_gpui_kit::{
-    div, linear_color_stop, linear_gradient, point, px, size, AnyWindowHandle, App,
+    div, linear_color_stop, linear_gradient, point, px, size, tabular_digits, AnyWindowHandle, App,
     AppContext as _, Bounds, Context, DispatchPhase, Entity, FontWeight, InteractiveElement as _,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Point, Pixels, Render, Role, Size, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, WeakEntity, Window, WindowBackgroundAppearance,
+    Point, Pixels, Render, Role, ScrollableElement as _, Size, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
+    WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions,
 };
 use my_gpui_shell::{
     WindowGeometry, WindowGeometryStore, close_floating_window, desktop_panel_bounds,
     visible_bounds_for,
 };
-use omp_core::host::AppDirs;
-
+use omp_core::quota::{QuotaMetric, QuotaSnapshot};
+ 
+use crate::quota_store::QuotaStore;
 use crate::settings::state::{SettingsEvent, SettingsState};
 use crate::workbench::{UiEvent, Workbench};
 
@@ -147,21 +150,130 @@ fn ball_bounds_of(window_bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-/// 配额面板卡片尺寸：随启用配额源数量增长（最多展示 4 条）。
-fn panel_card_size(source_count: usize) -> Size<Pixels> {
-    let rows = source_count.min(4);
-    let list_height = if rows == 0 {
-        18.0
-    } else {
-        rows as f32 * 34.0 + rows.saturating_sub(1) as f32 * 8.0
-    };
-    // 上下内边距 24 + 标题 18 + 列表 + 说明 32 + 按钮 28 + 四个间距 32 + 余量 6
-    let height = 24.0 + 18.0 + list_height + 32.0 + 28.0 + 32.0 + 6.0;
-    size(px(260.0), px(height))
+/// 配额面板卡片尺寸：按当前源的主配额/补充指标行数估算，超出上限由内容区滚动。
+fn panel_card_size(
+    snapshot_count: usize,
+    snapshot: Option<&QuotaSnapshot>,
+    loading: bool,
+) -> Size<Pixels> {
+    // 上下内边距 24 + 头部 24 + 底部按钮 28 + 区块间距 16
+    let mut height = 24.0 + 24.0 + 28.0 + 16.0;
+    if snapshot_count > 1 {
+        height += 28.0;
+    }
+    match snapshot {
+        Some(snapshot) => {
+            height += 20.0;
+            if !snapshot.account_label.trim().is_empty() {
+                height += 16.0;
+            }
+            let has_metrics =
+                !snapshot.metrics.is_empty() || !snapshot.supplements.is_empty();
+            if !has_metrics && !snapshot.error.trim().is_empty() {
+                height += 44.0;
+            } else {
+                let metrics = sort_metrics(&snapshot.metrics);
+                if metrics.is_empty() {
+                    height += 18.0;
+                } else {
+                    height += metrics.len() as f32 * 42.0
+                        + metrics.len().saturating_sub(1) as f32 * 8.0;
+                }
+                let supplements = sort_metrics(&snapshot.supplements);
+                if !supplements.is_empty() {
+                    height += 20.0
+                        + supplements.len() as f32 * 26.0
+                        + supplements.len().saturating_sub(1) as f32 * 4.0;
+                }
+                if !snapshot.error.trim().is_empty() {
+                    height += 44.0;
+                }
+            }
+        }
+        None if loading => height += 18.0,
+        None => height += 18.0,
+    }
+    size(px(280.0), px(height.clamp(150.0, 460.0)))
 }
 
 fn menu_card_size() -> Size<Pixels> {
     size(px(148.0), px(100.0))
+}
+
+/// 画一段圆弧（弧度制：0 在 3 点钟方向，顺时针增长）。
+fn paint_arc(
+    window: &mut Window,
+    center: Point<Pixels>,
+    radius: f32,
+    stroke: f32,
+    start: f32,
+    share: f32,
+    color: my_gpui_kit::Hsla,
+) {
+    let end = start + std::f32::consts::TAU * share;
+    let at = |angle: f32| {
+        point(
+            px(center.x.as_f32() + radius * angle.cos()),
+            px(center.y.as_f32() + radius * angle.sin()),
+        )
+    };
+    let mut path = my_gpui_kit::PathBuilder::stroke(px(stroke));
+    path.move_to(at(start));
+    path.arc_to(
+        point(px(radius), px(radius)),
+        px(0.0),
+        share > 0.5,
+        true,
+        at(end),
+    );
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// 画整圈进度环；整圈拆成两段半圆，避免大弧标志位在 100% 时的退化。
+fn paint_ring(
+    window: &mut Window,
+    center: Point<Pixels>,
+    radius: f32,
+    stroke: f32,
+    share: f32,
+    color: my_gpui_kit::Hsla,
+) {
+    let share = share.clamp(0.0, 1.0);
+    if share <= 0.0 {
+        return;
+    }
+    if share >= 0.999 {
+        paint_arc(
+            window,
+            center,
+            radius,
+            stroke,
+            -std::f32::consts::FRAC_PI_2,
+            0.5,
+            color,
+        );
+        paint_arc(
+            window,
+            center,
+            radius,
+            stroke,
+            std::f32::consts::FRAC_PI_2,
+            0.5,
+            color,
+        );
+    } else {
+        paint_arc(
+            window,
+            center,
+            radius,
+            stroke,
+            -std::f32::consts::FRAC_PI_2,
+            share,
+            color,
+        );
+    }
 }
 
 /// 脉冲亮度 0..1（无配额数据时的球心小点）。
@@ -170,29 +282,280 @@ fn pulse_level(phase: f32) -> f32 {
     0.5 + wave * 0.5
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct QuotaSourceRow {
-    name: String,
-    preset: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsageTone {
+    Idle,
+    Accent,
+    Warning,
+    Danger,
 }
 
-fn enabled_quota_sources(dirs: &AppDirs) -> Vec<QuotaSourceRow> {
-    omp_core::quota::load_sources(dirs)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|source| source.enabled)
-        .map(|source| {
-            let name = if source.provider_name.trim().is_empty() {
-                source.provider_id.trim().to_string()
-            } else {
-                source.provider_name.trim().to_string()
-            };
-            QuotaSourceRow {
-                name,
-                preset: source.preset.trim().to_string(),
-            }
+fn tone_color(tone: UsageTone, p: my_gpui_kit::Palette) -> my_gpui_kit::Hsla {
+    match tone {
+        UsageTone::Idle => p.text_tertiary,
+        UsageTone::Accent => p.accent,
+        UsageTone::Warning => p.warning,
+        UsageTone::Danger => p.danger,
+    }
+}
+
+fn metric_percent(metric: &QuotaMetric) -> Option<f64> {
+    metric
+        .used_percent
+        .or_else(|| match (metric.used, metric.total) {
+            (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
+            _ => None,
         })
+        .map(|percent| percent.clamp(0.0, 100.0))
+}
+
+fn usage_tone(percent: Option<f64>) -> UsageTone {
+    match percent {
+        None => UsageTone::Idle,
+        Some(percent) if percent >= 90.0 => UsageTone::Danger,
+        Some(percent) if percent >= 70.0 => UsageTone::Warning,
+        Some(_) => UsageTone::Accent,
+    }
+}
+
+fn window_order(window: &str) -> u8 {
+    match window {
+        "fiveHour" => 0,
+        "week" => 1,
+        "month" => 2,
+        _ => 3,
+    }
+}
+
+fn kind_order(kind: &str) -> u8 {
+    match kind {
+        "percent" => 0,
+        "count" => 1,
+        "amount" => 2,
+        "credits" => 3,
+        _ => 4,
+    }
+}
+
+fn sort_metrics(metrics: &[QuotaMetric]) -> Vec<&QuotaMetric> {
+    let mut sorted: Vec<&QuotaMetric> = metrics.iter().collect();
+    sorted.sort_by_key(|metric| {
+        (
+            window_order(metric.window.trim()),
+            kind_order(metric.kind.trim()),
+            metric_percent(metric).is_none(),
+        )
+    });
+    sorted
+}
+
+/// 悬浮球双环：前两档「有占比」的 percent/credits 指标（余额/次数不上球）。
+fn ring_metrics(metrics: &[QuotaMetric]) -> Vec<&QuotaMetric> {
+    sort_metrics(metrics)
+        .into_iter()
+        .filter(|metric| {
+            matches!(metric.kind.trim(), "percent" | "credits")
+                && metric_percent(metric).is_some()
+        })
+        .take(2)
         .collect()
+}
+
+fn window_label(window: &str) -> &'static str {
+    match window {
+        "fiveHour" => "每5小时",
+        "week" => "每周",
+        "month" => "每月",
+        _ => "额度",
+    }
+}
+
+fn metric_label(metric: &QuotaMetric) -> String {
+    let label = metric.label.trim();
+    if !label.is_empty() {
+        return label.to_string();
+    }
+    if metric.kind.trim() == "credits" {
+        "积分".into()
+    } else {
+        window_label(metric.window.trim()).into()
+    }
+}
+
+fn group_thousands(digits: &str) -> String {
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_quota_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    let (sign, abs) = if value < 0.0 {
+        ("-", -value)
+    } else {
+        ("", value)
+    };
+    if (abs - abs.round()).abs() < 1e-9 {
+        format!("{sign}{}", group_thousands(&format!("{}", abs.round() as i64)))
+    } else {
+        let fixed = format!("{abs:.2}");
+        let (integer, fraction) = fixed.split_once('.').unwrap_or((fixed.as_str(), "00"));
+        format!("{sign}{}.{fraction}", group_thousands(integer))
+    }
+}
+
+fn metric_value_text(metric: &QuotaMetric, mode: &str) -> String {
+    let kind = metric.kind.trim();
+    let percent = metric_percent(metric);
+    let unit = metric.unit.trim();
+    let with_unit = |number: String| {
+        if unit.is_empty() {
+            number
+        } else {
+            format!("{number} {unit}")
+        }
+    };
+    if matches!(kind, "amount" | "credits") {
+        if !metric.label.trim().is_empty() {
+            if let Some(value) = metric.remaining.or(metric.used) {
+                return with_unit(format_quota_number(value));
+            }
+        }
+        if let Some(remaining) = metric.remaining {
+            return format!("剩余 {}", with_unit(format_quota_number(remaining)));
+        }
+        if let Some(percent) = percent {
+            return format!("剩余 {}%", (100.0 - percent).round() as i64);
+        }
+        if let Some(used) = metric.used {
+            return format!("已用 {}", with_unit(format_quota_number(used)));
+        }
+        return "—".into();
+    }
+    if mode == "remaining" {
+        if let Some(remaining) = metric.remaining {
+            return format!("剩余 {}", with_unit(format_quota_number(remaining)));
+        }
+        if let Some(percent) = percent {
+            let left = 100.0 - percent;
+            if kind == "count" {
+                if let (Some(used), Some(total)) = (metric.used, metric.total) {
+                    if total > 0.0 {
+                        return format!(
+                            "剩余 {}%（{}/{} {}）",
+                            left.round() as i64,
+                            format_quota_number(total - used),
+                            format_quota_number(total),
+                            unit
+                        )
+                        .replace(" ）", "）");
+                    }
+                }
+            }
+            return format!("剩余 {}%", left.round() as i64);
+        }
+        return "—".into();
+    }
+    if let Some(percent) = percent {
+        let head = format!("已用 {}%", percent.round() as i64);
+        if kind == "count" {
+            if let (Some(used), Some(total)) = (metric.used, metric.total) {
+                if total > 0.0 {
+                    return format!(
+                        "{head}（{}/{} {}）",
+                        format_quota_number(used),
+                        format_quota_number(total),
+                        unit
+                    )
+                    .replace(" ）", "）");
+                }
+            }
+        }
+        return head;
+    }
+    if let Some(remaining) = metric.remaining {
+        return format!("剩余 {}", with_unit(format_quota_number(remaining)));
+    }
+    if let Some(used) = metric.used {
+        return format!("已用 {}", with_unit(format_quota_number(used)));
+    }
+    "—".into()
+}
+
+/// 悬浮球/面板进度弧占比：按设置口径（remaining 显示剩余占比，其余显示已用占比）。
+fn ring_share(metric: &QuotaMetric, mode: &str) -> f32 {
+    let used = (metric_percent(metric).unwrap_or(0.0) / 100.0) as f32;
+    match mode {
+        "remaining" => 1.0 - used,
+        _ => used,
+    }
+}
+
+fn ring_display_percent(metric: &QuotaMetric, mode: &str) -> i64 {
+    let used = metric_percent(metric).unwrap_or(0.0);
+    let value = if mode == "remaining" {
+        100.0 - used
+    } else {
+        used
+    };
+    value.round() as i64
+}
+
+fn format_reset(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() {
+        return "—".into();
+    }
+    let Ok(date) = chrono::DateTime::parse_from_rfc3339(trimmed) else {
+        return trimmed.to_string();
+    };
+    let local = date.with_timezone(&chrono::Local);
+    if local.date_naive() == chrono::Local::now().date_naive() {
+        local.format("%H:%M").to_string()
+    } else {
+        local.format("%m-%d %H:%M").to_string()
+    }
+}
+
+fn reset_text(metric: &QuotaMetric) -> Option<String> {
+    let iso = metric.resets_at.trim();
+    if iso.is_empty() {
+        return None;
+    }
+    let prefix = if metric.kind.trim() == "credits" {
+        "到期"
+    } else {
+        "重置"
+    };
+    Some(format!("{prefix} {}", format_reset(iso)))
+}
+
+fn snapshot_provider_name(snapshot: &QuotaSnapshot) -> String {
+    let name = snapshot.provider_name.trim();
+    if name.is_empty() {
+        snapshot.provider_id.trim().to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn snapshot_title(snapshot: &QuotaSnapshot) -> String {
+    let name = snapshot_provider_name(snapshot);
+    let plan = snapshot.plan_name.trim();
+    if plan.is_empty() {
+        name
+    } else if name.is_empty() {
+        plan.to_string()
+    } else {
+        format!("{name} · {plan}")
+    }
 }
 
 /// 系统光标位置（逻辑像素）；非 Windows 返回 None（不做轮询悬停判定）。
@@ -320,10 +683,10 @@ fn window_hwnd(_window: &Window) -> Option<isize> {
 
 /// 打开透明无边框置顶小窗（`WindowKind::PopUp`）。
 ///
-/// 不用 `my_gpui_shell::open_floating_window`：它沿用 `WindowOptions::default()`
-/// 的 `titlebar: Some(..)`，Windows 会给 PopUp 窗口留一条不可见的标题栏偏移
-/// （窗口矩形比内容高出一截，还带深色底）。这里显式 `titlebar: None`，窗口矩形
-/// 与内容 1:1 贴合，透明死区最小。
+/// 复用 `my_gpui_shell::open_floating_window` 的透明根与无标题栏能力：
+/// 透明背景 + 组件 `Root` 避免主题底色铺出黑边，`titlebar: None` 让窗口矩形
+/// 与内容 1:1 贴合，`display_id` 让副屏上的悬浮球/面板不被拉回主屏。
+/// 打开后仍做 Windows 专属的去除边框与客户区裁剪。
 fn open_popup<V: Render>(
     bounds: Bounds<Pixels>,
     focus: bool,
@@ -339,42 +702,24 @@ fn open_popup<V: Render>(
             .find(|display| display.bounds().contains(&center))
             .map(|display| display.id())
     };
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        display_id,
-        focus,
-        is_resizable: false,
-        is_movable: true,
-        kind: WindowKind::PopUp,
-        window_background: WindowBackgroundAppearance::Transparent,
-        titlebar: None,
-        ..Default::default()
-    };
-    // 不走 my_gpui_kit::open_window：它用默认 Root，gpui-component 的 WindowStateHost
-    // 插件会给根表面铺不透明主题底色，透明 PopUp 窗口因此出现圆角黑底（悬浮球大黑边）。
-    // 这里自己包一层 Root 并把背景覆盖成全透明，保留窗口自身透明通道。
-    let built = Rc::new(RefCell::new(None));
-    let built_in_window = built.clone();
-    let window = cx.open_window(options, move |window, cx| {
-        #[cfg(target_os = "windows")]
-        if let Some(hwnd) = window_hwnd(window) {
-            strip_popup_frame(hwnd);
-            cx.spawn(async move |_cx| shrink_popup_to_client(hwnd)).detach();
-        }
-        let view = build(window, cx);
-        *built_in_window.borrow_mut() = Some(view.clone());
-        cx.new(|cx| {
-            my_gpui_kit::Root::new(view, window, cx).bg(my_gpui_kit::transparent_black())
-        })
-    });
+    let window = my_gpui_shell::open_floating_window(
+        my_gpui_shell::FloatingWindowOptions::new(bounds)
+            .focus(focus)
+            .transparent(true)
+            .no_titlebar(true)
+            .display_id(display_id),
+        cx,
+        move |window, cx| {
+            #[cfg(target_os = "windows")]
+            if let Some(hwnd) = window_hwnd(window) {
+                strip_popup_frame(hwnd);
+                cx.spawn(async move |_cx| shrink_popup_to_client(hwnd)).detach();
+            }
+            build(window, cx)
+        },
+    );
     cx.spawn(async move |_cx| match window.await {
-        Ok(window) => {
-            let view = built
-                .borrow_mut()
-                .take()
-                .ok_or_else(|| "窗口内容未创建".to_string())?;
-            Ok((window.into(), view))
-        }
+        Ok((window, view)) => Ok((window.into(), view)),
         Err(error) => Err(format!("{error}")),
     })
 }
@@ -383,24 +728,24 @@ fn open_popup<V: Render>(
 pub fn open_float_ball(
     cx: &mut App,
     main: AnyWindowHandle,
-    dirs: AppDirs,
     geometry: WindowGeometryStore,
     settings: Entity<SettingsState>,
     workbench: Option<WeakEntity<Workbench>>,
+    quota: Entity<QuotaStore>,
 ) -> Task<Result<FloatBallHandle, String>> {
     let bounds = restored_bounds(cx, &geometry);
     let state = Rc::new(RefCell::new(PanelState::default()));
     let view_state = state.clone();
     let task = open_popup(bounds, false, cx, move |window, cx| {
         let state = view_state.clone();
-        let dirs = dirs.clone();
         let geometry = geometry.clone();
         let settings = settings.clone();
         let workbench = workbench.clone();
+        let quota = quota.clone();
         let hwnd = window_hwnd(window);
         cx.new(|cx| {
             FloatBallView::new(
-                main, dirs, geometry, settings, workbench, state, hwnd, cx,
+                main, geometry, settings, workbench, quota, state, hwnd, window, cx,
             )
         })
     });
@@ -516,10 +861,11 @@ struct BallDrag {
 
 struct FloatBallView {
     main: AnyWindowHandle,
-    dirs: AppDirs,
+    window: AnyWindowHandle,
     geometry: WindowGeometryStore,
     settings: Entity<SettingsState>,
     workbench: Option<WeakEntity<Workbench>>,
+    quota: Entity<QuotaStore>,
     state: Rc<RefCell<PanelState>>,
     pinned: bool,
     pulse_phase: f32,
@@ -535,21 +881,25 @@ impl FloatBallView {
     #[allow(clippy::too_many_arguments)]
     fn new(
         main: AnyWindowHandle,
-        dirs: AppDirs,
         geometry: WindowGeometryStore,
         settings: Entity<SettingsState>,
         workbench: Option<WeakEntity<Workbench>>,
+        quota: Entity<QuotaStore>,
         state: Rc<RefCell<PanelState>>,
         hwnd: Option<isize>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let last_bounds = default_float_ball_bounds(cx);
+        cx.observe(&quota, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         let view = Self {
             main,
-            dirs,
+            window: window.window_handle(),
             geometry,
             settings,
             workbench,
+            quota,
             state,
             pinned: false,
             pulse_phase: 0.0,
@@ -567,14 +917,19 @@ impl FloatBallView {
     /// 轮询节拍：推进脉冲相位 + 按系统光标位置判定悬停（球/面板/外部）。
     /// 窗口关闭后 `upgrade` 失败，循环自行退出。
     fn start_tick(&self, cx: &mut Context<Self>) {
+        let window = self.window;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(TICK_MS))
                 .await;
-            let Some(view) = this.upgrade() else {
+            if this.upgrade().is_none() {
                 break;
-            };
-            view.update(cx, |this, cx| this.on_tick(cx));
+            }
+            // 输入事件回调持有 App 可变借用时，异步任务可能被同步消息泵重入 poll；
+            // update_window 用 try_borrow_mut，占用时跳过本拍而不是 panic。
+            let _ = cx.update_window(window, |_, _window, cx| {
+                let _ = this.update(cx, |this, cx| this.on_tick(cx));
+            });
         })
         .detach();
     }
@@ -672,8 +1027,14 @@ impl FloatBallView {
                 return;
             }
         }
-        let sources = enabled_quota_sources(&self.dirs);
-        let card_size = panel_card_size(sources.len());
+        let default_model = self.settings.read(cx).values.default_model.clone();
+        let (snapshot_count, snapshot) = {
+            let store = self.quota.read(cx);
+            let snapshots = store.ordered_snapshots(&default_model);
+            (snapshots.len(), snapshots.first().map(|item| (*item).clone()))
+        };
+        let loading = self.quota.read(cx).loading();
+        let card_size = panel_card_size(snapshot_count, snapshot.as_ref(), loading);
         let ball_bounds = ball_bounds_of(self.last_bounds);
         let visible = visible_bounds_for(cx, self.last_bounds);
         let bounds = desktop_panel_bounds(ball_bounds, card_size, px(PANEL_GAP), Some(visible));
@@ -688,10 +1049,12 @@ impl FloatBallView {
         let main = self.main;
         let settings = self.settings.clone();
         let workbench = self.workbench.clone();
+        let quota = self.quota.clone();
+        self.quota.update(cx, |store, cx| store.refresh(cx));
         let task = open_popup(bounds, false, cx, move |_window, cx| {
             let view = cx.new(|cx| {
                 FloatBallPanelView::new(
-                    sources,
+                    quota.clone(),
                     view_state.clone(),
                     main,
                     settings.clone(),
@@ -703,6 +1066,7 @@ impl FloatBallView {
             view
         });
         let slot = self.state.clone();
+        let window = self.window;
         cx.spawn(async move |_this, cx| {
             let result = task.await;
             let mut state = slot.borrow_mut();
@@ -718,7 +1082,13 @@ impl FloatBallView {
                         state.panel_bounds = None;
                         state.panel_view = None;
                         drop(state);
-                        cx.update(|cx| close_floating_window(handle, cx));
+                        if handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .is_err()
+                        {
+                            // App 被占用时关不掉：挂回状态，交给下一拍 close_panel。
+                            slot.borrow_mut().handle = Some(handle);
+                        }
                     }
                 }
                 Err(error) => {
@@ -825,14 +1195,17 @@ impl FloatBallView {
             return;
         }
         let generation = self.click_generation;
+        let window = self.window;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(CLICK_DELAY_MS))
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.click_generation == generation {
-                    this.toggle_pin(cx);
-                }
+            let _ = cx.update_window(window, |_, _window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.click_generation == generation {
+                        this.toggle_pin(cx);
+                    }
+                });
             });
         })
         .detach();
@@ -904,7 +1277,7 @@ fn should_animate_pulse(hovered: bool, panel_open: bool, pinned: bool, dragging:
 
 impl Render for FloatBallView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         self.last_bounds = window.bounds();
         self.scale = window.scale_factor();
         // 拖拽监听挂在窗口级：光标拖出 64×64 球窗后，元素级 on_mouse_move 会因
@@ -945,6 +1318,101 @@ impl Render for FloatBallView {
         } else {
             1.0
         };
+        let default_model = self.settings.read(cx).values.default_model.clone();
+        let display_mode = self.settings.read(cx).values.floating_quota_display.clone();
+        let ring_items: Vec<(f32, f32, UsageTone)> = {
+            let store = self.quota.read(cx);
+            store
+                .ordered_snapshots(&default_model)
+                .first()
+                .map(|snapshot| {
+                    ring_metrics(&snapshot.metrics)
+                        .into_iter()
+                        .map(|metric| {
+                            (
+                                ring_share(metric, &display_mode),
+                                ring_display_percent(metric, &display_mode) as f32,
+                                usage_tone(metric_percent(metric)),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let ball_child: my_gpui_kit::AnyElement = if ring_items.is_empty() {
+            // 无配额数据：球心脉冲小点 + 光晕（对齐 Tauri float-ball 的 fb-dot）。
+            div()
+                .size(px(18.0))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(my_gpui_kit::with_alpha(p.accent, 0.18 + level * 0.22))
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(p.accent)
+                        .opacity(0.55 + level * 0.45),
+                )
+                .into_any_element()
+        } else {
+            let outer = ring_items[0];
+            let inner = ring_items.get(1).copied();
+            let track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.18);
+            let ball_palette = p;
+            let ball_tone = |tone: UsageTone| match tone {
+                UsageTone::Idle => my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.55),
+                _ => tone_color(tone, ball_palette),
+            };
+            let outer_color = ball_tone(outer.2);
+            let inner_color = inner.map(|item| ball_tone(item.2));
+            div()
+                .relative()
+                .size_full()
+                .child(my_gpui_kit::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        let center = point(
+                            px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                            px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+                        );
+                        paint_ring(window, center, 21.0, 3.5, 1.0, track);
+                        paint_ring(window, center, 21.0, 3.5, outer.0, outer_color);
+                        if let (Some(inner), Some(inner_color)) = (inner, inner_color) {
+                            paint_ring(window, center, 14.5, 2.5, 1.0, track);
+                            paint_ring(window, center, 14.5, 2.5, inner.0, inner_color);
+                        }
+                    },
+                ).size_full())
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.95))
+                                .child(format!("{}%", outer.1.round() as i64)),
+                        )
+                        .when_some(inner, |column, inner| {
+                            column.child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .line_height(px(10.0))
+                                    .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.72))
+                                    .child(format!("{}%", inner.1.round() as i64)),
+                            )
+                        }),
+                )
+                .into_any_element()
+        };
         let pinned = self.pinned;
         let ball = div()
             .id("float-ball")
@@ -983,23 +1451,7 @@ impl Render for FloatBallView {
                     this.open_menu(cx);
                 }),
             )
-            .child(
-                // 无配额数据：球心脉冲小点 + 光晕（对齐 Tauri float-ball 的 fb-dot）。
-                div()
-                    .size(px(18.0))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(my_gpui_kit::with_alpha(p.accent, 0.18 + level * 0.22))
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(p.accent)
-                            .opacity(0.55 + level * 0.45),
-                    ),
-            );
+            .child(ball_child);
         let pin_dot = pinned.then(|| {
             div()
                 .id("float-ball-pin")
@@ -1021,7 +1473,8 @@ impl Render for FloatBallView {
 }
 
 struct FloatBallPanelView {
-    sources: Vec<QuotaSourceRow>,
+    quota: Entity<QuotaStore>,
+    selected: Option<String>,
     state: Rc<RefCell<PanelState>>,
     main: AnyWindowHandle,
     settings: Entity<SettingsState>,
@@ -1030,15 +1483,18 @@ struct FloatBallPanelView {
 
 impl FloatBallPanelView {
     fn new(
-        sources: Vec<QuotaSourceRow>,
+        quota: Entity<QuotaStore>,
         state: Rc<RefCell<PanelState>>,
         main: AnyWindowHandle,
         settings: Entity<SettingsState>,
         workbench: Option<WeakEntity<Workbench>>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&quota, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
         Self {
-            sources,
+            quota,
+            selected: None,
             state,
             main,
             settings,
@@ -1071,39 +1527,312 @@ impl FloatBallPanelView {
 
 impl Render for FloatBallPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let pinned = self.state.borrow().pinned;
-        let mut list = div().flex().flex_col().gap_2();
-        if self.sources.is_empty() {
-            list = list.child(
+        let default_model = self.settings.read(cx).values.default_model.clone();
+        let display_mode = self.settings.read(cx).values.floating_quota_display.clone();
+        let loading = self.quota.read(cx).loading();
+        let snapshots: Vec<QuotaSnapshot> = self
+            .quota
+            .read(cx)
+            .ordered_snapshots(&default_model)
+            .into_iter()
+            .cloned()
+            .collect();
+        if self.selected.is_none() {
+            self.selected = snapshots.first().map(|snapshot| snapshot.provider_id.clone());
+        }
+        let current = self
+            .selected
+            .as_ref()
+            .and_then(|id| snapshots.iter().find(|snapshot| &snapshot.provider_id == id))
+            .or_else(|| snapshots.first());
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
                 div()
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child("尚未启用配额源"),
-            );
-        } else {
-            for source in &self.sources {
-                list = list.child(
+                    .flex_1()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("配额"),
+            )
+            .when(pinned, |header| {
+                header.child(
+                    div()
+                        .px(px(6.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(p.accent)
+                        .text_xs()
+                        .text_color(p.accent)
+                        .child("已固定"),
+                )
+            })
+            .child({
+                let weak = cx.weak_entity();
+                my_gpui_kit::MyButton::new("float-panel-refresh")
+                    .label("刷新")
+                    .small()
+                    .loading(loading)
+                    .on_click(move |_, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |this, cx| {
+                                let quota = this.quota.clone();
+                                quota.update(cx, |store, cx| store.refresh(cx));
+                            });
+                        }
+                    })
+            });
+        let mut body = div()
+            .id("float-ball-panel-body")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap_2();
+        if snapshots.len() > 1 {
+            let mut tabs = div().flex().flex_wrap().gap_1();
+            for snapshot in &snapshots {
+                let id = snapshot.provider_id.clone();
+                let active = current.map(|item| item.provider_id == id).unwrap_or(false);
+                let weak = cx.weak_entity();
+                tabs = tabs.child(
+                    div()
+                        .id(format!("float-panel-tab-{id}"))
+                        .test_support()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.border_subtle })
+                        .bg(if active {
+                            my_gpui_kit::with_alpha(p.accent, 0.16)
+                        } else {
+                            my_gpui_kit::transparent_black()
+                        })
+                        .text_xs()
+                        .text_color(if active { p.accent } else { p.text_secondary })
+                        .cursor_pointer()
+                        .child(snapshot_provider_name(snapshot))
+                        .on_click(move |_, _, cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |this, cx| {
+                                    this.selected = Some(id.clone());
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            body = body.child(tabs);
+        }
+        match current {
+            Some(snapshot) => {
+                body = body.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.text_primary)
-                                .child(source.name.clone()),
+                                .child(snapshot_title(snapshot)),
                         )
-                        .child(
+                        .when(!snapshot.account_label.trim().is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child(snapshot.account_label.trim().to_string()),
+                            )
+                        }),
+                );
+                let has_metrics =
+                    !snapshot.metrics.is_empty() || !snapshot.supplements.is_empty();
+                if !has_metrics && !snapshot.error.trim().is_empty() {
+                    body = body.child(
+                        div()
+                            .text_xs()
+                            .line_height(px(16.0))
+                            .text_color(p.danger_text)
+                            .child(snapshot.error.trim().to_string()),
+                    );
+                } else {
+                    let metrics = sort_metrics(&snapshot.metrics);
+                    if metrics.is_empty() && snapshot.supplements.is_empty() {
+                        body = body.child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_tertiary)
-                                .child(format!("暂无配额数据 · {}", source.preset)),
-                        ),
+                                .child("暂无数据"),
+                        );
+                    }
+                    for metric in metrics {
+                        let percent = metric_percent(metric);
+                        let tone = usage_tone(percent);
+                        let color = tone_color(tone, p);
+                        let share = ring_share(metric, &display_mode);
+                        let value_color = match tone {
+                            UsageTone::Idle => p.text_secondary,
+                            _ => color,
+                        };
+                        body = body.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .flex_shrink_0()
+                                        .child(my_gpui_kit::canvas(
+                                            move |_, _, _| (),
+                                            move |bounds, (), window, _| {
+                                                let center = point(
+                                                    px(bounds.origin.x.as_f32()
+                                                        + bounds.size.width.as_f32() / 2.0),
+                                                    px(bounds.origin.y.as_f32()
+                                                        + bounds.size.height.as_f32() / 2.0),
+                                                );
+                                                paint_ring(
+                                                    window,
+                                                    center,
+                                                    12.0,
+                                                    3.0,
+                                                    1.0,
+                                                    my_gpui_kit::with_alpha(p.solid_fg, 0.12),
+                                                );
+                                                paint_ring(window, center, 12.0, 3.0, share, color);
+                                            },
+                                        ).size_full()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .child(metric_label(metric)),
+                                        )
+                                        .when_some(reset_text(metric), |col, text| {
+                                            col.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_tertiary)
+                                                    .child(text),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(value_color)
+                                        .font_features(tabular_digits())
+                                        .child(metric_value_text(metric, &display_mode)),
+                                ),
+                        );
+                    }
+                    if !snapshot.supplements.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_tertiary)
+                                .child("补充指标"),
+                        );
+                        for metric in sort_metrics(&snapshot.supplements) {
+                            let tone = usage_tone(metric_percent(metric));
+                            let value_color = match tone {
+                                UsageTone::Idle => p.text_secondary,
+                                _ => tone_color(tone, p),
+                            };
+                            body = body.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(metric_label(metric)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(value_color)
+                                        .font_features(tabular_digits())
+                                        .child(metric_value_text(metric, &display_mode)),
+                                ),
+                            );
+                        }
+                    }
+                    // 有指标但另一通道失败（如双通道部分成功）时，指标照常展示，
+                    // 错误作为附注跟在下面，不能把已查到的额度整体盖掉。
+                    if !snapshot.error.trim().is_empty() {
+                        body = body.child(
+                            div()
+                                .text_xs()
+                                .line_height(px(16.0))
+                                .text_color(p.danger_text)
+                                .child(snapshot.error.trim().to_string()),
+                        );
+                    }
+                }
+            }
+            None => {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(if loading {
+                            "正在查询配额…"
+                        } else {
+                            "未配置配额查询，暂无数据"
+                        }),
                 );
             }
         }
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .line_height(px(14.0))
+                    .text_color(p.text_tertiary)
+                    .child("每 30 秒自动刷新"),
+            )
+            .child({
+                let weak = cx.weak_entity();
+                my_gpui_kit::MyButton::new("float-panel-open-quota")
+                    .label("配额设置")
+                    .small()
+                    .on_click(move |window, cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |this, cx| {
+                                this.open_quota_settings(window, cx);
+                            });
+                        }
+                    })
+            });
         div()
             .id("float-ball-panel")
             .test_support()
@@ -1122,52 +1851,9 @@ impl Render for FloatBallPanelView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("配额"),
-                            )
-                            .when(pinned, |header| {
-                                header.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .rounded(px(999.0))
-                                        .border_1()
-                                        .border_color(p.accent)
-                                        .text_xs()
-                                        .text_color(p.accent)
-                                        .child("已固定"),
-                                )
-                            }),
-                    )
-                    .child(list)
-                    .child(
-                        div()
-                            .text_xs()
-                            .line_height(px(16.0))
-                            .text_color(p.text_tertiary)
-                            .child("GPUI 端暂未接入配额查询，实时配额暂不可用；可在设置中查看配额源配置。"),
-                    )
-                    .child({
-                        let weak = cx.weak_entity();
-                        my_gpui_kit::MyButton::new("float-panel-open-quota")
-                            .label("打开配额设置")
-                            .small()
-                            .on_click(move |window, cx| {
-                                if let Some(view) = weak.upgrade() {
-                                    view.update(cx, |this, cx| {
-                                        this.open_quota_settings(window, cx);
-                                    });
-                                }
-                            })
-                    }),
+                    .child(header)
+                    .child(body)
+                    .child(footer),
             )
     }
 }
@@ -1263,7 +1949,7 @@ fn menu_row(
 
 impl Render for FloatBallMenuView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let pin_label = if self.pinned { "取消固定" } else { "固定面板" };
         div()
             .id("float-ball-menu")
@@ -1305,16 +1991,103 @@ impl Render for FloatBallMenuView {
 mod tests {
     use super::*;
 
+    fn metric(kind: &str, window: &str, used_percent: Option<f64>) -> QuotaMetric {
+        QuotaMetric {
+            key: "k".into(),
+            kind: kind.into(),
+            window: window.into(),
+            used_percent,
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn panel_card_grows_with_enabled_sources() {
-        let empty = panel_card_size(0);
-        let one = panel_card_size(1);
-        let two = panel_card_size(2);
-        let capped = panel_card_size(9);
-        assert!(one.height > empty.height);
-        assert!(two.height > one.height);
-        assert_eq!(capped, panel_card_size(4));
-        assert_eq!(empty.width, px(260.0));
+    fn panel_card_grows_with_sources_and_metrics() {
+        let empty = panel_card_size(0, None, false);
+        let no_metrics = panel_card_size(1, Some(&QuotaSnapshot::new("p1", "一")), false);
+        let mut snapshot = QuotaSnapshot::new("p1", "一");
+        snapshot.metrics = vec![
+            metric("percent", "fiveHour", Some(20.0)),
+            metric("percent", "week", Some(40.0)),
+        ];
+        let two_metrics = panel_card_size(1, Some(&snapshot), false);
+        let capped = panel_card_size(9, Some(&snapshot), false);
+        assert_eq!(empty.height, px(150.0));
+        assert_eq!(no_metrics.height, px(150.0));
+        assert!(two_metrics.height > no_metrics.height);
+        assert_eq!(capped.height, px(232.0));
+        assert_eq!(empty.width, px(280.0));
+    }
+
+    #[test]
+    fn ring_metrics_pick_top_two_share_metrics_sorted() {
+        let metrics = vec![
+            metric("count", "fiveHour", Some(10.0)),
+            metric("percent", "week", Some(30.0)),
+            metric("percent", "fiveHour", Some(50.0)),
+            metric("percent", "month", None),
+        ];
+        let rings = ring_metrics(&metrics);
+        assert_eq!(rings.len(), 2);
+        assert_eq!(rings[0].window, "fiveHour");
+        assert_eq!(rings[1].window, "week");
+    }
+
+    #[test]
+    fn usage_tone_thresholds_follow_used_percent() {
+        assert_eq!(usage_tone(None), UsageTone::Idle);
+        assert_eq!(usage_tone(Some(69.9)), UsageTone::Accent);
+        assert_eq!(usage_tone(Some(70.0)), UsageTone::Warning);
+        assert_eq!(usage_tone(Some(90.0)), UsageTone::Danger);
+    }
+
+    #[test]
+    fn ring_share_and_display_follow_display_mode() {
+        let m = metric("percent", "fiveHour", Some(35.0));
+        assert!((ring_share(&m, "used") - 0.35).abs() < 1e-4);
+        assert!((ring_share(&m, "remaining") - 0.65).abs() < 1e-4);
+        assert_eq!(ring_display_percent(&m, "used"), 35);
+        assert_eq!(ring_display_percent(&m, "remaining"), 65);
+        assert_eq!(ring_display_percent(&m, "percent"), 35);
+    }
+
+    #[test]
+    fn metric_value_text_matches_tauri_modes() {
+        let mut percent = metric("percent", "fiveHour", Some(35.0));
+        assert_eq!(metric_value_text(&percent, "percent"), "已用 35%");
+        assert_eq!(metric_value_text(&percent, "used"), "已用 35%");
+        assert_eq!(metric_value_text(&percent, "remaining"), "剩余 65%");
+        percent.used = Some(35.0);
+        percent.total = Some(100.0);
+        assert_eq!(metric_value_text(&percent, "remaining"), "剩余 65%");
+        let mut count = metric("count", "fiveHour", Some(35.0));
+        count.used = Some(35.0);
+        count.total = Some(100.0);
+        count.unit = "次".into();
+        assert_eq!(
+            metric_value_text(&count, "used"),
+            "已用 35%（35/100 次）"
+        );
+        assert_eq!(
+            metric_value_text(&count, "remaining"),
+            "剩余 65%（65/100 次）"
+        );
+        let mut credits = metric("credits", "month", None);
+        credits.remaining = Some(1234.5);
+        credits.unit = "积分".into();
+        assert_eq!(metric_value_text(&credits, "used"), "剩余 1,234.50 积分");
+        assert_eq!(format_quota_number(f64::NAN), "—");
+        assert_eq!(format_quota_number(1234567.0), "1,234,567");
+    }
+
+    #[test]
+    fn snapshot_title_joins_provider_and_plan() {
+        let mut snapshot = QuotaSnapshot::new("p1", "智谱");
+        snapshot.plan_name = "Pro".into();
+        assert_eq!(snapshot_title(&snapshot), "智谱 · Pro");
+        snapshot.provider_name = " ".into();
+        snapshot.plan_name = String::new();
+        assert_eq!(snapshot_title(&snapshot), "p1");
     }
 
     #[test]
@@ -1333,58 +2106,6 @@ mod tests {
         assert!((pulse_level(1.0) - 0.5).abs() < 1e-4);
     }
 
-    #[test]
-    fn enabled_quota_sources_filters_disabled_and_uses_provider_name() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path().join("home");
-        std::fs::create_dir_all(home.join(".omp/agent")).unwrap();
-        let dirs = AppDirs::new(
-            "float-ball-test",
-            temp.path().join("data"),
-            temp.path().join("config"),
-            temp.path().join("local"),
-            Some(home),
-        );
-        assert!(omp_core::app_state::initialize(&dirs));
-        let mut enabled = omp_core::quota::QuotaSource {
-            provider_id: "p1".into(),
-            provider_name: "供应商一".into(),
-            enabled: true,
-            preset: "generic-http".into(),
-            ..Default::default()
-        };
-        let disabled = omp_core::quota::QuotaSource {
-            provider_id: "p2".into(),
-            enabled: false,
-            ..Default::default()
-        };
-        let mut unnamed = omp_core::quota::QuotaSource {
-            provider_id: "p3".into(),
-            enabled: true,
-            preset: "newapi-balance".into(),
-            ..Default::default()
-        };
-        omp_core::quota::save_sources(&dirs, &[enabled.clone(), disabled, unnamed.clone()])
-            .unwrap();
-        let rows = enabled_quota_sources(&dirs);
-        assert_eq!(
-            rows,
-            vec![
-                QuotaSourceRow {
-                    name: "供应商一".into(),
-                    preset: "generic-http".into()
-                },
-                QuotaSourceRow {
-                    name: "p3".into(),
-                    preset: "newapi-balance".into()
-                },
-            ]
-        );
-        enabled.enabled = false;
-        unnamed.enabled = false;
-        omp_core::quota::save_sources(&dirs, &[enabled, unnamed]).unwrap();
-        assert!(enabled_quota_sources(&dirs).is_empty());
-    }
 
     #[test]
     fn ball_bounds_sit_inside_the_window_with_transparent_inset() {

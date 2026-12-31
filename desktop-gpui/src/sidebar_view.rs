@@ -2,13 +2,13 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::ext::Draggable;
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity,
+    div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity, Image, ImageFormat,
     InteractiveElement as _, IntoElement, MyButton, MyIcon, MyIconButton,
-    MyMenuItem, MyPopover, ParentElement as _, Render, Role, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    MyMenuItem, MyPopover, ObjectFit, ParentElement as _, Render, Role, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
 };
 use omp_core::sidebar_state::{LabelColor, ProjectMeta, ProjectsState, SidebarViewMode};
 
@@ -16,6 +16,17 @@ use crate::compact_menu::CompactMenu;
 use crate::sidebar_actions::{extra_dirs_blocked, RecycleKind};
 use crate::sidebar_model::{path_label, project_type_label, Filter, SidebarModel};
 use crate::workbench::Workbench;
+
+/// 侧栏左上角的应用图标：与 exe/托盘图标同源的 512px PNG，进程内只解码一次。
+fn app_icon_image() -> &'static std::sync::Arc<Image> {
+    static ICON: std::sync::LazyLock<std::sync::Arc<Image>> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../icons/icon.png").to_vec(),
+        ))
+    });
+    &ICON
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -45,7 +56,6 @@ impl View {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Panel {
     None,
-    Settings,
     Recycle,
     Flows,
     Schedules,
@@ -63,6 +73,7 @@ enum ConfirmKind {
     RemoveProject(String),
     ArchiveProject(String),
     RemoveSchedule(String),
+    RemoveIdleTask(String),
     RemoveWorktree {
         workspace: String,
         worktree: crate::project_ops::WorktreeInfo,
@@ -71,6 +82,7 @@ enum ConfirmKind {
         old: String,
         new: String,
     },
+    ReleaseIdle,
 }
 #[derive(Clone, Debug)]
 enum PickTarget {
@@ -230,24 +242,37 @@ impl ScheduleDraft {
         Ok(expression)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum TaskTab {
+    #[default]
+    Schedules,
+    Idle,
+}
+
 #[derive(Default)]
 struct ManagementPanels {
     schedules: Option<crate::management::SchedulesState>,
+    task_tab: TaskTab,
+    idle_page: usize,
+    idle_history: bool,
+    idle_history_page: usize,
+    idle_result_for: Option<String>,
     flows: Option<crate::management::FlowLibraryState>,
-    due: Option<Vec<crate::management::DueSchedule>>,
     error: Option<String>,
     notice: Option<String>,
     loading: bool,
     editor_pending: bool,
-    model_provider: String,
     editor: Option<ScheduleDraft>,
     history_for: Option<String>,
     optimizing: bool,
+    model_query: String,
+    model_picker_active: Option<String>,
+    model_search: Option<Entity<my_gpui_kit::component::input::InputState>>,
     inputs: Vec<Entity<my_gpui_kit::component::input::InputState>>,
     prompt: Option<Entity<my_gpui_kit::component::input::TextareaState>>,
     input_subscriptions: Vec<my_gpui_kit::Subscription>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SessionRunState {
     Running,
     Done,
@@ -526,9 +551,14 @@ impl SidebarView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let dirs = self.workbench.read(cx).dirs.clone();
+        let (dirs, active_cwd) = {
+            let workbench = self.workbench.read(cx);
+            (workbench.dirs.clone(), workbench.active_cwd.clone())
+        };
         if let Err(error) = self.model.state.save(&dirs) {
             self.error = Some(error);
+        } else {
+            crate::app_ui_actions::sync_cross_session_config_from_dirs(&dirs, active_cwd.as_deref());
         }
         cx.notify();
     }
@@ -547,7 +577,7 @@ impl SidebarView {
         let wb = self.workbench.read(cx);
         (
             wb.running.get(id).copied().unwrap_or(false),
-            wb.failures.contains_key(id),
+            wb.is_abnormal_session(id),
         )
     }
 
@@ -555,14 +585,17 @@ impl SidebarView {
         let wb = self.workbench.read(cx);
         if wb.running.get(id).copied().unwrap_or(false) {
             SessionRunState::Running
-        } else if wb.failures.contains_key(id) {
+        } else if wb.is_abnormal_session(id) {
             SessionRunState::Failed
-        } else if wb.transcripts.get(id).is_some_and(|transcript| {
-            transcript
-                .messages
-                .iter()
-                .any(|message| message.role == "assistant")
-        }) {
+        } else if wb.alive.contains(id)
+            && wb.transcripts.get(id).is_some_and(|transcript| {
+                transcript
+                    .messages
+                    .iter()
+                    .any(|message| message.role == "assistant")
+            })
+        {
+            // 绿/黄点只属于存活会话；停止后进程已退，不能再留点。
             SessionRunState::Done
         } else {
             SessionRunState::Stopped
@@ -623,6 +656,8 @@ impl SidebarView {
     fn open_session(&mut self, task: &omp_core::catalog::SessionMeta, cx: &mut Context<Self>) {
         self.workbench
             .update(cx, |wb, cx| wb.open_session(task, cx));
+        // 侧栏不观察 workbench，需主动重绘，否则高亮要等下一次 tick 才切换。
+        cx.notify();
     }
 
     /// 关闭定时任务弹窗时清掉编辑草稿、执行记录视图与输入订阅，下次打开回到列表态。
@@ -632,7 +667,15 @@ impl SidebarView {
         }
         self.management.editor = None;
         self.management.history_for = None;
+        self.management.task_tab = TaskTab::Schedules;
+        self.management.idle_page = 0;
+        self.management.idle_history = false;
+        self.management.idle_history_page = 0;
+        self.management.idle_result_for = None;
         self.management.optimizing = false;
+        self.management.model_query.clear();
+        self.management.model_picker_active = None;
+        self.management.model_search = None;
         self.management.input_subscriptions.clear();
         self.management.inputs.clear();
         self.management.prompt = None;
@@ -693,7 +736,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let refresh = MyButton::new("worktree-refresh")
             .label("刷新")
             .small()
@@ -1585,6 +1628,7 @@ impl SidebarView {
         self.auto_archive_idle(cx);
         self.expire_archived(cx);
         changed |= self.run_due_schedules(cx);
+        changed |= self.run_idle_tasks(cx);
         if changed {
             cx.notify();
         }
@@ -1608,6 +1652,7 @@ impl SidebarView {
             .update(cx, |wb, _| std::mem::take(&mut wb.management_changed))
         {
             self.load_management(cx);
+            self.run_idle_tasks(cx);
             changed = true;
         }
         if let Some(receiver) = &self.perf_receiver {
@@ -1670,7 +1715,7 @@ impl SidebarView {
             InputTarget::NewSession => self.new_session(cx),
             InputTarget::RenameSession(id) => {
                 self.workbench
-                    .update(cx, |wb, _| wb.rename(id.clone(), value.trim().into()));
+                    .update(cx, |wb, cx| wb.rename(id.clone(), value.trim().into(), cx));
                 let dirs = self.workbench.read(cx).dirs.clone();
                 let result = self.model.rename_session(&dirs, &id, value.trim());
                 self.persist_model(result, cx);
@@ -1781,7 +1826,6 @@ enum SidebarEvent {
     ScheduleEnabledChange(bool),
     ScheduleCwdChange(String),
     ScheduleModelChange(String),
-    ScheduleModelProviderChange(String),
     ScheduleThinkingChange(String),
     ScheduleModeChange(String),
     ScheduleCronPresetChange(usize),
@@ -1797,7 +1841,17 @@ enum SidebarEvent {
     DeleteSchedule(String),
     SaveSchedule,
     RunSchedule(String),
-    CheckDue,
+    TaskTab(TaskTab),
+    IdlePage(usize),
+    IdleHistoryPage(usize),
+    OpenIdleHistory,
+    CloseIdleHistory,
+    ToggleIdlePaused(String, bool),
+    RunIdleTask(String),
+    ViewIdleResult(String),
+    CloseIdleResult,
+    DeleteIdleTask(String),
+    ArchiveIdleTask(String),
     /// 打开全局命令面板（侧栏「搜索 Ctrl+K」入口）。
     OpenPalette,
     /// 定位当前活动会话：展开分组并滚到那一行。
@@ -1806,8 +1860,8 @@ enum SidebarEvent {
     FoldAll,
     /// 顶排「用量统计」：刷新用量并跳到设置中心的使用统计页。
     OpenUsagePage,
-    /// 组头的项目文件树入口。
-    OpenFileTree(String),
+    /// 组头的项目文件树入口：打开副窗口的文件树标签。
+    OpenFileTree,
     /// 页脚「远程访问」。
     OpenRemoteAccess,
     /// 页脚「反馈」。
@@ -1849,16 +1903,19 @@ impl SidebarView {
             SidebarEvent::FoldAll => self.toggle_fold_all(cx),
             SidebarEvent::OpenUsagePage => {
                 self.pending_usage = true;
-                self.open_panel(Panel::Settings, cx);
                 self.settings.update(cx, |settings, cx| {
                     settings.domain = "data".into();
                     settings.page = "data.usage".into();
                     settings.selected_field = None;
                     cx.notify();
                 });
+                self.workbench
+                    .update(cx, |_, cx| cx.emit(crate::workbench::UiEvent::OpenSettings));
             }
-            SidebarEvent::OpenFileTree(cwd) => {
-                self.open_panel(Panel::Worktree(cwd), cx);
+            SidebarEvent::OpenFileTree => {
+                self.workbench.update(cx, |_, cx| {
+                    cx.emit(crate::workbench::UiEvent::OpenFileTree)
+                });
             }
             SidebarEvent::OpenRemoteAccess => {
                 self.panel = Panel::Remote;
@@ -2071,6 +2128,7 @@ impl SidebarView {
                         ConfirmKind::Archive(ids) => self.archive_sessions(ids, cx),
                         ConfirmKind::Delete(ids) => self.delete_archived(ids, cx),
                         ConfirmKind::RemoveSchedule(id) => self.remove_schedule(&id, cx),
+                        ConfirmKind::RemoveIdleTask(id) => self.remove_idle_task(&id, cx),
                         ConfirmKind::RemoveProject(cwd) => {
                             self.model.state.projects.remove(&cwd);
                             self.model.state.project_order.retain(|path| path != &cwd);
@@ -2134,6 +2192,19 @@ impl SidebarView {
                                 Err(error) => self.error = Some(error),
                             }
                         }
+                        ConfirmKind::ReleaseIdle => {
+                            let released = self
+                                .workbench
+                                .update(cx, |wb, _| wb.release_idle_sessions());
+                            if released > 0 {
+                                my_gpui_kit::services::toast_success(cx, format!("已结束 {released} 个空闲会话进程"));
+                            } else {
+                                let message = self.release_nothing_message(cx);
+                                my_gpui_kit::services::toast_info(cx, message);
+                            }
+                            // 侧栏不观察 workbench：主动重绘，否则行内状态要等下一次 tick。
+                            cx.notify();
+                        }
                         ConfirmKind::RepathProject { old, new } => {
                             let rekeyed = crate::sidebar_actions::rekey_project_state(
                                 &mut self.model.state,
@@ -2185,6 +2256,7 @@ impl SidebarView {
             SidebarEvent::ToggleGroup(cwd) => {
                 let dirs = self.workbench.read(cx).dirs.clone();
                 let result = self.model.toggle_group(&dirs, &cwd);
+                self.expanded.remove(&cwd);
                 self.persist_model(result, cx);
             }
             SidebarEvent::ToggleTag(tag) => {
@@ -2246,8 +2318,12 @@ impl SidebarView {
                     cx.notify();
                     return;
                 }
+                if action == "settings" {
+                    self.workbench
+                        .update(cx, |_, cx| cx.emit(crate::workbench::UiEvent::OpenSettings));
+                    return;
+                }
                 self.panel = match action.as_str() {
-                    "settings" => Panel::Settings,
                     "recycle" => Panel::Recycle,
                     "flows" => {
                         self.open_panel(Panel::Flows, cx);
@@ -2306,20 +2382,16 @@ impl SidebarView {
                 }
             }
             SidebarEvent::ScheduleModelChange(value) => {
+                let levels = self.workbench.read(cx).thinking_options_for(&value);
                 if let Some(editor) = &mut self.management.editor {
                     editor.model = value;
-                }
-            }
-            SidebarEvent::ScheduleModelProviderChange(value) => {
-                self.management.model_provider = value.clone();
-                if let Some(editor) = &mut self.management.editor {
-                    let current = editor
-                        .model
-                        .split_once('/')
-                        .map(|(provider, _)| provider.to_string())
-                        .unwrap_or_default();
-                    if !value.is_empty() && current != value {
-                        editor.model.clear();
+                    if !editor.thinking.trim().is_empty()
+                        && !levels.is_empty()
+                        && !levels
+                            .iter()
+                            .any(|level| level.eq_ignore_ascii_case(editor.thinking.trim()))
+                    {
+                        editor.thinking = levels.last().cloned().unwrap_or_default();
                     }
                 }
             }
@@ -2395,7 +2467,45 @@ impl SidebarView {
                 self.management.prompt = None;
             }
             SidebarEvent::RunSchedule(id) => self.run_schedule(id, cx),
-            SidebarEvent::CheckDue => self.check_due(cx),
+            SidebarEvent::TaskTab(tab) => {
+                self.management.task_tab = tab;
+                self.management.idle_history = false;
+                self.management.idle_result_for = None;
+                self.management.editor = None;
+                self.management.history_for = None;
+            }
+            SidebarEvent::IdlePage(page) => self.management.idle_page = page.max(1),
+            SidebarEvent::IdleHistoryPage(page) => {
+                self.management.idle_history_page = page.max(1)
+            }
+            SidebarEvent::OpenIdleHistory => {
+                self.management.idle_history = true;
+                self.management.idle_history_page = 1;
+                self.management.idle_result_for = None;
+            }
+            SidebarEvent::CloseIdleHistory => {
+                self.management.idle_history = false;
+                self.management.idle_result_for = None;
+            }
+            SidebarEvent::ToggleIdlePaused(id, paused) => self.toggle_idle_paused(id, paused, cx),
+            SidebarEvent::RunIdleTask(id) => self.run_idle_task(id, cx),
+            SidebarEvent::ViewIdleResult(id) => self.management.idle_result_for = Some(id),
+            SidebarEvent::CloseIdleResult => self.management.idle_result_for = None,
+            SidebarEvent::DeleteIdleTask(id) => {
+                let name = self
+                    .management
+                    .schedules
+                    .as_ref()
+                    .and_then(|state| state.idle_tasks.iter().find(|task| task.id == id))
+                    .map(|task| task.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                self.confirm = Some(Confirm {
+                    kind: ConfirmKind::RemoveIdleTask(id.clone()),
+                    title: "删除闲时任务".into(),
+                    message: format!("将删除闲时任务「{name}」；可在回收站恢复。"),
+                })
+            }
+            SidebarEvent::ArchiveIdleTask(id) => self.archive_idle_task(id, cx),
             SidebarEvent::UsageToggle => {
                 self.usage_open = !self.usage_open;
                 self.sync_usage(cx);
@@ -2490,23 +2600,46 @@ impl SidebarView {
     }
 
     fn release_idle(&mut self, cx: &mut Context<Self>) {
-        let ids: Vec<String> = self
-            .model
-            .sessions
-            .iter()
-            .filter(|task| {
-                !self.model.archived_ids.contains(&task.id) && !self.status(&task.id, cx).0
-            })
-            .map(|task| task.id.clone())
-            .collect();
-        let registry = omp_core::agent::shared_registry();
-        let mut released = 0;
-        for id in ids {
-            if omp_core::agent::stop_agent_process(registry, &id) {
-                released += 1;
-            }
+        let candidates = self.workbench.read(cx).idle_session_ids().len();
+        if candidates == 0 {
+            let message = self.release_nothing_message(cx);
+            my_gpui_kit::services::toast_info(cx, message);
+            return;
         }
-        self.notice = Some(format!("已释放 {released} 个空闲会话进程"));
+        self.confirm = Some(Confirm {
+            kind: ConfirmKind::ReleaseIdle,
+            title: "释放内存".into(),
+            message: format!(
+                "将结束 {candidates} 个空闲的后台会话进程，释放它们占用的内存。会话记录保留，重新点开即恢复。正在运行的会话不受影响。"
+            ),
+        });
+        cx.notify();
+    }
+
+    /// 没有可释放候选时指出占用最大的会话，避免按钮看起来像坏了。
+    fn release_nothing_message(&self, cx: &Context<Self>) -> String {
+        let labels = crate::perf_panel::session_labels(
+            &self.model.sessions,
+            Some(&self.model.state),
+            self.workbench.read(cx).session_id_aliases(),
+        );
+        let top = self
+            .perf
+            .as_ref()
+            .and_then(|perf| perf.sessions.iter().max_by_key(|s| s.working_set_bytes));
+        let Some(top) = top else {
+            return "没有空闲的后台会话可释放".into();
+        };
+        let name = labels
+            .get(&top.tab_id)
+            .map(|label| label.title.trim())
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| top.tab_id.clone());
+        format!(
+            "没有空闲的后台会话可释放。当前占用最大的是正在跑的会话：{name} {}——它跑完或你手动停止后才会释放。",
+            crate::perf_panel::format_usage(top.working_set_bytes)
+        )
     }
 
     fn expire_archived(&mut self, cx: &mut Context<Self>) {
@@ -2548,6 +2681,18 @@ impl SidebarView {
                 &self.model.state.project_order,
                 &visible,
             );
+            // 跨置顶/非置顶段拖动：让项目跟随目标段，否则分段排序会把落点弹回原位。
+            let target_pinned = self.model.is_project_pinned(&target);
+            if self.model.is_project_pinned(&dragged) != target_pinned {
+                if target_pinned {
+                    self.model
+                        .state
+                        .pinned_projects
+                        .insert(dragged.clone(), true);
+                } else {
+                    self.model.state.pinned_projects.remove(&dragged);
+                }
+            }
             self.save(cx);
         }
     }
@@ -2604,10 +2749,14 @@ impl SidebarView {
         };
         match action {
             "open" => self.open_session(&task, cx),
-            "stop" => self.workbench.update(cx, |wb, cx| {
-                wb.actor
-                    .send(crate::session_actor::Command::Shutdown { task_id: id.into() })
-            }),
+            "stop" => {
+                self.workbench.update(cx, |wb, cx| {
+                    wb.shutdown_session(id);
+                    cx.notify();
+                });
+                // 侧栏不观察 workbench，需主动重绘，否则关闭按钮要等下一次 tick 才消失。
+                cx.notify();
+            }
             "restore" => {
                 if self.status(&id, cx).0 {
                     self.error = Some("运行中会话不能从回收站恢复".into());
@@ -2669,6 +2818,7 @@ impl SidebarView {
             "clear_abnormal" => {
                 self.workbench.update(cx, |wb, cx| {
                     wb.failures.remove(id);
+                    wb.acknowledge_session(id);
                     cx.notify();
                 });
             }
@@ -2804,6 +2954,41 @@ fn next_management_session_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+fn idle_status_label(status: crate::management::IdleTaskStatus) -> &'static str {
+    match status {
+        crate::management::IdleTaskStatus::Pending => "待执行",
+        crate::management::IdleTaskStatus::Running => "执行中",
+        crate::management::IdleTaskStatus::Succeeded => "已完成",
+        crate::management::IdleTaskStatus::Failed => "失败",
+    }
+}
+
+fn idle_status_tone(status: crate::management::IdleTaskStatus) -> my_gpui_kit::MyTone {
+    match status {
+        crate::management::IdleTaskStatus::Pending => my_gpui_kit::MyTone::Neutral,
+        crate::management::IdleTaskStatus::Running => my_gpui_kit::MyTone::Info,
+        crate::management::IdleTaskStatus::Succeeded => my_gpui_kit::MyTone::Success,
+        crate::management::IdleTaskStatus::Failed => my_gpui_kit::MyTone::Danger,
+    }
+}
+
+/// 闲时任务列表的固定列宽（逻辑像素）：项目、发起/执行时间、状态。
+const IDLE_COL_PROJECT: f32 = 120.0;
+const IDLE_COL_TIME: f32 = 100.0;
+const IDLE_COL_STATUS: f32 = 72.0;
+
+/// 表头与行共用同一列宽；固定列不收缩，空间不足时只压缩任务名列。
+fn idle_fixed_col(width: f32, child: impl IntoElement) -> impl IntoElement {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(child)
+}
+
 fn schedule_status(status: crate::management::ScheduleRunStatus) -> &'static str {
     match status {
         crate::management::ScheduleRunStatus::Running => "运行中",
@@ -2837,10 +3022,39 @@ fn schedule_icon_action(
     let weak = weak.clone();
     my_gpui_kit::MyIconButton::new(id, icon)
         .size(px(crate::ui_metrics::icon::BUTTON))
+        .hit_size(px(24.0))
         .accessibility_label(label)
         .tooltip(label)
         .disabled(disabled)
         .on_click(move |_, cx| weak_emit(&weak, event.clone(), cx))
+}
+
+fn schedule_select_trigger(
+    p: my_gpui_kit::Palette,
+    label: impl Into<my_gpui_kit::SharedString>,
+) -> my_gpui_kit::AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(p.control_border)
+        .bg(p.bg_surface)
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_sm()
+        .text_color(p.text_primary)
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(
+            MyIcon::new("ChevronDown")
+                .size(px(14.0))
+                .color(p.text_tertiary),
+        )
+        .into_any_element()
 }
 
 fn schedule_input_row(
@@ -2851,6 +3065,33 @@ fn schedule_input_row(
         Some(state) => my_gpui_kit::MyFieldRow::new(label)
             .child(my_gpui_kit::MyInput::new(state))
             .into_any_element(),
+        None => div().into_any_element(),
+    }
+}
+
+fn schedule_sub_field(
+    p: my_gpui_kit::Palette,
+    label: &'static str,
+    control: impl IntoElement,
+) -> my_gpui_kit::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .min_w_0()
+        .flex_1()
+        .child(div().text_xs().text_color(p.text_secondary).child(label))
+        .child(control)
+        .into_any_element()
+}
+
+fn schedule_sub_input(
+    p: my_gpui_kit::Palette,
+    label: &'static str,
+    input: Option<&Entity<my_gpui_kit::component::input::InputState>>,
+) -> my_gpui_kit::AnyElement {
+    match input {
+        Some(state) => schedule_sub_field(p, label, my_gpui_kit::MyInput::new(state)),
         None => div().into_any_element(),
     }
 }
@@ -2877,6 +3118,101 @@ fn format_time(ms: i64) -> String {
             .unwrap_or_else(|| ms.to_string())
     }
 }
+#[derive(Clone, Debug, Default)]
+struct ScheduleSuggestion {
+    name: String,
+    time: String,
+    cron: String,
+    prompt: String,
+}
+
+fn normalize_hhmm(raw: &str) -> Option<String> {
+    let (hour, minute) = raw.trim().split_once(':')?;
+    let hour: u32 = hour.trim().parse().ok()?;
+    let minute: u32 = minute.trim().parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some(format!("{hour:02}:{minute:02}"))
+}
+
+fn parse_schedule_suggestion(raw: &str) -> Option<ScheduleSuggestion> {
+    let text = raw.trim();
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text[start..=end]).ok()?;
+    let field = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let suggestion = ScheduleSuggestion {
+        name: field(&["name", "title"]),
+        time: field(&["time", "scheduleTime"]),
+        cron: field(&["cron"]),
+        prompt: field(&["prompt", "content"]),
+    };
+    if suggestion.name.is_empty()
+        && suggestion.time.is_empty()
+        && suggestion.cron.is_empty()
+        && suggestion.prompt.is_empty()
+    {
+        None
+    } else {
+        Some(suggestion)
+    }
+}
+
+fn schedule_optimize_instruction(editor: &ScheduleDraft) -> String {
+    let name = editor.name.trim();
+    let prompt = editor.prompt.trim();
+    let schedule = editor
+        .effective_cron()
+        .map(|cron| format!("{cron}（{}）", crate::management::cron_describe(&cron)))
+        .unwrap_or_else(|_| "未填写".to_string());
+    format!(
+        "请根据已填写信息完善一个定时任务，只返回 JSON 对象，不要 Markdown、不要解释。\n\
+格式：{{\"name\":\"简洁任务名（20 字以内）\",\"time\":\"HH:mm\",\"prompt\":\"可直接执行的完整提示词\"}}\n\
+要求：保留已填写内容的原意、约束和技术细节；优化已有执行内容；未填写的内容按上下文合理补全；不要执行任务。\n\
+已填写信息：\n任务名：{}\n执行时间：{schedule}\n执行内容：{}",
+        if name.is_empty() { "未填写" } else { name },
+        if prompt.is_empty() { "未填写" } else { prompt },
+    )
+}
+
+fn apply_schedule_suggestion(editor: &mut ScheduleDraft, suggestion: &ScheduleSuggestion) {
+    if editor.name.trim().is_empty() && !suggestion.name.is_empty() {
+        editor.name = suggestion.name.clone();
+    }
+    match editor.cron_preset {
+        0..=3 if editor.cron_time.trim().is_empty() => {
+            if let Some(time) = normalize_hhmm(&suggestion.time) {
+                editor.cron_time = time;
+            }
+        }
+        6 if editor.cron.trim().is_empty() => {
+            if !suggestion.cron.trim().is_empty() {
+                editor.cron = suggestion.cron.trim().to_string();
+            } else if let Some(time) = normalize_hhmm(&suggestion.time) {
+                if let Some((hour, minute)) = time.split_once(':') {
+                    let hour: u8 = hour.parse().unwrap_or(9);
+                    let minute: u8 = minute.parse().unwrap_or(0);
+                    editor.cron = format!("{minute} {hour} * * *");
+                }
+            }
+        }
+        _ => {}
+    }
+    if !suggestion.prompt.is_empty() {
+        editor.prompt = suggestion.prompt.clone();
+    }
+}
+
 fn schedule_task_from_draft(
     editor: &ScheduleDraft,
     existing: Option<&crate::management::ScheduleTask>,
@@ -2920,7 +3256,11 @@ impl SidebarView {
         self.management.loading = true;
         let dirs = self.workbench.read(cx).dirs.clone();
         match crate::management::load_schedules(&dirs) {
-            Ok(schedules) => self.management.schedules = Some(schedules),
+            Ok(schedules) => {
+                let badges = crate::management::idle_badge_counts(&schedules);
+                self.management.schedules = Some(schedules);
+                self.workbench.update(cx, |wb, _| wb.idle_badges = badges);
+            }
             Err(error) => self.management.error = Some(error),
         }
         match crate::management::load_flows(&dirs) {
@@ -2941,26 +3281,7 @@ impl SidebarView {
         command: crate::management::ManagementCommand,
         cx: &mut Context<Self>,
     ) -> Result<bool, String> {
-        let (name, cwd, prompt, model, thinking, mode, attachments, run_id) = match command {
-            crate::management::ManagementCommand::StartSession {
-                name,
-                cwd,
-                prompt,
-                model,
-                thinking,
-                mode,
-                attachments,
-                run_id,
-            } => (
-                name,
-                cwd,
-                prompt,
-                model,
-                thinking,
-                mode,
-                attachments,
-                run_id,
-            ),
+        match command {
             crate::management::ManagementCommand::Skipped { reason, .. } => {
                 self.management.notice = Some(reason);
                 return Ok(true);
@@ -2969,52 +3290,10 @@ impl SidebarView {
                 self.management.error = Some(error);
                 return Ok(true);
             }
-        };
-        let task_id = format!("gpui-new-{}-{}", now_ms(), next_management_session_id());
-        let message = if attachments.is_empty() {
-            prompt
-        } else {
-            format!("{prompt}\n\n附件：\n{}", attachments.join("\n"))
-        };
-        {
-            let wb = self.workbench.read(cx);
-            wb.actor.send(crate::session_actor::Command::Open {
-                task_id: task_id.clone(),
-                cwd: cwd.clone(),
-                resume: String::new(),
-                approval_mode: Some(
-                    crate::workbench::approval_mode(&mode)
-                        .unwrap_or("always-ask")
-                        .into(),
-                ),
-                run_id: (!run_id.is_empty()).then_some(run_id),
-                lean: false,
-                max_cost: None,
-            });
-            wb.actor.send(crate::session_actor::Command::Prompt {
-                task_id: task_id.clone(),
-                message: crate::workbench::plan_prompt(
-                    &mode,
-                    self.workbench.read(cx).smart_plan_enabled,
-                    &message,
-                ),
-                model: (!model.is_empty()).then_some(model),
-                thinking: (!thinking.is_empty()).then_some(thinking),
-                images: Vec::new(),
-                max_cost: None,
-                steer: false,
-            });
+            other => self
+                .workbench
+                .update(cx, |wb, cx| wb.open_management_command(other, cx)),
         }
-        self.workbench.update(cx, |wb, cx| {
-            wb.active_id = Some(task_id.clone());
-            wb.active_cwd = Some(cwd);
-            wb.running.insert(task_id.clone(), true);
-            wb.transcripts.insert(task_id.clone(), Default::default());
-            wb.mark_session_starting(&task_id);
-            wb.rename(task_id.clone(), name);
-            cx.notify();
-        });
-        Ok(false)
     }
 
     fn management_result(
@@ -3038,15 +3317,29 @@ impl SidebarView {
     }
 
     fn run_schedule(&mut self, id: String, cx: &mut Context<Self>) {
-        let dirs = self.workbench.read(cx).dirs.clone();
         self.management.history_for = Some(id.clone());
-        self.management_result(crate::management::run_schedule_now(&dirs, &id), cx);
+        match crate::control::execute_sync(
+            "schedules.run",
+            &serde_json::json!({ "id": id }),
+            &self.workbench,
+            &self.settings,
+            cx,
+        ) {
+            Ok(_) => self.management.notice = Some("已创建真实会话并发送首条消息".into()),
+            Err(error) => self.management.error = Some(error),
+        }
+        self.load_management(cx);
     }
 
     fn toggle_schedule(&mut self, id: String, enabled: bool, cx: &mut Context<Self>) {
         let dirs = self.workbench.read(cx).dirs.clone();
-        match crate::management::set_schedule_enabled(&dirs, &id, enabled) {
-            Ok(()) => self.management.error = None,
+        match crate::control::execute_data(
+            &dirs,
+            "schedules.set_enabled",
+            &serde_json::json!({ "id": id, "enabled": enabled }),
+            "",
+        ) {
+            Ok(_) => self.management.error = None,
             Err(error) => self.management.error = Some(error),
         }
         self.load_management(cx);
@@ -3059,9 +3352,8 @@ impl SidebarView {
         let Some(editor) = self.management.editor.clone() else {
             return;
         };
-        let original = editor.prompt.trim().to_string();
-        if original.is_empty() {
-            self.management.error = Some("请先填写执行内容再优化".into());
+        if editor.name.trim().is_empty() && editor.prompt.trim().is_empty() {
+            self.management.error = Some("请先填写任务标题或执行内容再优化".into());
             return;
         }
         let dirs = self.workbench.read(cx).dirs.clone();
@@ -3080,9 +3372,7 @@ impl SidebarView {
                 },
             )
         };
-        let instruction = format!(
-            "请优化下面的任务提示词。保留原语言、目标、约束和技术细节，不执行任务，只返回优化后的提示词正文：\n\n{original}"
-        );
+        let instruction = schedule_optimize_instruction(&editor);
         let target = editor.target.clone();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.management.optimizing = true;
@@ -3100,8 +3390,12 @@ impl SidebarView {
                         Ok(text) => {
                             if let Some(editor) = &mut this.management.editor {
                                 if editor.target == target {
-                                    editor.prompt = text;
-                                    // 下一次 render 走 ensure_schedule_editor 把新文本写回 TextareaState。
+                                    if let Some(suggestion) = parse_schedule_suggestion(&text) {
+                                        apply_schedule_suggestion(editor, &suggestion);
+                                    } else if !text.trim().is_empty() {
+                                        editor.prompt = text;
+                                    }
+                                    // 下一次 render 走 ensure_schedule_editor 把新文本写回输入框。
                                     this.management.editor_pending = true;
                                 }
                             }
@@ -3133,18 +3427,14 @@ impl SidebarView {
         }
     }
 
-    fn check_due(&mut self, cx: &mut Context<Self>) {
-        self.management.due = None;
-        self.run_due_schedules(cx);
-    }
-
     fn new_schedule(&mut self, cx: &mut Context<Self>) {
-        let model = self.workbench.read(cx).selected_model.clone();
-        self.management.model_provider = model
-            .split_once('/')
-            .map(|(provider, _)| provider.to_string())
-            .unwrap_or_default();
+        let (model, thinking) = {
+            let wb = self.workbench.read(cx);
+            (wb.selected_model.clone(), wb.thinking.clone())
+        };
         self.management.history_for = None;
+        self.management.model_query.clear();
+        self.management.model_picker_active = None;
         self.management.editor = Some(ScheduleDraft {
             target: ScheduleEditorTarget::New,
             name: String::new(),
@@ -3164,7 +3454,7 @@ impl SidebarView {
             cron_minute: "0".into(),
             prompt: String::new(),
             model,
-            thinking: String::new(),
+            thinking,
             mode: "编辑".into(),
             attachments: Vec::new(),
             enabled: true,
@@ -3179,11 +3469,8 @@ impl SidebarView {
             .as_ref()
             .and_then(|state| state.tasks.iter().find(|task| task.id == id).cloned());
         self.management.history_for = None;
-        self.management.model_provider = task
-            .as_ref()
-            .and_then(|task| task.model.split_once('/'))
-            .map(|(provider, _)| provider.to_string())
-            .unwrap_or_default();
+        self.management.model_query.clear();
+        self.management.model_picker_active = None;
         self.management.editor = task.map(|task| ScheduleDraft {
             target: ScheduleEditorTarget::Edit(task.id.clone()),
             name: task.name,
@@ -3269,6 +3556,30 @@ impl SidebarView {
             .input_subscriptions
             .push(prompt_subscription);
         self.management.prompt = Some(prompt);
+        let model_query = self.management.model_query.clone();
+        let search: Entity<my_gpui_kit::component::input::InputState> =
+            window.use_keyed_state("schedule-model-search", cx, |window, cx| {
+                my_gpui_kit::component::input::InputState::new(window, cx)
+            });
+        if search.read(cx).value().as_ref() != model_query {
+            search.update(cx, |input, cx| input.set_value(model_query, window, cx));
+        }
+        let search_subscription = cx.subscribe(
+            &search,
+            |this: &mut SidebarView,
+             input: Entity<my_gpui_kit::component::input::InputState>,
+             event: &my_gpui_kit::component::input::InputEvent,
+             cx: &mut Context<SidebarView>| {
+                if matches!(event, my_gpui_kit::component::input::InputEvent::Change) {
+                    this.management.model_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        self.management
+            .input_subscriptions
+            .push(search_subscription);
+        self.management.model_search = Some(search);
     }
 
     fn save_schedule(&mut self, cx: &mut Context<Self>) {
@@ -3302,7 +3613,17 @@ impl SidebarView {
             )
         });
         let task = schedule_task_from_draft(&editor, existing, &cron);
-        let result = crate::management::upsert_schedule(&dirs, task);
+        let result = serde_json::to_value(&task)
+            .map_err(|error| format!("定时任务参数无效：{error}"))
+            .and_then(|task| {
+                crate::control::execute_data(
+                    &dirs,
+                    "schedules.save",
+                    &serde_json::json!({ "task": task }),
+                    "",
+                )
+            })
+            .map(|_| ());
         if result.is_ok() {
             self.management.editor = None;
             self.management.input_subscriptions.clear();
@@ -3321,8 +3642,13 @@ impl SidebarView {
 
     fn remove_schedule(&mut self, id: &str, cx: &mut Context<Self>) {
         let dirs = self.workbench.read(cx).dirs.clone();
-        match crate::management::remove_schedule(&dirs, id) {
-            Ok(()) => {
+        match crate::control::execute_data(
+            &dirs,
+            "schedules.delete",
+            &serde_json::json!({ "id": id }),
+            "",
+        ) {
+            Ok(_) => {
                 self.management.notice = Some("定时任务已删除".into());
                 self.management.error = None;
                 if self.management.history_for.as_deref() == Some(id) {
@@ -3332,6 +3658,127 @@ impl SidebarView {
             Err(error) => self.management.error = Some(error),
         }
         self.load_management(cx);
+    }
+
+    /// 闲时任务保存（内容、闲置开关、归档都走同一条控制接口）。
+    fn save_idle_task(&mut self, task: crate::management::IdleTask, cx: &mut Context<Self>) -> bool {
+        let dirs = self.workbench.read(cx).dirs.clone();
+        let payload = serde_json::json!({ "task": task });
+        match crate::control::execute_data(&dirs, "idle_tasks.save", &payload, "") {
+            Ok(_) => {
+                self.management.error = None;
+                self.load_management(cx);
+                true
+            }
+            Err(error) => {
+                self.management.error = Some(error);
+                false
+            }
+        }
+    }
+
+    fn toggle_idle_paused(&mut self, id: String, paused: bool, cx: &mut Context<Self>) {
+        let Some(task) = self
+            .management
+            .schedules
+            .as_ref()
+            .and_then(|state| state.idle_tasks.iter().find(|task| task.id == id).cloned())
+        else {
+            return;
+        };
+        let mut updated = task;
+        updated.paused = paused;
+        if self.save_idle_task(updated, cx) {
+            self.management.notice = Some(if paused {
+                "已设为闲置，不参与闲时自动发起".into()
+            } else {
+                "已取消闲置，恢复闲时自动发起".into()
+            });
+        }
+    }
+
+    fn archive_idle_task(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(task) = self
+            .management
+            .schedules
+            .as_ref()
+            .and_then(|state| state.idle_tasks.iter().find(|task| task.id == id).cloned())
+        else {
+            return;
+        };
+        let mut updated = task;
+        updated.archived = true;
+        if self.save_idle_task(updated, cx) {
+            self.management.notice = Some("闲时任务已归档，可在「查询历史」中查看".into());
+        }
+    }
+
+    fn remove_idle_task(&mut self, id: &str, cx: &mut Context<Self>) {
+        let dirs = self.workbench.read(cx).dirs.clone();
+        match crate::control::execute_data(
+            &dirs,
+            "idle_tasks.delete",
+            &serde_json::json!({ "id": id }),
+            "",
+        ) {
+            Ok(_) => {
+                self.management.notice = Some("闲时任务已删除".into());
+                self.management.error = None;
+                if self.management.idle_result_for.as_deref() == Some(id) {
+                    self.management.idle_result_for = None;
+                }
+            }
+            Err(error) => self.management.error = Some(error),
+        }
+        self.load_management(cx);
+    }
+
+    fn run_idle_task(&mut self, id: String, cx: &mut Context<Self>) {
+        match crate::control::execute_sync(
+            "idle_tasks.run",
+            &serde_json::json!({ "id": id }),
+            &self.workbench,
+            &self.settings,
+            cx,
+        ) {
+            Ok(_) => {
+                self.management.notice = Some("已启动会话并自动发送任务".into());
+                self.management.error = None;
+            }
+            Err(error) => self.management.error = Some(error),
+        }
+        self.load_management(cx);
+    }
+
+    /// 闲时自动发起：运行中任务数不超过阈值时，按发起时间顺序后台启动（不切换当前会话）。
+    fn run_idle_tasks(&mut self, cx: &mut Context<Self>) -> bool {
+        let running = self.workbench.read(cx).running_count();
+        let dirs = self.workbench.read(cx).dirs.clone();
+        match crate::management::claim_idle_tasks(&dirs, running) {
+            Ok(commands) if !commands.is_empty() => {
+                let mut started = 0;
+                for command in commands {
+                    let result = self.workbench.update(cx, |wb, cx| {
+                        wb.open_management_command_with_focus(command, false, cx)
+                    });
+                    match result {
+                        Ok(_) => started += 1,
+                        Err(error) => self.management.error = Some(error),
+                    }
+                }
+                if started > 0 {
+                    self.load_management(cx);
+                    true
+                } else {
+                    false
+                }
+            }
+            Ok(_) => false,
+            Err(error) => {
+                self.management.error = Some(error);
+                true
+            }
+        }
     }
 }
 fn label_dot_color(color: LabelColor) -> my_gpui_kit::Hsla {
@@ -3377,6 +3824,9 @@ fn token_count(value: u64) -> String {
 }
 
 pub(crate) fn relative_time(modified: f64) -> String {
+    if modified <= 0.0 {
+        return "刚刚".into();
+    }
     let elapsed = (now_ms() as f64 / 1000.0 - modified).max(0.0) as i64;
     match elapsed {
         0..=59 => "刚刚".into(),
@@ -3440,10 +3890,16 @@ fn sidebar_action(
     icon: &'static str,
     label: &'static str,
     shortcut: &'static str,
+    badges: &[(usize, my_gpui_kit::MyTone)],
     palette: my_gpui_kit::Palette,
     on_click: impl Fn(&my_gpui_kit::ClickEvent, &mut my_gpui_kit::Window, &mut my_gpui_kit::App)
         + 'static,
 ) -> impl IntoElement {
+    let badges: Vec<(usize, my_gpui_kit::MyTone)> = badges
+        .iter()
+        .copied()
+        .filter(|(count, _)| *count > 0)
+        .collect();
     div().id(id).test_support().h(px(34.0)).child(
         my_gpui_kit::component::button::Button::new(format!("{id}-action"))
             .size_full()
@@ -3458,6 +3914,19 @@ fn sidebar_action(
             .on_click(on_click)
             .child(MyIcon::new(icon).size(px(crate::ui_metrics::icon::ROW)))
             .child(div().flex_1().child(label))
+            .when(!badges.is_empty(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(badges.into_iter().map(|(count, tone)| {
+                            my_gpui_kit::MyBadge::new()
+                                .label(count.to_string())
+                                .tone(tone)
+                        })),
+                )
+            })
             .when(!shortcut.is_empty(), |this| {
                 this.child(
                     div()
@@ -3549,8 +4018,13 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let width = self.settings.read(cx).values.sidebar_width;
+        let (idle_pending, idle_done) = self.workbench.read(cx).idle_badges;
+        let idle_badges = [
+            (idle_pending, my_gpui_kit::MyTone::Info),
+            (idle_done, my_gpui_kit::MyTone::Success),
+        ];
         div()
             .w(px(width))
             .flex()
@@ -3564,23 +4038,33 @@ impl SidebarView {
                     .gap_1()
                     .px_2()
                     .when(width >= 240.0, |this| {
-                        this.child(MyIcon::new("MagicStick").size(px(crate::ui_metrics::icon::HERO)).color(p.accent))
+                        this.child(
+                            my_gpui_kit::img(app_icon_image().clone())
+                                .w(px(crate::ui_metrics::icon::HERO))
+                                .h(px(crate::ui_metrics::icon::HERO))
+                                .object_fit(ObjectFit::Contain),
+                        )
                     })
                     .child(div().flex_1())
                     .child(tool_button(
                         "sidebar-theme",
                         "Sunny",
                         "切换主题",
-                        |_, cx| {
-                            let next = if cx.global::<my_gpui_kit::KitConfig>().theme_preference
-                                == my_gpui_kit::ThemeMode::Light
-                            {
-                                my_gpui_kit::ThemeMode::Dark
-                            } else {
-                                my_gpui_kit::ThemeMode::Light
-                            };
-                            my_gpui_kit::set_theme_preference(cx, next);
-                            crate::settings::view::sync_switch_off_token(cx);
+                        {
+                            let settings = self.settings.clone();
+                            move |_, cx| {
+                                let next = if settings.read(cx).values.theme == "dark" {
+                                    "light"
+                                } else {
+                                    "dark"
+                                };
+                                settings.update(cx, |state, cx| {
+                                    state.on_event(
+                                        crate::settings::state::SettingsEvent::Theme(next.into()),
+                                        cx,
+                                    );
+                                });
+                            }
                         },
                     ))
                     .child(tool_button(
@@ -3630,6 +4114,7 @@ impl SidebarView {
                         "Plus",
                         "新建会话",
                         "Ctrl+N",
+                        &[],
                         p,
                         {
                             let weak = weak.clone();
@@ -3641,6 +4126,7 @@ impl SidebarView {
                         "Search",
                         "搜索",
                         "Ctrl+K",
+                        &[],
                         p,
                         {
                             let weak = weak.clone();
@@ -3652,6 +4138,7 @@ impl SidebarView {
                         "Collection",
                         "流程库",
                         "",
+                        &[],
                         p,
                         {
                             let weak = weak.clone();
@@ -3661,8 +4148,9 @@ impl SidebarView {
                     .child(sidebar_action(
                         "sidebar-schedules",
                         "AlarmClock",
-                        "定时任务",
+                        "任务",
                         "",
+                        &idle_badges,
                         p,
                         {
                             let weak = weak.clone();
@@ -3679,7 +4167,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let selected = match self.view {
             View::Project => 0,
             View::Time => 1,
@@ -3763,7 +4251,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &mut Context<Self>,
     ) -> Vec<my_gpui_kit::AnyElement> {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let mut children: Vec<my_gpui_kit::AnyElement> = Vec::new();
         if let Some(error) = self.error.clone() {
             children.push(
@@ -3859,7 +4347,7 @@ impl SidebarView {
                             .into_any_element(),
                     );
                 }
-                if !self.batch && all.len() > visible_count {
+                if !self.batch && all.len() > 30 {
                     children.push(more_button(
                         weak,
                         "time",
@@ -3959,22 +4447,20 @@ impl SidebarView {
         _tag: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let tasks = self.visible_tasks(group, cx);
-        // 三档只统计进程存活的会话；已停的会话只留在灰色总数里。
-        // 与行内状态点、顶栏「运行中会话」面板同源：stopped（存活但没跑过回合）不进任何一档。
+        // 三档与行内状态点同源：绿=回合运行中、黄=存活且已跑过回合、红=未查看的异常（进程不在也保留）；其余只进灰色总数。
         let (mut busy, mut idle, mut failed) = (0usize, 0usize, 0usize);
-        let alive = self.workbench.read(cx).alive.clone();
+        let mut active = Vec::with_capacity(tasks.len());
         for task in &tasks {
-            if !alive.contains(&task.id) {
-                continue;
-            }
-            match self.run_state(&task.id, cx) {
+            let state = self.run_state(&task.id, cx);
+            match state {
                 SessionRunState::Running => busy += 1,
                 SessionRunState::Failed => failed += 1,
                 SessionRunState::Done => idle += 1,
                 SessionRunState::Stopped => {}
             }
+            active.push(matches!(state, SessionRunState::Running));
         }
         let total = tasks.len();
         let collapsed = self
@@ -3985,11 +4471,6 @@ impl SidebarView {
             .copied()
             .unwrap_or(false);
         let expanded = self.expanded.contains(&group.cwd);
-        let visible_count = if expanded || self.batch {
-            tasks.len()
-        } else {
-            6
-        };
         let header_weak = weak.clone();
         let header_cwd = group.cwd.clone();
         let context_weak = weak.clone();
@@ -4096,16 +4577,13 @@ impl SidebarView {
                     )
                     .child(group_icon_button(
                         format!("project-files-{}", group.cwd),
-                        "Files",
+                        "FileTree",
                         "打开项目文件树",
                         p.text_tertiary,
                         cx,
                         {
                             let weak = weak.clone();
-                            let cwd = group.cwd.clone();
-                            move |_, cx| {
-                                weak_emit(&weak, SidebarEvent::OpenFileTree(cwd.clone()), cx)
-                            }
+                            move |_, cx| weak_emit(&weak, SidebarEvent::OpenFileTree, cx)
                         },
                     ))
                     .child(group_icon_button(
@@ -4142,45 +4620,6 @@ impl SidebarView {
             Draggable::new(ProjectDrag(group.cwd.clone()), header)
                 .id(format!("project-drag-{}", group.cwd))
                 .label(group.project.clone())
-                .into_any_element()
-        };
-        let header = if _tag.is_some() {
-            let drop_weak = weak.clone();
-            let drop_target = group.cwd.clone();
-            div()
-                .id(format!("tag-drop-{}", group.cwd))
-                .rounded(px(6.0))
-                .drag_over::<TagProjectDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
-                .can_drop(|payload, _, _| payload.is::<TagProjectDrag>())
-                .on_drop::<TagProjectDrag>(move |dragged: &TagProjectDrag, _, cx| {
-                    weak_emit(
-                        &drop_weak,
-                        SidebarEvent::MoveTagProject(
-                            dragged.tag.clone(),
-                            dragged.project.clone(),
-                            drop_target.clone(),
-                        ),
-                        cx,
-                    )
-                })
-                .child(header)
-                .into_any_element()
-        } else {
-            let drop_weak = weak.clone();
-            let drop_cwd = group.cwd.clone();
-            div()
-                .id(format!("project-drop-{}", group.cwd))
-                .rounded(px(6.0))
-                .drag_over::<ProjectDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
-                .can_drop(|payload, _, _| payload.is::<ProjectDrag>())
-                .on_drop::<ProjectDrag>(move |dragged: &ProjectDrag, _, cx| {
-                    weak_emit(
-                        &drop_weak,
-                        SidebarEvent::MoveProject(dragged.0.clone(), drop_cwd.clone()),
-                        cx,
-                    )
-                })
-                .child(header)
                 .into_any_element()
         };
         let batch_bar: my_gpui_kit::AnyElement =
@@ -4256,7 +4695,8 @@ impl SidebarView {
             } else {
                 div().into_any_element()
             };
-        div()
+        let group_el: my_gpui_kit::AnyElement = div()
+            .id(format!("group-body-{}", group.cwd))
             .flex()
             .flex_col()
             .gap_0p5()
@@ -4332,30 +4772,16 @@ impl SidebarView {
                             .into_any_element(),
                     );
                 }
-                let mut sessions: Vec<my_gpui_kit::AnyElement> = tasks
+                let shown = preview_tasks(&tasks, &active, expanded, self.batch);
+                let mut sessions: Vec<my_gpui_kit::AnyElement> = shown
                     .iter()
-                    .take(visible_count)
                     .map(|task| {
                         self.render_session(window, weak, task, None, cx)
                             .into_any_element()
                     })
                     .collect();
-                let running_hidden = tasks.len() > visible_count
-                    && tasks.iter().any(|task| self.status(&task.id, cx).0);
-                if running_hidden {
-                    let hidden_running: Vec<&omp_core::catalog::SessionMeta> = tasks
-                        .iter()
-                        .skip(visible_count)
-                        .filter(|task| self.status(&task.id, cx).0)
-                        .collect();
-                    for task in hidden_running {
-                        sessions.push(
-                            self.render_session(window, weak, task, None, cx)
-                                .into_any_element(),
-                        );
-                    }
-                }
-                if tasks.len() > visible_count {
+                let hidden = tasks.len() > shown.len();
+                if !self.batch && tasks.len() > 6 && (expanded || hidden) {
                     sessions.push(more_button(weak, &group.cwd, tasks.len(), 6, expanded));
                 }
                 children.extend(sessions);
@@ -4366,8 +4792,146 @@ impl SidebarView {
                     .children(children)
                     .into_any_element()
             })
+            .into_any_element();
+        if _tag.is_some() {
+            let drop_weak = weak.clone();
+            let drop_target = group.cwd.clone();
+            div()
+                .id(format!("tag-drop-{}", group.cwd))
+                .rounded(px(6.0))
+                .drag_over::<TagProjectDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
+                .can_drop(|payload, _, _| payload.is::<TagProjectDrag>())
+                .on_drop::<TagProjectDrag>(move |dragged: &TagProjectDrag, _, cx| {
+                    weak_emit(
+                        &drop_weak,
+                        SidebarEvent::MoveTagProject(
+                            dragged.tag.clone(),
+                            dragged.project.clone(),
+                            drop_target.clone(),
+                        ),
+                        cx,
+                    )
+                })
+                .child(group_el)
+                .into_any_element()
+        } else {
+            let drop_weak = weak.clone();
+            let drop_cwd = group.cwd.clone();
+            div()
+                .id(format!("project-drop-{}", group.cwd))
+                .rounded(px(6.0))
+                .drag_over::<ProjectDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
+                .can_drop(|payload, _, _| payload.is::<ProjectDrag>())
+                .on_drop::<ProjectDrag>(move |dragged: &ProjectDrag, _, cx| {
+                    weak_emit(
+                        &drop_weak,
+                        SidebarEvent::MoveProject(dragged.0.clone(), drop_cwd.clone()),
+                        cx,
+                    )
+                })
+                .child(group_el)
+                .into_any_element()
+        }
     }
+}
 
+fn status_dot(
+    session_id: &str,
+    color: my_gpui_kit::Hsla,
+    ring: bool,
+    pulse: bool,
+) -> my_gpui_kit::AnyElement {
+    use my_gpui_kit::{px, Animation, AnimationExt as _};
+
+    let dot = move |wave: f32| {
+        let base = if ring { 8.0 } else { 6.0 };
+        let size = base * (1.0 - 0.18 * wave);
+        let el = div()
+            .flex_none()
+            .w(px(size))
+            .h(px(size))
+            .rounded(px(999.0));
+        if ring {
+            el.border_1().border_color(color).into_any_element()
+        } else {
+            el.bg(color).into_any_element()
+        }
+    };
+    if pulse {
+        let id = format!("session-pulse-{session_id}");
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .with_animation(
+                id.clone(),
+                Animation::new(Duration::from_millis(1600))
+                    .repeat()
+                    .with_easing(gpui::ease_in_out),
+                move |this, delta| {
+                    let wave = 1.0 - (2.0 * delta - 1.0).abs();
+                    this.opacity(1.0 - 0.65 * wave).child(dot(wave))
+                },
+            )
+            .into_any_element()
+    } else {
+        dot(0.0)
+    }
+}
+
+fn awaiting_marker(
+    session_id: String,
+    color: my_gpui_kit::Hsla,
+    cx: &my_gpui_kit::App,
+) -> my_gpui_kit::AnyElement {
+    use my_gpui_kit::{px, Animation, AnimationExt as _, Styled as _};
+
+    let badge_id = format!("awaiting-badge-{}", session_id);
+    let icon_id = format!("awaiting-icon-{}", session_id);
+    let pulse = Animation::new(Duration::from_millis(1600))
+        .repeat()
+        .with_easing(gpui::ease_in_out);
+    let badge = div()
+        .id(badge_id)
+        .test_support()
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .px(px(5.0))
+        .h(px(18.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(my_gpui_kit::with_alpha(color, 0.45))
+        .bg(my_gpui_kit::with_alpha(color, 0.16))
+        .text_xs()
+        .text_color(color)
+        .whitespace_nowrap()
+        .child(if my_gpui_kit::motion_enabled(cx) {
+            div()
+                .with_animation(icon_id, pulse, move |this, delta| {
+                    let scale = 1.0 - 0.18 * delta;
+                    this.opacity(1.0 - 0.65 * delta)
+                        .child(MyIcon::new("Pointer").size(px(11.0 * scale)).color(color))
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .child(MyIcon::new("Pointer").size(px(11.0)).color(color))
+                .into_any_element()
+        })
+        .child("待确认");
+    my_gpui_kit::MyTooltip::new(
+        format!("awaiting-tip-{session_id}"),
+        "等待你的确认：点进会话处理它，否则它会一直停在这里。",
+    )
+    .child(badge)
+    .into_any_element()
+}
+
+impl SidebarView {
     fn render_session(
         &self,
         window: &mut Window,
@@ -4376,10 +4940,22 @@ impl SidebarView {
         project_name: Option<&str>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let (running, _) = self.status(&task.id, cx);
         let state = self.run_state(&task.id, cx);
         let active = self.workbench.read(cx).active_id.as_ref() == Some(&task.id);
+        let alive = self.workbench.read(cx).alive.contains(&task.id);
+        let selected = self.selected.contains(&task.id);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(0);
+        let awaiting = !active
+            && !selected
+            && self
+                .workbench
+                .read(cx)
+                .is_awaiting_input(&task.id, now_ms);
         let pinned = self
             .model
             .state
@@ -4412,6 +4988,8 @@ impl SidebarView {
         let focused = focus.is_focused(window);
         let row_bg = if active {
             p.accent_subtle
+        } else if awaiting {
+            my_gpui_kit::with_alpha(p.warning_text, 0.12)
         } else if let Some(color) = label_color {
             my_gpui_kit::with_alpha(color, 0.18)
         } else {
@@ -4429,6 +5007,7 @@ impl SidebarView {
             SessionRunState::Failed => Some((p.danger_text, false)),
             SessionRunState::Stopped => None,
         };
+        let pulse_dot = matches!(state, SessionRunState::Running) && my_gpui_kit::motion_enabled(cx);
         let open_weak = weak.clone();
         let open_id = id.clone();
         let key_weak = weak.clone();
@@ -4449,8 +5028,28 @@ impl SidebarView {
             .border_1()
             .border_color(border_color)
             .bg(row_bg)
+            .when(awaiting, |this| {
+                this.child(
+                    div()
+                        .id(format!("awaiting-stripe-{}", task.id))
+                        .test_support()
+                        .absolute()
+                        .left_0()
+                        .top_1()
+                        .bottom_1()
+                        .w(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(p.warning_text),
+                )
+            })
             .hover(move |style| {
-                let style = style.bg(if active { p.accent_subtle } else { p.bg_elevated });
+                let style = style.bg(if active {
+                    p.accent_subtle
+                } else if awaiting {
+                    my_gpui_kit::with_alpha(p.warning_text, 0.20)
+                } else {
+                    p.bg_elevated
+                });
                 if active || located || focused {
                     style.border_color(p.accent)
                 } else {
@@ -4494,7 +5093,11 @@ impl SidebarView {
                     .gap(px(6.0))
                     .track_focus(&focus)
                     .role(Role::Button)
-                    .aria_label(open_label)
+                    .aria_label(if awaiting {
+                        format!("{open_label} · 待确认")
+                    } else {
+                        open_label
+                    })
                     .aria_selected(active)
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
@@ -4522,28 +5125,14 @@ impl SidebarView {
                             .items_center()
                             .justify_center()
                             .when_some(status_mark, |this, (color, ring)| {
-                                if ring {
-                                    this.child(
-                                        div()
-                                            .w(px(8.0))
-                                            .h(px(8.0))
-                                            .rounded(px(999.0))
-                                            .border_1()
-                                            .border_color(color),
-                                    )
-                                } else {
-                                    this.child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded(px(999.0))
-                                            .bg(color),
-                                    )
-                                }
+                                this.child(status_dot(&task.id, color, ring, pulse_dot))
                             }),
                     )
                     .when(pinned, |this| {
                         this.child(MyIcon::new("Top").size(px(crate::ui_metrics::icon::TINY)).color(p.accent))
+                    })
+                    .when(awaiting, |this| {
+                        this.child(awaiting_marker(task.id.clone(), p.warning_text, cx))
                     })
                     .when(task.lean, |this| {
                         this.child(div().text_xs().text_color(p.accent).child("精简"))
@@ -4592,15 +5181,67 @@ impl SidebarView {
                             .whitespace_nowrap()
                             .child(time),
                     )
-                    .child(
-                        div()
-                            .id(format!("session-tail-{}", task.id))
-                            .test_support()
-                            .flex_none()
-                            .w(px(24.0))
-                            .h(px(24.0)),
-                    ),
+                    .when(!running && !alive, |this| {
+                        // 无按钮时的 24px 占位留在点击区内，点最右侧仍能打开会话。
+                        this.child(
+                            div()
+                                .id(format!("session-tail-{}", task.id))
+                                .test_support()
+                                .flex_none()
+                                .w(px(24.0))
+                                .h(px(24.0)),
+                        )
+                    }),
             )
+            .when(running || alive, |this| {
+                this.child(
+                    div()
+                        .id(format!("session-tail-{}", task.id))
+                        .test_support()
+                        .flex_none()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(running, |this| {
+                            let weak = weak.clone();
+                            let stop_id = task.id.clone();
+                            this.child(
+                                MyIconButton::new(format!("session-stop-{}", task.id), "Close")
+                                    .size(px(crate::ui_metrics::icon::BUTTON))
+                                    .hit_size(px(24.0))
+                                    .accessibility_label("停止会话")
+                                    .tooltip("停止会话")
+                                    .on_click(move |_, cx| {
+                                        weak_emit(
+                                            &weak,
+                                            SidebarEvent::SessionMenu(stop_id.clone(), "stop".into()),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(!running && alive, |this| {
+                            let weak = weak.clone();
+                            let close_id = task.id.clone();
+                            this.child(
+                                MyIconButton::new(format!("session-close-{}", task.id), "Close")
+                                    .size(px(crate::ui_metrics::icon::BUTTON))
+                                    .hit_size(px(24.0))
+                                    .accessibility_label("关闭会话")
+                                    .tooltip("关闭会话，结束后台进程")
+                                    .on_click(move |_, cx| {
+                                        weak_emit(
+                                            &weak,
+                                            SidebarEvent::SessionMenu(close_id.clone(), "stop".into()),
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        }),
+                )
+            })
             .on_mouse_down(my_gpui_kit::MouseButton::Right, {
                 let weak = weak.clone();
                 let id = task.id.clone();
@@ -4750,7 +5391,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let (selected, total, running_excluded) = self.batch_counts(cx);
         let summary = crate::sidebar_actions::batch_summary(selected, total, running_excluded);
         div()
@@ -4799,7 +5440,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let (selected, total, running_excluded) = self.batch_counts(cx);
         let selection = crate::sidebar_actions::batch_selection_state(selected, total);
         let summary = crate::sidebar_actions::batch_summary(selected, total, running_excluded);
@@ -4865,7 +5506,7 @@ impl SidebarView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let compact = matches!(self.usage_theme, UsageTheme::Compact);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let today = local_today();
         let buckets: Vec<&omp_core::usage::UsageBucket> = self
             .usage
@@ -5040,6 +5681,8 @@ impl SidebarView {
                     div()
                         .max_h(px(60.0))
                         .overflow_y_scrollbar()
+                        // 滚动条是 16px 悬浮轨道（滑块悬停/拖动时占右侧 12px），整轨留空避免遮住用量数字。
+                        .pr(px(16.0))
                         .flex()
                         .flex_col()
                         .gap(px(1.0))
@@ -5113,6 +5756,7 @@ impl SidebarView {
                                 div()
                                     .max_h(px(70.0))
                                     .overflow_y_scrollbar()
+                                    .pr(px(16.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.0))
@@ -5140,7 +5784,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         div()
             .id("sidebar-footer")
             .test_support()
@@ -5188,9 +5832,10 @@ impl SidebarView {
                     app_version,
                     font_scale,
                 );
-                let perf_titles = crate::perf_panel::session_titles(
+                let perf_labels = crate::perf_panel::session_labels(
                     &self.model.sessions,
                     Some(&self.model.state),
+                    self.workbench.read(cx).session_id_aliases(),
                 );
                 let perf_head = self
                     .perf
@@ -5234,10 +5879,10 @@ impl SidebarView {
                         div()
                             .id("footer-perf-panel")
                             .max_h(px(420.0))
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .child(crate::perf_panel::render_panel(
                                 self.perf.as_ref(),
-                                &perf_titles,
+                                &perf_labels,
                                 &p,
                             )),
                     )
@@ -5285,7 +5930,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &mut Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let input: Entity<my_gpui_kit::component::input::InputState> =
             window.use_keyed_state("recycle-search-input", cx, |window, cx| {
                 let mut state = my_gpui_kit::component::input::InputState::new(window, cx);
@@ -5595,7 +6240,11 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        crate::control::set_editor_busy(
+            "schedule",
+            matches!(&self.panel, Panel::Schedules) && self.management.editor.is_some(),
+        );
+        let p = my_gpui_kit::palette(cx).clone();
         let close = {
             let weak = weak.clone();
             move |_: &mut Window, cx: &mut my_gpui_kit::App| {
@@ -5631,7 +6280,6 @@ impl SidebarView {
                     .map(|line| div().text_xs().child(line)),
                 )
                 .into_any_element(),
-            Panel::Settings => self.settings.clone().into_any_element(),
             Panel::Sync(cwd) => self.render_sync_panel(&cwd, weak, cx),
             Panel::Recycle => self.recycle_panel(window, weak, cx),
             Panel::Flows => div().into_any_element(),
@@ -5649,12 +6297,6 @@ impl SidebarView {
                 "修改项目",
                 "sidebar-project-dialog",
                 my_gpui_kit::DialogSize::Md,
-                true,
-            ),
-            Panel::Settings => (
-                "设置中心",
-                "sidebar-settings-dialog",
-                my_gpui_kit::DialogSize::Xl,
                 true,
             ),
             Panel::Help => (
@@ -5676,7 +6318,20 @@ impl SidebarView {
                 true,
             ),
             Panel::Schedules => (
-                "定时任务管理",
+                if self.management.history_for.is_some() {
+                    "执行记录"
+                } else if self.management.editor.is_some() {
+                    if matches!(
+                        self.management.editor.as_ref().map(|editor| &editor.target),
+                        Some(ScheduleEditorTarget::New)
+                    ) {
+                        "新建定时任务"
+                    } else {
+                        "编辑定时任务"
+                    }
+                } else {
+                    "任务"
+                },
                 "sidebar-schedules-dialog",
                 my_gpui_kit::DialogSize::Lg,
                 true,
@@ -5715,7 +6370,6 @@ impl SidebarView {
                 my_gpui_kit::MyDialog::new("sidebar-confirm-dialog", confirm.title.clone())
                     .open(true)
                     .size(my_gpui_kit::DialogSize::Md)
-                    .hide_footer(true)
                     .danger(true)
                     .confirm_text("确认")
                     .cancel_text("取消")
@@ -5741,7 +6395,6 @@ impl SidebarView {
                 my_gpui_kit::MyDialog::new("sidebar-input-dialog", title)
                     .open(true)
                     .size(my_gpui_kit::DialogSize::Md)
-                    .hide_footer(true)
                     .confirm_text("确定")
                     .cancel_text("取消")
                     .on_confirm(move |_, cx| weak_emit(&weak, SidebarEvent::CloseInput, cx))
@@ -5768,7 +6421,82 @@ impl SidebarView {
             .hide_footer(true)
             .child(body);
         if id == "sidebar-schedules-dialog" {
+            let list_state = self.management.editor.is_none()
+                && self.management.history_for.is_none()
+                && self.management.idle_result_for.is_none();
             panel_dialog = panel_dialog.custom_width(px(860.0));
+            if list_state {
+                let extra: Option<my_gpui_kit::AnyElement> = match self.management.task_tab {
+                    TaskTab::Schedules => Some(
+                        MyButton::new("new-schedule")
+                            .label("新建定时任务")
+                            .icon("Plus")
+                            .small()
+                            .primary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| weak_emit(&weak, SidebarEvent::NewSchedule, cx)
+                            })
+                            .into_any_element(),
+                    ),
+                    TaskTab::Idle if self.management.idle_history => Some(
+                        MyButton::new("idle-history-back")
+                            .label("返回列表")
+                            .small()
+                            .secondary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    weak_emit(&weak, SidebarEvent::CloseIdleHistory, cx)
+                                }
+                            })
+                            .into_any_element(),
+                    ),
+                    TaskTab::Idle => Some(
+                        MyButton::new("idle-history-open")
+                            .label("查询历史")
+                            .small()
+                            .secondary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| weak_emit(&weak, SidebarEvent::OpenIdleHistory, cx)
+                            })
+                            .into_any_element(),
+                    ),
+                };
+                if let Some(extra) = extra {
+                    panel_dialog = panel_dialog
+                        .header_extra(div().flex().items_center().gap_2().child(extra));
+                }
+            }
+            if self.management.editor.is_some() && self.management.history_for.is_none() {
+                let cancel_weak = weak.clone();
+                let save_weak = weak.clone();
+                panel_dialog = panel_dialog.hide_footer(false).footer(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(div().flex_1())
+                        .child(
+                            MyButton::new("cancel-schedule")
+                                .label("取消")
+                                .secondary()
+                                .on_click(move |_, cx| {
+                                    weak_emit(&cancel_weak, SidebarEvent::CancelSchedule, cx)
+                                }),
+                        )
+                        .child(
+                            MyButton::new("save-schedule")
+                                .label("保存")
+                                .primary()
+                                .on_click(move |_, cx| {
+                                    weak_emit(&save_weak, SidebarEvent::SaveSchedule, cx)
+                                }),
+                        ),
+                );
+            }
         }
         div()
             .child(panel_dialog.on_close(close))
@@ -5777,7 +6505,7 @@ impl SidebarView {
     }
 
     fn management_messages(&self, cx: &Context<Self>) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         div()
             .flex()
             .flex_col()
@@ -5817,7 +6545,6 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
         let tasks = self
             .management
             .schedules
@@ -5830,60 +6557,410 @@ impl SidebarView {
             .as_ref()
             .map(|state| state.runs.clone())
             .unwrap_or_default();
-        let header = div()
+        let idle_tasks = self
+            .management
+            .schedules
+            .as_ref()
+            .map(|state| state.idle_tasks.clone())
+            .unwrap_or_default();
+        let show_tabs = self.management.history_for.is_none()
+            && self.management.editor.is_none()
+            && self.management.idle_result_for.is_none();
+        let content = if let Some(id) = self.management.history_for.clone() {
+            self.schedule_history_view(&id, &tasks, &runs, weak, cx)
+        } else if let Some(editor) = self.management.editor.clone() {
+            self.schedule_editor_view(&editor, weak, cx)
+        } else if let Some(id) = self.management.idle_result_for.clone() {
+            self.idle_result_view(&id, &idle_tasks, weak, cx)
+        } else if self.management.task_tab == TaskTab::Idle {
+            self.idle_tasks_view(&idle_tasks, weak, cx)
+        } else {
+            self.schedule_cards_view(&tasks, &runs, weak, cx)
+        };
+        let has_messages = self.management.error.is_some()
+            || self.management.notice.is_some()
+            || self.management.loading;
+        let mut panel = div().flex().flex_col().gap_3().w_full();
+        if show_tabs {
+            let weak_tabs = weak.clone();
+            let selected = match self.management.task_tab {
+                TaskTab::Schedules => 0,
+                TaskTab::Idle => 1,
+            };
+            panel = panel.child(
+                my_gpui_kit::MySegmented::new("task-tabs", ["定时任务", "闲时任务"])
+                    .selected(selected)
+                    .size(my_gpui_kit::ControlSize::Small)
+                    .fill()
+                    .on_change(move |index, _, cx| {
+                        weak_emit(
+                            &weak_tabs,
+                            SidebarEvent::TaskTab(if index == 1 {
+                                TaskTab::Idle
+                            } else {
+                                TaskTab::Schedules
+                            }),
+                            cx,
+                        )
+                    }),
+            );
+        }
+        if has_messages {
+            panel = panel.child(self.management_messages(cx));
+        }
+        panel.child(content).into_any_element()
+    }
+
+    fn idle_tasks_view(
+        &self,
+        tasks: &[crate::management::IdleTask],
+        weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
+        cx: &Context<Self>,
+    ) -> my_gpui_kit::AnyElement {
+        let p = my_gpui_kit::palette(cx);
+        if self.management.schedules.is_none() {
+            return div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("暂无闲时任务数据")
+                .into_any_element();
+        }
+        let history = self.management.idle_history;
+        let mut items: Vec<&crate::management::IdleTask> = tasks
+            .iter()
+            .filter(|task| task.archived == history)
+            .collect();
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let total = items.len();
+        let page_size = 10usize;
+        let pages = total.div_ceil(page_size).max(1);
+        let raw_page = if history {
+            self.management.idle_history_page
+        } else {
+            self.management.idle_page
+        };
+        let page = raw_page.clamp(1, pages);
+        let start = (page - 1) * page_size;
+        let slice: Vec<&crate::management::IdleTask> =
+            items.into_iter().skip(start).take(page_size).collect();
+        let mut list = div().flex().flex_col().gap_1().w_full();
+        if total == 0 {
+            let empty_label = if history {
+                "还没有归档的闲时任务"
+            } else {
+                "还没有闲时任务；可在新建会话输入框点「发起闲时」，或在会话问题旁点「保存为闲时」"
+            };
+            list = list.child(my_gpui_kit::MyEmpty::new(empty_label).compact(true));
+        } else {
+            list = list
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(div().flex_1().min_w_0().child("任务"))
+                        .child(idle_fixed_col(IDLE_COL_PROJECT, "项目"))
+                        .child(idle_fixed_col(IDLE_COL_TIME, "发起时间"))
+                        .child(idle_fixed_col(IDLE_COL_TIME, "执行时间"))
+                        .child(idle_fixed_col(IDLE_COL_STATUS, "状态"))
+                        .child(div().flex_shrink_0().child("操作")),
+                )
+                .children(
+                    slice
+                        .iter()
+                        .map(|task| self.idle_task_row(task, history, weak, cx)),
+                );
+        }
+        let pagination = (total > page_size).then(|| {
+            let weak_page = weak.clone();
+            let history_flag = history;
+            my_gpui_kit::MyPagination::new(
+                if history {
+                    "idle-history-pagination"
+                } else {
+                    "idle-pagination"
+                },
+                page,
+                page_size,
+                total,
+            )
+            .on_change(move |next, _, cx| {
+                let event = if history_flag {
+                    SidebarEvent::IdleHistoryPage(next)
+                } else {
+                    SidebarEvent::IdlePage(next)
+                };
+                weak_emit(&weak_page, event, cx);
+            })
+        });
+        div()
             .flex()
             .flex_col()
             .gap_2()
             .w_full()
+            .child(list)
+            .when_some(pagination, |this, pagination| {
+                this.child(
+                    div()
+                        .id(if history {
+                            "idle-history-pagination"
+                        } else {
+                            "idle-pagination"
+                        })
+                        .test_support()
+                        .child(pagination),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn idle_task_row(
+        &self,
+        task: &crate::management::IdleTask,
+        history: bool,
+        weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
+        cx: &Context<Self>,
+    ) -> my_gpui_kit::AnyElement {
+        let p = my_gpui_kit::palette(cx);
+        let status = task.status;
+        let terminal = matches!(
+            status,
+            crate::management::IdleTaskStatus::Succeeded
+                | crate::management::IdleTaskStatus::Failed
+        );
+        let mut actions = div().flex().items_center().gap_1();
+        if !history
+            && matches!(
+                status,
+                crate::management::IdleTaskStatus::Pending
+                    | crate::management::IdleTaskStatus::Failed
+            )
+        {
+            actions = actions.child(
+                MyButton::new(format!("idle-run-{}", task.id))
+                    .label("运行")
+                    .small()
+                    .ghost_primary()
+                    .on_click({
+                        let weak = weak.clone();
+                        let id = task.id.clone();
+                        move |_, cx| weak_emit(&weak, SidebarEvent::RunIdleTask(id.clone()), cx)
+                    }),
+            );
+        }
+        if terminal && !task.session_id.is_empty() {
+            actions = actions.child(
+                MyButton::new(format!("idle-continue-{}", task.id))
+                    .label("继续对话")
+                    .small()
+                    .ghost()
+                    .on_click({
+                        let weak = weak.clone();
+                        let session_id = task.session_id.clone();
+                        move |_, cx| {
+                            weak_emit(
+                                &weak,
+                                SidebarEvent::OpenScheduleSession(session_id.clone()),
+                                cx,
+                            )
+                        }
+                    }),
+            );
+        }
+        if terminal {
+            actions = actions.child(
+                MyButton::new(format!("idle-result-{}", task.id))
+                    .label("查看结果")
+                    .small()
+                    .ghost()
+                    .on_click({
+                        let weak = weak.clone();
+                        let id = task.id.clone();
+                        move |_, cx| weak_emit(&weak, SidebarEvent::ViewIdleResult(id.clone()), cx)
+                    }),
+            );
+        }
+        actions = actions.child(
+            MyButton::new(format!("idle-delete-{}", task.id))
+                .label("删除")
+                .small()
+                .ghost()
+                .on_click({
+                    let weak = weak.clone();
+                    let id = task.id.clone();
+                    move |_, cx| weak_emit(&weak, SidebarEvent::DeleteIdleTask(id.clone()), cx)
+                }),
+        );
+        if !history && status != crate::management::IdleTaskStatus::Running {
+            actions = actions.child(
+                MyButton::new(format!("idle-archive-{}", task.id))
+                    .label("归档")
+                    .small()
+                    .ghost()
+                    .on_click({
+                        let weak = weak.clone();
+                        let id = task.id.clone();
+                        move |_, cx| {
+                            weak_emit(&weak, SidebarEvent::ArchiveIdleTask(id.clone()), cx)
+                        }
+                    }),
+            );
+        }
+        let paused_toggle = (!history).then(|| {
+            // 开=有效（参与闲时自动发起），关=闲置；数据字段 paused 与此相反。
+            my_gpui_kit::MyToggle::new(format!("idle-paused-{}", task.id))
+                .checked(!task.paused)
+                .size(my_gpui_kit::ControlSize::Small)
+                .on_change({
+                    let weak = weak.clone();
+                    let id = task.id.clone();
+                    move |value, _, cx| {
+                        weak_emit(&weak, SidebarEvent::ToggleIdlePaused(id.clone(), !value), cx)
+                    }
+                })
+        });
+        div()
+            .id(format!("idle-task-{}", task.id))
+            .test_support()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.bg_elevated)
             .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when_some(paused_toggle, |this, toggle| this.child(toggle))
+                    .child(div().min_w_0().truncate().text_sm().child(task.name.clone())),
+            )
+            .child(idle_fixed_col(
+                IDLE_COL_PROJECT,
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(self.model.project_name(&task.cwd)),
+            ))
+            .child(idle_fixed_col(
+                IDLE_COL_TIME,
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(
-                        "到点后在归属项目下自动创建会话并执行；应用退出期间不触发，重新打开后等下次到点。",
-                    ),
-            )
+                    .child(format_time(task.created_at)),
+            ))
+            .child(idle_fixed_col(
+                IDLE_COL_TIME,
+                div().text_xs().text_color(p.text_secondary).child(if task.started_at > 0 {
+                    format_time(task.started_at)
+                } else {
+                    "—".into()
+                }),
+            ))
+            .child(idle_fixed_col(
+                IDLE_COL_STATUS,
+                my_gpui_kit::MyStatusTag::new(idle_status_label(status))
+                    .tone(idle_status_tone(status)),
+            ))
+            .child(actions.flex_shrink_0())
+            .into_any_element()
+    }
+
+    fn idle_result_view(
+        &self,
+        id: &str,
+        tasks: &[crate::management::IdleTask],
+        weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
+        cx: &Context<Self>,
+    ) -> my_gpui_kit::AnyElement {
+        let p = my_gpui_kit::palette(cx);
+        let Some(task) = tasks.iter().find(|task| task.id == id) else {
+            return my_gpui_kit::MyEmpty::new("闲时任务不存在或已删除")
+                .compact(true)
+                .into_any_element();
+        };
+        let failed = task.status == crate::management::IdleTaskStatus::Failed;
+        let body = if failed {
+            if task.error.trim().is_empty() {
+                "任务执行失败，无错误信息".to_string()
+            } else {
+                task.error.clone()
+            }
+        } else if task.result.trim().is_empty() {
+            "（无输出）".to_string()
+        } else {
+            task.result.clone()
+        };
+        let text_color = if failed { p.danger_text } else { p.text_primary };
+        div()
+            .id("idle-result-view")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1())
+                    .w_full()
                     .child(
-                        MyButton::new("check-due")
-                            .label("立即检查并运行")
-                            .small()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| weak_emit(&weak, SidebarEvent::CheckDue, cx)
-                            }),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                            .child(task.name.clone()),
                     )
                     .child(
-                        MyButton::new("new-schedule")
-                            .label("新建定时任务")
-                            .icon("Plus")
-                            .primary()
+                        MyButton::new("idle-result-back")
+                            .label("返回")
+                            .small()
+                            .secondary()
                             .on_click({
                                 let weak = weak.clone();
-                                move |_, cx| weak_emit(&weak, SidebarEvent::NewSchedule, cx)
+                                move |_, cx| weak_emit(&weak, SidebarEvent::CloseIdleResult, cx)
                             }),
                     ),
-            );
-        let content = if let Some(id) = self.management.history_for.clone() {
-            self.schedule_history_view(&id, &tasks, &runs, weak, cx)
-        } else if let Some(editor) = self.management.editor.clone() {
-            self.schedule_editor_view(&editor, weak, cx)
-        } else {
-            self.schedule_cards_view(&tasks, &runs, weak, cx)
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w_full()
-            .child(self.management_messages(cx))
-            .child(header)
-            .child(content)
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "{} · {} · {}",
+                        self.model.project_name(&task.cwd),
+                        format_time(task.started_at),
+                        idle_status_label(task.status)
+                    )),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.bg_surface)
+                    .max_h(px(360.0))
+                    .overflow_y_scrollbar()
+                    .text_sm()
+                    .text_color(text_color)
+                    .whitespace_normal()
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -5894,7 +6971,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         if self.management.schedules.is_none() {
             return div()
                 .text_xs()
@@ -5927,7 +7004,7 @@ impl SidebarView {
                 let dim = !task.enabled;
                 div()
                     .id(format!("schedule-card-{}", task.id))
-                    .h(px(176.0))
+                    .h(px(152.0))
                     .w_full()
                     .min_w_0()
                     .p_3()
@@ -6098,7 +7175,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let inputs = &self.management.inputs;
         let mut project_options: Vec<String> = Vec::new();
         for cwd in &self.model.state.project_order {
@@ -6124,21 +7201,29 @@ impl SidebarView {
         if !editor.cwd.trim().is_empty() && !project_options.contains(&editor.cwd) {
             project_options.push(editor.cwd.clone());
         }
-        let mut project_select = my_gpui_kit::MySelect::new("schedule-project-select")
-            .placeholder("选择归属项目")
-            .selected_value((!editor.cwd.trim().is_empty()).then(|| editor.cwd.clone().into()))
-            .filterable(true)
-            .on_change({
-                let weak = weak.clone();
-                let options = project_options.clone();
-                move |index, _, cx| {
-                    if let Some(cwd) = options.get(index) {
-                        weak_emit(&weak, SidebarEvent::ScheduleCwdChange(cwd.clone()), cx);
-                    }
-                }
-            });
+        let project_label = if editor.cwd.trim().is_empty() {
+            "选择归属项目".to_string()
+        } else {
+            self.model.project_name(&editor.cwd)
+        };
+        let mut project_select = my_gpui_kit::MyDropdown::new(
+            "schedule-project-select",
+            "归属项目",
+        )
+        .width(px(360.0))
+        .placement(my_gpui_kit::DropdownPlacement::BottomStart)
+        .searchable("筛选项目")
+        .trigger(schedule_select_trigger(p, project_label));
         for cwd in &project_options {
-            project_select = project_select.option(cwd.clone(), self.model.project_name(cwd));
+            let weak = weak.clone();
+            let value = cwd.clone();
+            project_select = project_select.item(
+                my_gpui_kit::MyDropdownItem::new(self.model.project_name(cwd))
+                    .value(cwd.clone())
+                    .on_click(move |_, cx| {
+                        weak_emit(&weak, SidebarEvent::ScheduleCwdChange(value.clone()), cx)
+                    }),
+            );
         }
         let pick_folder = MyButton::new("schedule-pick-folder")
             .label("选择文件夹…")
@@ -6170,17 +7255,25 @@ impl SidebarView {
                     );
                 }
             });
-        let mut preset_select = my_gpui_kit::MySelect::new("schedule-cron-preset")
-            .selected(Some(editor.cron_preset))
-            .on_change({
-                let weak = weak.clone();
-                move |index, _, cx| {
-                    weak_emit(&weak, SidebarEvent::ScheduleCronPresetChange(index), cx)
-                }
-            });
-        for (_, label) in SCHEDULE_CRON_PRESETS {
-            preset_select = preset_select.option(label, label);
-        }
+        let preset_select = div()
+            .id("schedule-cron-preset-group")
+            .test_support()
+            .w_full()
+            .child(
+                my_gpui_kit::MySegmented::new(
+                    "schedule-cron-preset",
+                    SCHEDULE_CRON_PRESETS.iter().map(|(_, label)| *label),
+                )
+                .selected(editor.cron_preset.min(SCHEDULE_CRON_PRESETS.len() - 1))
+                .size(my_gpui_kit::ControlSize::Small)
+                .fill()
+                .on_change({
+                    let weak = weak.clone();
+                    move |index, _, cx| {
+                        weak_emit(&weak, SidebarEvent::ScheduleCronPresetChange(index), cx)
+                    }
+                }),
+            );
         let mut weekday_select = my_gpui_kit::MySelect::new("schedule-cron-weekday")
             .selected_value(Some(editor.cron_weekday.clone().into()))
             .on_change({
@@ -6199,24 +7292,24 @@ impl SidebarView {
             weekday_select = weekday_select.option(value, label);
         }
         let cron_fields: my_gpui_kit::AnyElement = match editor.cron_preset {
-            0 | 1 => schedule_input_row("时间（HH:mm）", inputs.get(1)),
+            0 | 1 => schedule_sub_input(p, "时间（HH:mm）", inputs.get(1)),
             2 => div()
                 .grid()
                 .grid_cols(2)
                 .gap_2()
-                .child(schedule_input_row("时间（HH:mm）", inputs.get(1)))
-                .child(my_gpui_kit::MyFieldRow::new("星期").child(weekday_select))
+                .child(schedule_sub_input(p, "时间（HH:mm）", inputs.get(1)))
+                .child(schedule_sub_field(p, "星期", weekday_select))
                 .into_any_element(),
             3 => div()
                 .grid()
                 .grid_cols(2)
                 .gap_2()
-                .child(schedule_input_row("时间（HH:mm）", inputs.get(1)))
-                .child(schedule_input_row("每月几号（1–31）", inputs.get(2)))
+                .child(schedule_sub_input(p, "时间（HH:mm）", inputs.get(1)))
+                .child(schedule_sub_input(p, "每月几号（1–31）", inputs.get(2)))
                 .into_any_element(),
-            4 => schedule_input_row("每小时第几分钟（0–59）", inputs.get(4)),
-            5 => schedule_input_row("间隔分钟（1–59）", inputs.get(3)),
-            _ => schedule_input_row("cron 表达式", inputs.get(5)),
+            4 => schedule_sub_input(p, "每小时第几分钟（0–59）", inputs.get(4)),
+            5 => schedule_sub_input(p, "间隔分钟（1–59）", inputs.get(3)),
+            _ => schedule_sub_input(p, "cron 表达式", inputs.get(5)),
         };
         let preview: my_gpui_kit::AnyElement = match editor.effective_cron() {
             Ok(cron) => {
@@ -6233,12 +7326,16 @@ impl SidebarView {
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_elevated)
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(p.text_secondary)
                                 .child(format!(
-                                    "{} · 接下来 5 次：",
+                                    "{} · 接下来 5 次",
                                     crate::management::cron_describe(&cron)
                                 )),
                         )
@@ -6263,99 +7360,130 @@ impl SidebarView {
                 .child(error)
                 .into_any_element(),
         };
-        let (models, levels) = {
+        let (selected_model, mut levels) = {
             let wb = self.workbench.read(cx);
-            let key = if editor.model.trim().is_empty() {
+            let model_key = if editor.model.trim().is_empty() {
                 wb.selected_model.clone()
             } else {
                 editor.model.clone()
             };
-            let levels = wb
-                .model_thinking
-                .get(&key)
-                .filter(|levels| !levels.is_empty())
-                .cloned()
-                .unwrap_or_else(|| vec!["低".into(), "中".into(), "高".into()]);
-            (wb.models.clone(), levels)
+            (model_key.clone(), wb.thinking_options_for(&model_key))
         };
-        let mut levels = levels;
         if !editor.thinking.trim().is_empty() && !levels.contains(&editor.thinking) {
             levels.push(editor.thinking.clone());
         }
-        let providers = crate::sidebar_actions::model_providers(&models);
-        let provider = self.management.model_provider.clone();
-        let filtered_models = crate::sidebar_actions::models_for_provider(&models, &provider);
-        let mut provider_select = my_gpui_kit::MySelect::new("schedule-model-provider-select")
-            .placeholder("全部供应商")
-            .selected_value(Some(provider.clone().into()))
-            .filterable(true)
-            .on_change({
-                let weak = weak.clone();
-                let providers = providers.clone();
-                move |index, _, cx| {
-                    let value = if index == 0 {
-                        String::new()
-                    } else {
-                        providers
-                            .get(index - 1)
-                            .map(|(id, _)| id.clone())
-                            .unwrap_or_default()
-                    };
-                    weak_emit(&weak, SidebarEvent::ScheduleModelProviderChange(value), cx);
+        let model_label = if selected_model.is_empty() {
+            "跟随默认".to_string()
+        } else {
+            selected_model.clone()
+        };
+        let model_data = crate::model_picker::ModelMenuData::from_workbench(&self.workbench.read(cx));
+        let model_search = self
+            .management
+            .model_search
+            .clone()
+            .expect("模型搜索输入");
+        let model_query = self.management.model_query.trim().to_string();
+        let model_active = self.management.model_picker_active.clone();
+        let model_width = if model_query.is_empty() {
+            px(500.0)
+        } else {
+            px(360.0)
+        };
+        let select_weak = weak.clone();
+        let provider_weak = weak.clone();
+        let manage_weak = weak.clone();
+        let model_hooks = crate::model_picker::ModelMenuHooks {
+            on_select: Rc::new(move |selector, _window, cx| {
+                weak_emit(&select_weak, SidebarEvent::ScheduleModelChange(selector), cx)
+            }),
+            on_provider: Rc::new(move |provider_id, cx| {
+                if let Some(entity) = provider_weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        if this.management.model_picker_active.as_deref() != Some(provider_id) {
+                            this.management.model_picker_active = Some(provider_id.to_string());
+                            cx.notify();
+                        }
+                    });
                 }
-            })
-            .option("", "全部供应商");
-        for (id, label) in &providers {
-            provider_select = provider_select.option(id.clone(), label.clone());
-        }
-        let mut model_select = my_gpui_kit::MySelect::new("schedule-model-select")
-            .placeholder("跟随默认")
-            .selected_value(Some(editor.model.clone().into()))
-            .filterable(true)
-            .on_change({
-                let weak = weak.clone();
-                let models = filtered_models.clone();
-                move |index, _, cx| {
-                    let value = if index == 0 {
-                        String::new()
-                    } else {
-                        models
-                            .get(index - 1)
-                            .map(|(_, selector)| selector.clone())
-                            .unwrap_or_default()
-                    };
-                    weak_emit(&weak, SidebarEvent::ScheduleModelChange(value), cx);
+            }),
+            on_manage: Rc::new(move |_window, cx| {
+                if let Some(entity) = manage_weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.workbench.update(cx, |_wb, cx| {
+                            cx.emit(crate::workbench::UiEvent::ManageModels)
+                        });
+                        cx.notify();
+                    });
                 }
+            }),
+            // 定时任务编辑器下拉不做预设切换/管理：空钩子。
+            on_preset: Rc::new(|_, _, _| {}),
+            on_manage_presets: Rc::new(|_, _| {}),
+        };
+        let schedule_menu_weak = weak.clone();
+        let model_select = my_gpui_kit::MyDropdown::new("schedule-model-select", "模型")
+            .width(model_width)
+            .placement(my_gpui_kit::DropdownPlacement::BottomStart)
+            .trigger(schedule_select_trigger(p, model_label))
+            .body(move |window, cx, close, menu_focus| {
+                crate::model_picker::render_model_menu(
+                    window,
+                    cx,
+                    &model_data,
+                    &model_search,
+                    &model_query,
+                    &selected_model,
+                    model_active.as_deref(),
+                    "schedule-model-select",
+                    menu_focus,
+                    model_hooks.clone(),
+                    close,
+                )
             })
-            .option("", "跟随默认");
-        for (name, selector) in &filtered_models {
-            model_select = model_select.option(selector.clone(), name.clone());
-        }
-        let model_select = div()
-            .flex()
-            .gap_1()
-            .items_center()
-            .child(div().w(px(130.0)).child(provider_select))
-            .child(div().flex_1().min_w_0().child(model_select))
-            .into_any_element();
-        let mut thinking_select = my_gpui_kit::MySelect::new("schedule-thinking-select")
-            .placeholder("跟随默认")
-            .selected_value(Some(editor.thinking.clone().into()))
-            .on_change({
-                let weak = weak.clone();
-                let levels = levels.clone();
-                move |index, _, cx| {
-                    let value = if index == 0 {
-                        String::new()
-                    } else {
-                        levels.get(index - 1).cloned().unwrap_or_default()
-                    };
-                    weak_emit(&weak, SidebarEvent::ScheduleThinkingChange(value), cx);
+            .on_open_change(move |open, _window, cx| {
+                if open {
+                    return;
                 }
-            })
-            .option("", "跟随默认");
+                if let Some(entity) = schedule_menu_weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        if this.management.model_picker_active.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        let thinking_label = if editor.thinking.trim().is_empty() {
+            "跟随默认".to_string()
+        } else {
+            editor.thinking.clone()
+        };
+        let reset_weak = weak.clone();
+        let mut thinking_select = my_gpui_kit::MyDropdown::new("schedule-thinking-select", "思考强度")
+            .width(px(200.0))
+            .placement(my_gpui_kit::DropdownPlacement::BottomStart)
+            .trigger(schedule_select_trigger(p, thinking_label))
+            .item(
+                my_gpui_kit::MyDropdownItem::new("跟随默认")
+                    .value("")
+                    .on_click(move |_, cx| {
+                        weak_emit(
+                            &reset_weak,
+                            SidebarEvent::ScheduleThinkingChange(String::new()),
+                            cx,
+                        )
+                    }),
+            );
         for level in &levels {
-            thinking_select = thinking_select.option(level.clone(), level.clone());
+            let weak = weak.clone();
+            let value = level.clone();
+            thinking_select = thinking_select.item(
+                my_gpui_kit::MyDropdownItem::new(level.clone())
+                    .value(level.clone())
+                    .on_click(move |_, cx| {
+                        weak_emit(&weak, SidebarEvent::ScheduleThinkingChange(value.clone()), cx)
+                    }),
+            );
         }
         let mut mode_select = my_gpui_kit::MySelect::new("schedule-mode-select")
             .selected_value(Some(editor.mode.clone().into()))
@@ -6378,17 +7506,16 @@ impl SidebarView {
             .flex()
             .flex_col()
             .gap_1()
-            .min_w_0()
+            .w_full()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().text_xs().text_color(p.text_secondary).child("附件"))
-                    .child(div().flex_1())
                     .child(
                         MyButton::new("schedule-add-attachment")
                             .label("添加附件")
+                            .icon("Paperclip")
                             .small()
                             .on_click({
                                 let weak = weak.clone();
@@ -6451,54 +7578,13 @@ impl SidebarView {
                     ))
             }));
         let prompt = self.management.prompt.as_ref().expect("执行内容输入");
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                MyButton::new("optimize-schedule-prompt")
-                    .label(if self.management.optimizing {
-                        "优化中…"
-                    } else {
-                        "优化提示词"
-                    })
-                    .icon("MagicStick")
-                    .small()
-                    .disabled(self.management.optimizing)
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_, cx| weak_emit(&weak, SidebarEvent::OptimizeSchedulePrompt, cx)
-                    }),
-            )
-            .child(div().flex_1())
-            .child(MyButton::new("cancel-schedule").label("取消").on_click({
-                let weak = weak.clone();
-                move |_, cx| weak_emit(&weak, SidebarEvent::CancelSchedule, cx)
-            }))
-            .child(
-                MyButton::new("save-schedule")
-                    .label("保存")
-                    .primary()
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_, cx| weak_emit(&weak, SidebarEvent::SaveSchedule, cx)
-                    }),
-            );
+        let optimizing = self.management.optimizing;
+        let optimize_weak = weak.clone();
         div()
             .flex()
             .flex_col()
             .gap_3()
             .w_full()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                    .child(if matches!(editor.target, ScheduleEditorTarget::New) {
-                        "新建定时任务"
-                    } else {
-                        "编辑定时任务"
-                    }),
-            )
             .child(schedule_input_row("任务标题", inputs.first()))
             .child(
                 my_gpui_kit::MyFieldRow::new("归属项目").child(
@@ -6511,37 +7597,76 @@ impl SidebarView {
                 ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(my_gpui_kit::MyFieldRow::new("触发规则").child(preset_select))
-                    .child(cron_fields)
-                    .child(preview),
-            )
-            .child(
-                my_gpui_kit::MyFieldRow::new("执行内容").child(
-                    my_gpui_kit::MyTextArea::new(prompt)
-                        .rows(3)
-                        .accessibility_label("定时任务执行内容"),
+                my_gpui_kit::MyFieldRow::new("触发规则").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .child(preset_select)
+                        .child(cron_fields)
+                        .child(preview),
                 ),
             )
             .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .gap_2()
-                    .child(my_gpui_kit::MyFieldRow::new("模型").child(model_select))
-                    .child(my_gpui_kit::MyFieldRow::new("思考强度").child(thinking_select)),
+                my_gpui_kit::MyFieldRow::new("执行内容").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .w_full()
+                        .child(
+                            my_gpui_kit::MyTextArea::new(prompt)
+                                .rows(5)
+                                .placeholder("留空可点击下方「优化提示词」自动生成执行内容")
+                                .accessibility_label("定时任务执行内容"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .w_full()
+                                .child(
+                                    MyButton::new("optimize-schedule-prompt")
+                                        .label(if optimizing {
+                                            "优化中…"
+                                        } else {
+                                            "优化提示词"
+                                        })
+                                        .icon("MagicStick")
+                                        .small()
+                                        .secondary()
+                                        .disabled(optimizing)
+                                        .on_click(move |_, cx| {
+                                            weak_emit(
+                                                &optimize_weak,
+                                                SidebarEvent::OptimizeSchedulePrompt,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                                .when(optimizing, |this| {
+                                    this.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_tertiary)
+                                            .child("正在根据已填写信息生成并优化"),
+                                    )
+                                }),
+                        ),
+                ),
             )
+            .child(my_gpui_kit::MyFieldRow::new("模型").child(model_select))
             .child(
                 div()
                     .grid()
                     .grid_cols(2)
                     .gap_2()
-                    .child(my_gpui_kit::MyFieldRow::new("模式").child(mode_select))
-                    .child(attachments),
+                    .child(my_gpui_kit::MyFieldRow::new("思考强度").child(thinking_select))
+                    .child(my_gpui_kit::MyFieldRow::new("模式").child(mode_select)),
             )
+            .child(my_gpui_kit::MyFieldRow::new("附件").child(attachments))
             .child(
                 my_gpui_kit::MyToggle::new("schedule-enabled")
                     .label("启用任务")
@@ -6553,7 +7678,6 @@ impl SidebarView {
                         }
                     }),
             )
-            .child(actions)
             .into_any_element()
     }
 
@@ -6565,11 +7689,16 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let task = tasks.iter().find(|task| task.id == id).cloned();
         let mut records: Vec<&crate::management::ScheduleRunRecord> =
             runs.iter().filter(|run| run.schedule_id == id).collect();
-        records.sort_by_key(|run| std::cmp::Reverse(run.started_at));
+        records.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        records.truncate(crate::management::RUNS_PER_SCHEDULE);
         let meta = task
             .as_ref()
             .map(|task| {
@@ -6625,6 +7754,7 @@ impl SidebarView {
                 MyButton::new("schedule-history-run")
                     .label("立即执行")
                     .small()
+                    .secondary()
                     .on_click({
                         let weak = weak.clone();
                         let id = id.to_string();
@@ -6637,6 +7767,7 @@ impl SidebarView {
                 MyButton::new("schedule-history-back")
                     .label("返回列表")
                     .small()
+                    .secondary()
                     .on_click({
                         let weak = weak.clone();
                         move |_, cx| weak_emit(&weak, SidebarEvent::CloseScheduleHistory, cx)
@@ -6652,6 +7783,12 @@ impl SidebarView {
                 .flex_col()
                 .gap_2()
                 .w_full()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("共 {} 次执行", records.len())),
+                )
                 .children(records.into_iter().map(|run| {
                     let duration = if run.ended_at > 0 {
                         format!("{} 秒", (run.ended_at - run.started_at).max(0) / 1000)
@@ -6663,10 +7800,13 @@ impl SidebarView {
                         crate::management::ScheduleTrigger::Manual => "手动触发",
                     };
                     div()
-                        .p_2()
+                        .id(format!("schedule-run-{}", run.id))
+                        .test_support()
+                        .p_3()
                         .border_1()
                         .border_color(p.border_subtle)
-                        .rounded(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(p.bg_elevated)
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -6684,13 +7824,13 @@ impl SidebarView {
                                     div()
                                         .text_xs()
                                         .text_color(p.text_secondary)
-                                        .child(trigger),
+                                        .child(format_time(run.started_at)),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child(format_time(run.started_at)),
+                                        .text_color(p.text_tertiary)
+                                        .child(trigger),
                                 )
                                 .child(
                                     div()
@@ -6707,6 +7847,7 @@ impl SidebarView {
                                         ))
                                         .label("打开会话")
                                         .small()
+                                        .ghost_primary()
                                         .on_click({
                                             let weak = weak.clone();
                                             let session_id = run.session_id.clone();
@@ -6728,6 +7869,7 @@ impl SidebarView {
                                 div()
                                     .text_xs()
                                     .text_color(p.danger_text)
+                                    .truncate()
                                     .child(run.error.clone()),
                             )
                         })
@@ -6750,7 +7892,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let status = self.sync.status.as_ref();
         let hosts = if self.sync.hosts.is_empty() {
             "无已保存连接".to_string()
@@ -7030,7 +8172,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let name = self
             .name_input
             .as_ref()
@@ -7304,7 +8446,7 @@ impl SidebarView {
         weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let bound: Vec<String> = self
             .model
             .state
@@ -7401,6 +8543,11 @@ impl SidebarView {
             );
         }
         section
+    }
+
+    /// 会话创建/改名后立刻同步侧栏：重读项目状态（含 workbench 写入的会话名）与会话列表。
+    pub fn sync_sessions(&mut self, cx: &mut Context<Self>) {
+        self.reload_projects(cx);
     }
 
     pub fn reload_projects(&mut self, cx: &mut Context<Self>) {
@@ -7538,7 +8685,7 @@ fn usage_dim_tab(
     weak: &Rc<my_gpui_kit::WeakEntity<SidebarView>>,
     cx: &my_gpui_kit::App,
 ) -> impl IntoElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let weak = weak.clone();
     div().id(id).test_support().h(px(18.0)).child(
         my_gpui_kit::component::button::Button::new(format!("{id}-action"))
@@ -7580,6 +8727,29 @@ fn tag_label(tag: &str) -> &str {
         "无标签"
     } else {
         tag
+    }
+}
+
+/// 收起态预览：默认最新 6 条；存活且处于运行状态的会话超过 6 条时，改为展示全部这类会话。
+fn preview_tasks<'a>(
+    tasks: &'a [omp_core::catalog::SessionMeta],
+    active: &[bool],
+    expanded: bool,
+    batch: bool,
+) -> Vec<&'a omp_core::catalog::SessionMeta> {
+    if expanded || batch {
+        return tasks.iter().collect();
+    }
+    let active_count = active.iter().filter(|value| **value).count();
+    if active_count > 6 {
+        tasks
+            .iter()
+            .zip(active)
+            .filter(|(_, is_active)| **is_active)
+            .map(|(task, _)| task)
+            .collect()
+    } else {
+        tasks.iter().take(6).collect()
     }
 }
 
@@ -7834,6 +9004,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn schedule_suggestion_fills_only_blank_fields() {
+        let parsed = parse_schedule_suggestion(
+            "```json\n{\"name\":\"每日清理\",\"time\":\"8:5\",\"prompt\":\"清理缓存\"}\n```",
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "每日清理");
+        assert_eq!(normalize_hhmm(&parsed.time).as_deref(), Some("08:05"));
+        let mut draft = ScheduleDraft {
+            target: ScheduleEditorTarget::New,
+            name: "保留标题".into(),
+            cwd: "F:/demo".into(),
+            cron: "0 9 * * *".into(),
+            cron_preset: 0,
+            cron_time: String::new(),
+            cron_weekday: "1".into(),
+            cron_month_day: "1".into(),
+            cron_every_n: "15".into(),
+            cron_minute: "0".into(),
+            prompt: String::new(),
+            model: String::new(),
+            thinking: String::new(),
+            mode: "编辑".into(),
+            attachments: Vec::new(),
+            enabled: true,
+        };
+        apply_schedule_suggestion(&mut draft, &parsed);
+        assert_eq!(draft.name, "保留标题");
+        assert_eq!(draft.cron_time, "08:05");
+        assert_eq!(draft.prompt, "清理缓存");
+        let mut filled = draft.clone();
+        filled.cron_time = "10:30".into();
+        apply_schedule_suggestion(&mut filled, &parsed);
+        assert_eq!(filled.cron_time, "10:30");
+        assert_eq!(filled.prompt, "清理缓存");
+        assert!(parse_schedule_suggestion("优化后的提示词").is_none());
+    }
+
     fn dialog_test_host() -> &'static tempfile::TempDir {
         static HOST: OnceLock<tempfile::TempDir> = OnceLock::new();
         let temp = HOST.get_or_init(|| tempfile::tempdir().unwrap());
@@ -7938,12 +9146,66 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn sidebar_awaiting_marker_exposes_label_and_opens_session(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        sidebar.update(cx, |sidebar, cx| {
+            let sessions = {
+                let workbench = sidebar.workbench.clone();
+                workbench.update(cx, |workbench, _| {
+                    workbench.sessions.push(omp_core::catalog::SessionMeta {
+                        id: "await-session".into(),
+                        title: "等待确认".into(),
+                        cwd: "F:/proj".into(),
+                        ..Default::default()
+                    });
+                    workbench.approvals.push(crate::session_actor::PendingApproval {
+                        task_id: "await-session".into(),
+                        request: serde_json::json!({"id": "ask-session", "method": "ask"}),
+                        received_at_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as i64,
+                    });
+                });
+                sidebar.workbench.read(cx).sessions.clone()
+            };
+            seed_sidebar_sessions(sidebar, sessions, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("awaiting-badge-await-session").is_some());
+            assert!(window.try_find("awaiting-stripe-await-session").is_some());
+            assert!(window.try_find("open-await-session").is_some());
+            window.click("open-await-session", cx);
+        })
+        .unwrap();
+        let active = cx.update(|cx| sidebar.read(cx).workbench.read(cx).active_id.clone());
+        assert_eq!(active.as_deref(), Some("await-session"));
+    }
+
+    #[my_gpui_kit::test]
+    fn sidebar_awaiting_marker_is_static_when_motion_disabled(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        assert!(!cx.update(|cx| my_gpui_kit::motion_enabled(cx)));
+        let color: my_gpui_kit::Hsla = gpui::rgb(0xffaa00).into();
+        let element = cx.update(|cx| awaiting_marker("static-session".into(), color, cx));
+        let _ = element;
+        cx.update(|cx| cx.set_reduce_motion(false));
+    }
+
+    #[my_gpui_kit::test]
     fn sidebar_settings_help_stats_and_files_use_centered_dialogs(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
         let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
         for (panel, id) in [
-            (Panel::Settings, "sidebar-settings-dialog"),
             (Panel::Help, "sidebar-help-dialog"),
             (Panel::Worktree("F:/demo".into()), "sidebar-worktree-dialog"),
         ] {
@@ -8084,6 +9346,10 @@ mod tests {
             assert_eq!(b.size.height, c.size.height);
             assert_eq!(d.size.height, a.size.height);
             assert!(d.origin.y > a.origin.y);
+            let new_schedule = window.find("new-schedule").bounds();
+            assert!(window.try_find("check-due").is_none());
+            assert!(new_schedule.origin.y < a.origin.y);
+            assert!(f32::from(a.size.height) <= 160.0);
             let meta_a = window.find("schedule-meta-a").bounds();
             let meta_b = window.find("schedule-meta-b").bounds();
             let meta_c = window.find("schedule-meta-c").bounds();
@@ -8103,6 +9369,269 @@ mod tests {
                 assert!(project.origin.x + project.size.width <= next.origin.x + next.size.width);
                 assert!(f32::from(project.size.width) <= f32::from(next.size.width) * 0.4 + 1.0);
             }
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn schedule_editor_puts_optimize_under_prompt_and_uses_session_model_menus(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let dirs = cx.update(|cx| sidebar.read(cx).workbench.read(cx).dirs.clone());
+        crate::management::save_schedules(
+            &dirs,
+            &crate::management::SchedulesState {
+                tasks: vec![crate::management::ScheduleTask {
+                    id: "a".into(),
+                    name: "每周清理".into(),
+                    cwd: "F:/demo".into(),
+                    cron: "0 4 * * 0".into(),
+                    prompt: "清理缓存".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+                runs: Vec::new(),
+                idle_tasks: Vec::new(),
+            },
+        )
+        .unwrap();
+        sidebar.update(cx, |sidebar, cx| sidebar.open_panel(Panel::Schedules, cx));
+        cx.run_until_parked();
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.on_event(SidebarEvent::EditSchedule("a".into()), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-schedules-dialog").is_some());
+            assert!(window.try_find("check-due").is_none());
+            assert!(window.try_find("new-schedule").is_none());
+            assert!(window.try_find("schedule-model-provider-select").is_none());
+            assert!(window.try_find("schedule-thinking-select-trigger").is_some());
+            window.click("schedule-project-select-trigger", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("schedule-project-select-menu").is_some(),
+                "project dropdown menu must open"
+            );
+            assert!(
+                window
+                    .try_find("schedule-project-select-menu-search")
+                    .is_some(),
+                "project dropdown search must render"
+            );
+            let project_search = window.find("schedule-project-select-menu-search").bounds();
+            let project_list = window.find("schedule-project-select-list").bounds();
+            assert!(project_search.bottom() <= project_list.top());
+            assert!(f32::from(project_list.size.height) <= 400.0);
+            window.press("escape", cx);
+            window.render_frame(cx);
+            let optimize = window.find("optimize-schedule-prompt").bounds();
+            let cancel = window.find("cancel-schedule").bounds();
+            let save = window.find("save-schedule").bounds();
+            assert!(cancel.origin.x < save.origin.x);
+            let preset = window.find("schedule-cron-preset-group").bounds();
+            assert!(f32::from(preset.size.height) <= 40.0);
+            let model = window.find("schedule-model-select-trigger").bounds();
+            assert!(
+                model.size.width > gpui::px(300.0),
+                "model select too narrow: {model:?}"
+            );
+            assert!(
+                optimize.origin.y < model.origin.y,
+                "optimize button must stay under the prompt field, above the model row"
+            );
+            assert!(optimize.origin.y > preset.origin.y);
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn schedule_history_renders_run_cards_without_list_actions(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let dirs = cx.update(|cx| sidebar.read(cx).workbench.read(cx).dirs.clone());
+        crate::management::save_schedules(
+            &dirs,
+            &crate::management::SchedulesState {
+                tasks: vec![crate::management::ScheduleTask {
+                    id: "a".into(),
+                    name: "每周清理".into(),
+                    cwd: "F:/demo".into(),
+                    cron: "0 4 * * 0".into(),
+                    prompt: "清理缓存".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+                runs: vec![
+                    crate::management::ScheduleRunRecord {
+                        id: "run-1".into(),
+                        schedule_id: "a".into(),
+                        session_id: "session-1".into(),
+                        trigger: crate::management::ScheduleTrigger::Manual,
+                        started_at: 1_700_000_000_000,
+                        ended_at: 1_700_000_022_000,
+                        status: crate::management::ScheduleRunStatus::Succeeded,
+                        error: String::new(),
+                    },
+                    crate::management::ScheduleRunRecord {
+                        id: "run-2".into(),
+                        schedule_id: "a".into(),
+                        session_id: String::new(),
+                        trigger: crate::management::ScheduleTrigger::Cron,
+                        started_at: 1_700_000_100_000,
+                        ended_at: 1_700_000_101_000,
+                        status: crate::management::ScheduleRunStatus::Failed,
+                        error: "启动失败".into(),
+                    },
+                ],
+                idle_tasks: Vec::new(),
+            },
+        )
+        .unwrap();
+        sidebar.update(cx, |sidebar, cx| sidebar.open_panel(Panel::Schedules, cx));
+        cx.run_until_parked();
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.on_event(SidebarEvent::OpenScheduleHistory("a".into()), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-schedules-dialog").is_some());
+            assert!(window.try_find("check-due").is_none());
+            assert!(window.try_find("new-schedule").is_none());
+            assert!(window.try_find("optimize-schedule-prompt").is_none());
+            assert!(window.try_find("schedule-history-run").is_some());
+            assert!(window.try_find("schedule-history-back").is_some());
+            let run_1 = window.find("schedule-run-run-1").bounds();
+            let run_2 = window.find("schedule-run-run-2").bounds();
+            assert!(run_2.origin.y < run_1.origin.y);
+            assert!(window.try_find("schedule-open-session-run-1").is_some());
+            assert!(window.try_find("schedule-open-session-run-2").is_none());
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn idle_tasks_tab_lists_paginates_and_shows_state_actions(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let dirs = cx.update(|cx| sidebar.read(cx).workbench.read(cx).dirs.clone());
+        let mut state = crate::management::SchedulesState::default();
+        for index in 0..12u64 {
+            let status = match index {
+                0 => crate::management::IdleTaskStatus::Succeeded,
+                1 => crate::management::IdleTaskStatus::Failed,
+                2 => crate::management::IdleTaskStatus::Running,
+                _ => crate::management::IdleTaskStatus::Pending,
+            };
+            state.idle_tasks.push(crate::management::IdleTask {
+                id: format!("idle-{index:02}"),
+                name: format!("任务 {index}"),
+                cwd: "F:/demo".into(),
+                prompt: format!("执行 {index}"),
+                created_at: 1_700_000_000_000 + (index as i64) * 1000,
+                status,
+                session_id: if index < 2 {
+                    format!("sess-{index}")
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            });
+        }
+        state.idle_tasks.push(crate::management::IdleTask {
+            id: "idle-archived".into(),
+            name: "已归档".into(),
+            cwd: "F:/demo".into(),
+            prompt: "旧任务".into(),
+            created_at: 1_700_000_000_000,
+            archived: true,
+            status: crate::management::IdleTaskStatus::Succeeded,
+            ..Default::default()
+        });
+        crate::management::save_schedules(&dirs, &state).unwrap();
+        sidebar.update(cx, |sidebar, cx| sidebar.open_panel(Panel::Schedules, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| sidebar.read(cx).workbench.read(cx).idle_badges),
+            (9, 2)
+        );
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.on_event(SidebarEvent::TaskTab(TaskTab::Idle), cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-schedules-dialog").is_some());
+            assert!(window.try_find("idle-task-idle-00").is_some());
+            assert!(window.try_find("idle-task-idle-09").is_some());
+            assert!(window.try_find("idle-task-idle-10").is_none());
+            assert!(window.try_find("idle-task-idle-archived").is_none());
+            assert!(window.try_find("idle-run-idle-00").is_none());
+            assert!(window.try_find("idle-continue-idle-00").is_some());
+            assert!(window.try_find("idle-result-idle-00").is_some());
+            assert!(window.try_find("idle-run-idle-01").is_some());
+            assert!(window.try_find("idle-run-idle-02").is_none());
+            assert!(window.try_find("idle-archive-idle-02").is_none());
+            // idle-00 操作列最宽（继续对话/查看结果/删除/归档），不得撑出所在行。
+            let row = window.find("idle-task-idle-00").bounds();
+            assert!(window.find("idle-archive-idle-00").bounds().right() <= row.right());
+            assert!(window.try_find("idle-pagination").is_some());
+            window.click("idle-pagination-next", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("idle-task-idle-10").is_some());
+            assert!(window.try_find("idle-task-idle-00").is_none());
+        })
+        .unwrap();
+        // 开关开=有效：idle-10 未闲置（开关开），点一下变关，落盘 paused=true。
+        cx.update_window(window, |_, window, cx| window.click("idle-paused-idle-10", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            crate::management::load_schedules(&dirs)
+                .unwrap()
+                .idle_tasks
+                .iter()
+                .find(|task| task.id == "idle-10")
+                .is_some_and(|task| task.paused)
+        );
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.on_event(SidebarEvent::OpenIdleHistory, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("idle-task-idle-archived").is_some());
+            assert!(window.try_find("idle-task-idle-00").is_none());
+            assert!(window.try_find("idle-run-idle-archived").is_none());
         })
         .unwrap();
     }
@@ -8187,6 +9716,25 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_preview_keeps_all_active_when_over_six() {
+        let tasks: Vec<omp_core::catalog::SessionMeta> = (0..8)
+            .map(|index| omp_core::catalog::SessionMeta {
+                id: format!("s{index}"),
+                ..Default::default()
+            })
+            .collect();
+        let active = [true, true, true, true, true, true, true, false];
+        let shown = preview_tasks(&tasks, &active, false, false);
+        assert_eq!(shown.len(), 7);
+        assert!(shown.iter().all(|task| task.id != "s7"));
+        // 一个停止运行：回到最新 6 条
+        let active = [true, true, true, true, true, true, false, false];
+        assert_eq!(preview_tasks(&tasks, &active, false, false).len(), 6);
+        // 展开后全量
+        assert_eq!(preview_tasks(&tasks, &active, true, false).len(), 8);
+    }
+
+    #[test]
     fn management_status_and_time_are_readable() {
         assert_eq!(
             schedule_status(crate::management::ScheduleRunStatus::Failed),
@@ -8244,6 +9792,9 @@ mod tests {
             sidebar.workbench.update(cx, |workbench, _| {
                 workbench.running.insert("a".into(), true);
                 workbench.keep_alive.insert("a".into());
+                workbench.alive.insert("a".into());
+                workbench.alive.insert("b".into());
+                workbench.active_id = Some("b".into());
             });
         });
         cx.run_until_parked();
@@ -8286,9 +9837,173 @@ mod tests {
             assert!(
                 (f32::from(tail_a.origin.x) - f32::from(tail_b.origin.x)).abs() <= 1.0
             );
-            assert!(window.try_find("session-stop-a").is_none());
+            assert!(window.try_find("session-stop-a").is_some());
+            assert!(window.try_find("session-stop-b").is_none());
+            assert!(window.try_find("session-close-a").is_none());
+            assert!(window.try_find("session-close-b").is_some());
         })
         .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn session_close_button_clears_alive(cx: &mut my_gpui_kit::TestAppContext) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let now = now_ms() as f64;
+        sidebar.update(cx, |sidebar, cx| {
+            seed_sidebar_sessions(
+                sidebar,
+                vec![omp_core::catalog::SessionMeta {
+                    id: "b".into(),
+                    title: "普通会话".into(),
+                    cwd: "F:/proj".into(),
+                    modified: now,
+                    ..Default::default()
+                }],
+                cx,
+            );
+            sidebar.workbench.update(cx, |workbench, _| {
+                workbench.alive.insert("b".into());
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("session-close-b").is_some());
+            window.click("session-close-b", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (alive, active, live) = cx.update(|cx| {
+            let wb = sidebar.read(cx).workbench.read(cx);
+            (
+                wb.alive.contains("b"),
+                wb.active_id.clone(),
+                wb.is_session_live("b"),
+            )
+        });
+        assert!(!alive, "会话关闭后仍标记存活");
+        assert_eq!(active, None, "点关闭按钮不应加载该会话");
+        assert!(!live, "点关闭按钮不应把该会话重新拉起");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("session-close-b").is_none(),
+                "关闭后仍渲染关闭按钮"
+            );
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn running_stop_button_stops_without_opening_session(cx: &mut my_gpui_kit::TestAppContext) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let now = now_ms() as f64;
+        sidebar.update(cx, |sidebar, cx| {
+            seed_sidebar_sessions(
+                sidebar,
+                vec![omp_core::catalog::SessionMeta {
+                    id: "r".into(),
+                    title: "运行中会话".into(),
+                    cwd: "F:/proj".into(),
+                    modified: now,
+                    ..Default::default()
+                }],
+                cx,
+            );
+            sidebar.workbench.update(cx, |workbench, _| {
+                workbench.running.insert("r".into(), true);
+                workbench.alive.insert("r".into());
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("session-stop-r").is_some());
+            window.click("session-stop-r", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (active, running) = cx.update(|cx| {
+            let wb = sidebar.read(cx).workbench.read(cx);
+            (
+                wb.active_id.clone(),
+                wb.running.get("r").copied().unwrap_or(false),
+            )
+        });
+        assert_eq!(active, None, "点停止按钮不应加载该会话");
+        assert!(!running, "停止按钮应结束运行态");
+    }
+
+    #[my_gpui_kit::test]
+    fn right_click_opens_context_menu_without_opening_session(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let now = now_ms() as f64;
+        sidebar.update(cx, |sidebar, cx| {
+            seed_sidebar_sessions(
+                sidebar,
+                vec![omp_core::catalog::SessionMeta {
+                    id: "b".into(),
+                    title: "普通会话".into(),
+                    cwd: "F:/proj".into(),
+                    modified: now,
+                    ..Default::default()
+                }],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.right_click("open-b", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (active, menu) = cx.update(|cx| {
+            let sidebar = sidebar.read(cx);
+            (
+                sidebar.workbench.read(cx).active_id.clone(),
+                sidebar.context_menu.clone(),
+            )
+        });
+        assert_eq!(active, None, "右键会话行不应加载该会话");
+        assert!(menu.is_some(), "右键应打开会话菜单");
+    }
+
+    #[my_gpui_kit::test]
+    fn status_dot_states_follow_process_liveness(cx: &mut my_gpui_kit::TestAppContext) {
+        let (_temp, _settings, sidebar, _window) = open_dialog_test_window(cx);
+        sidebar.update(cx, |sidebar, cx| {
+            let mut transcript = omp_core::session_transcript::Transcript::default();
+            transcript.messages.push(omp_core::session_transcript::TranscriptMessage {
+                role: "assistant".into(),
+                ..Default::default()
+            });
+            sidebar.workbench.update(cx, |workbench, _| {
+                workbench.alive.insert("done-alive".into());
+                workbench.transcripts.insert("done-alive".into(), transcript.clone());
+                workbench.transcripts.insert("done-dead".into(), transcript);
+                workbench.running.insert("busy".into(), true);
+                workbench.run_state.transition(
+                    "crashed",
+                    omp_core::session_run_state::RunPhase::Crashed,
+                    "崩了",
+                    1,
+                    now_ms(),
+                );
+            });
+            assert_eq!(sidebar.run_state("done-alive", cx), SessionRunState::Done);
+            assert_eq!(sidebar.run_state("done-dead", cx), SessionRunState::Stopped);
+            assert_eq!(sidebar.run_state("busy", cx), SessionRunState::Running);
+            assert_eq!(sidebar.run_state("crashed", cx), SessionRunState::Failed);
+        });
     }
 
     #[my_gpui_kit::test]
@@ -8424,6 +10139,7 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.activate_window();
             window.render_frame(cx);
+            window.render_frame(cx);
             window.right_click("session-b", cx);
         })
         .unwrap();
@@ -8531,6 +10247,39 @@ mod tests {
         );
     }
 
+    /// 改名写回侧栏状态后，sync_sessions 必须把会话行与名称覆盖一起刷新。
+    #[my_gpui_kit::test]
+    fn sync_sessions_picks_up_renamed_session_title(cx: &mut my_gpui_kit::TestAppContext) {
+        let (_temp, _settings, sidebar, _window) = open_dialog_test_window(cx);
+        let workbench = cx.update(|cx| sidebar.read(cx).workbench.clone());
+        cx.update(|cx| {
+            workbench.update(cx, |wb, cx| {
+                wb.sessions.push(omp_core::catalog::SessionMeta {
+                    id: "s-rename".into(),
+                    title: "新会话".into(),
+                    cwd: "F:/proj".into(),
+                    ..Default::default()
+                });
+                wb.rename("s-rename".into(), "排查子智能体".into(), cx);
+            });
+        });
+        cx.update(|cx| sidebar.update(cx, |sidebar, cx| sidebar.sync_sessions(cx)));
+        cx.update(|cx| {
+            let sidebar = sidebar.read(cx);
+            let row = sidebar
+                .model
+                .sessions
+                .iter()
+                .find(|session| session.id == "s-rename")
+                .unwrap();
+            assert_eq!(row.title, "排查子智能体");
+            assert_eq!(
+                sidebar.model.state.session_names.get("s-rename").map(String::as_str),
+                Some("排查子智能体")
+            );
+        });
+    }
+
     #[my_gpui_kit::test]
     fn projects_reorder_by_dragging(cx: &mut my_gpui_kit::TestAppContext) {
         let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
@@ -8615,6 +10364,46 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn dragging_project_across_pinned_section_follows_target_section(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, _settings, sidebar, _window) = open_dialog_test_window(cx);
+        sidebar.update(cx, |sidebar, cx| {
+            for path in ["F:/pinned", "F:/plain"] {
+                sidebar.model.state.projects.insert(
+                    path.into(),
+                    omp_core::sidebar_state::ProjectMeta {
+                        path: path.into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            sidebar.model.state.project_order =
+                vec!["F:/pinned".into(), "F:/plain".into()];
+            sidebar
+                .model
+                .state
+                .pinned_projects
+                .insert("F:/pinned".into(), true);
+            sidebar.move_project("F:/plain".into(), "F:/pinned".into(), cx);
+        });
+        let order = cx.update(|cx| {
+            let sidebar = sidebar.read(cx);
+            (
+                sidebar
+                    .model
+                    .groups()
+                    .into_iter()
+                    .map(|group| group.cwd)
+                    .collect::<Vec<_>>(),
+                sidebar.model.is_project_pinned("F:/plain"),
+            )
+        });
+        assert_eq!(order.0, vec!["F:/plain".to_string(), "F:/pinned".to_string()]);
+        assert!(order.1, "拖进置顶段后跟随目标段置顶");
+    }
+
+    #[my_gpui_kit::test]
     fn tag_projects_reorder_by_dragging_initializes_order(cx: &mut my_gpui_kit::TestAppContext) {
         let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
         sidebar.update(cx, |sidebar, cx| {
@@ -8681,7 +10470,7 @@ impl Render for SidebarView {
             self.pending_usage = false;
             self.refresh_usage(window, cx);
         }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = Rc::new(cx.weak_entity());
         if let Some(target) = self.pending_pick.take() {
             let weak_for_pick = weak.clone();
@@ -8771,28 +10560,32 @@ impl Render for SidebarView {
             })
             .child(self.render_top(&weak, cx))
             .child(self.render_filters(&weak, cx))
-            .child(
+            .child({
+                let list = self.render_list(window, &weak, cx);
                 // 滚动条覆盖层必须放在滚动区之外：挂在滚动容器内部时，绝对定位的
                 // 滚动条会随内容一起被偏移，拖动时滑块方向相反。
                 div()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
+                    .child(my_gpui_kit::ext::SmoothScroll::new(
+                        "sidebar-list-glide",
+                        &self.list_scroll,
                         div()
                             .id("sidebar-list")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.list_scroll)
-                            .px_2()
+                            .pl(px(8.0))
+                            .pr(px(12.0))
                             .py_3()
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .children(self.render_list(window, &weak, cx)),
-                    )
-                    .vertical_scrollbar(&self.list_scroll),
-            );
+                            .children(list),
+                    ))
+                    .vertical_scrollbar(&self.list_scroll)
+            });
         if self.batch && !matches!(self.view, View::Time) {
             root = root.child(self.render_batch(&weak, cx));
         }

@@ -14,7 +14,6 @@ use serde_json::{json, Map, Value};
 
 use crate::app_state;
 use crate::file_storage::atomic_write;
-use crate::host::AppDirs;
 
 pub const PROMPTS_KEY: &str = "ompdesktop-prompts";
 pub const PERSONAS_KEY: &str = "ompdesktop-personas";
@@ -22,12 +21,6 @@ pub const MEMORIES_KEY: &str = "ompdesktop-session-memories";
 pub const PROJECT_SCOPE_PREFIX: &str = "project:";
 pub const PENDING_SESSION_ID: &str = "@pending";
 pub const DEFAULT_BUSINESS_TYPES: [&str; 3] = ["dev", "design", "daily"];
-
-pub fn data_root() -> PathBuf {
-    AppDirs::from_env("ompdesktop")
-        .data_dir()
-        .join("ompdesktop")
-}
 
 fn file_path(root: &Path, key: &str) -> PathBuf {
     root.join(format!("{key}.json"))

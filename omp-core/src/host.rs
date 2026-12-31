@@ -122,6 +122,8 @@ pub enum Event {
         tab_id: String,
     },
     Other {
+        /// 定向会话；None 表示进程级事件。
+        tab_id: Option<String>,
         name: String,
         payload: serde_json::Value,
     },
@@ -250,6 +252,16 @@ impl RuntimeHost {
 pub fn quiesce_all() {
     crate::agent::kill_all();
     crate::pty::kill_all();
+}
+
+pub fn emit_other(tab_id: Option<&str>, name: impl Into<String>, payload: serde_json::Value) {
+    if let Some(events) = events() {
+        events.emit(Event::Other {
+            tab_id: tab_id.map(str::to_string),
+            name: name.into(),
+            payload,
+        });
+    }
 }
 
 pub fn emit_frame(tab_id: &str, frame: String) {

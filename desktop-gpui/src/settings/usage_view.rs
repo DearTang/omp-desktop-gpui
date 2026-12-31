@@ -1,8 +1,9 @@
 //! 使用统计页：概览、整年热力图、区间构成与趋势、分模型 / 供应商 / 项目明细。
 
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, TestSupportExt as _, Window,
+    div, prelude::FluentBuilder as _, px, tabular_digits, Context, InteractiveElement as _,
+    IntoElement, MyProgress, ParentElement as _, Render, SharedString, Styled as _,
+    TestSupportExt as _, Window,
 };
 use chrono::Datelike;
 use omp_core::host::AppDirs;
@@ -231,7 +232,7 @@ fn donut(id: &'static str, rows: &[UsagePivotRow], p: my_gpui_kit::theme::Palett
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .child(div().text_lg().font_weight(my_gpui_kit::FontWeight::SEMIBOLD).child(total))
+                        .child(div().text_lg().font_weight(my_gpui_kit::FontWeight::SEMIBOLD).font_features(tabular_digits()).child(total))
                         .child(div().text_xs().text_color(p.text_secondary).child("tokens")),
                 ),
         )
@@ -250,7 +251,7 @@ fn donut(id: &'static str, rows: &[UsagePivotRow], p: my_gpui_kit::theme::Palett
                         .text_sm()
                         .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(series_color(index)))
                         .child(div().flex_1().min_w_0().truncate().child(row.label.clone()))
-                        .child(div().text_color(p.text_secondary).child(format!("{} · {}", tokens_text(row.tokens.total), percent_text(row.percent))))
+                        .child(div().text_color(p.text_secondary).font_features(tabular_digits()).child(format!("{} · {}", tokens_text(row.tokens.total), percent_text(row.percent))))
                 })),
         )
 }
@@ -271,6 +272,7 @@ fn project_table(rows: &[UsagePivotRow], p: my_gpui_kit::theme::Palette) -> impl
             .w(px(width))
             .flex_shrink_0()
             .text_sm()
+            .font_features(tabular_digits())
             .when(muted, |cell| cell.text_color(p.text_secondary))
             .when(right, |cell| cell.text_right())
             .child(text)
@@ -319,41 +321,31 @@ fn project_table(rows: &[UsagePivotRow], p: my_gpui_kit::theme::Palette) -> impl
         }))
 }
 
-/// 区间构成：输入 / 输出 / 缓存读 / 缓存写 的比例条 + 明细。
+/// 区间构成：输入 / 输出 / 缓存读 / 缓存写 的分段进度条 + 明细。
 fn composition(tokens: &usage::UsageTokens, p: my_gpui_kit::theme::Palette) -> impl IntoElement {
-    let parts: [(&str, u64, my_gpui_kit::Hsla); 4] = [
-        ("输入", tokens.input, series_color(0)),
-        ("输出", tokens.output, series_color(1)),
-        ("缓存读", tokens.cache_read, series_color(2)),
-        ("缓存写", tokens.cache_write, series_color(3)),
+    let parts: [(&str, u64, my_gpui_kit::Hsla, my_gpui_kit::MyTone); 4] = [
+        ("输入", tokens.input, p.info, my_gpui_kit::MyTone::Info),
+        ("输出", tokens.output, p.success, my_gpui_kit::MyTone::Success),
+        ("缓存读", tokens.cache_read, p.warning, my_gpui_kit::MyTone::Warning),
+        ("缓存写", tokens.cache_write, p.accent, my_gpui_kit::MyTone::Accent),
     ];
     let total = tokens.total.max(1);
+    let bar = parts.iter().fold(
+        MyProgress::new("usage-composition", 0.0).thickness(px(10.0)),
+        |bar, (_, value, _, tone)| bar.segment(*value as f32 / total as f32 * 100.0, *tone),
+    );
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .child(
-            div()
-                .flex()
-                .w_full()
-                .h(px(10.0))
-                .rounded(px(5.0))
-                .overflow_hidden()
-                .bg(p.border_subtle)
-                .children(parts.iter().map(|(_, value, color)| {
-                    div()
-                        .flex_grow(*value as f32)
-                        .h_full()
-                        .when(*value > 0, |bar| bar.bg(*color))
-                })),
-        )
+        .child(bar)
         .child(
             div()
                 .flex()
                 .flex_wrap()
                 .gap_4()
                 .text_sm()
-                .children(parts.iter().map(|(label, value, color)| {
+                .children(parts.iter().map(|(label, value, color, _)| {
                     div()
                         .flex()
                         .items_center()
@@ -389,7 +381,13 @@ fn metric(label: &str, value: String, hint: String, p: my_gpui_kit::theme::Palet
         .flex_col()
         .gap_1()
         .child(div().text_xs().text_color(p.text_secondary).child(label.to_string()))
-        .child(div().text_base().font_weight(my_gpui_kit::FontWeight::SEMIBOLD).child(value))
+        .child(
+            div()
+                .text_base()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .font_features(tabular_digits())
+                .child(value),
+        )
         .when(!hint.is_empty(), |card| card.child(div().text_xs().text_color(p.text_secondary).child(hint)))
 }
 
@@ -412,6 +410,8 @@ pub struct UsagePanel {
     range_error: Option<String>,
     form: FormState,
     year: Option<i32>,
+    /// 分项目 treemap 选中的项目 key
+    selected_project: Option<String>,
 }
 
 impl UsagePanel {
@@ -429,6 +429,7 @@ impl UsagePanel {
             range_error: None,
             form: FormState::default(),
             year: None,
+            selected_project: None,
         }
     }
 
@@ -485,7 +486,7 @@ impl UsagePanel {
 
 impl Render for UsagePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let today = today();
         let range = self.range(today);
@@ -544,6 +545,23 @@ impl Render for UsagePanel {
         );
         let provider_rows = usage::pivot(&scoped, UsageDimension::Provider, "未知供应商");
         let project_rows = usage::pivot(&scoped, UsageDimension::Project, "未知项目");
+        let weak_select = weak.clone();
+        let project_treemap = my_gpui_kit::MyTreemap::new("usage-project-treemap")
+            .height(px(220.0))
+            .items(project_rows.iter().enumerate().map(|(index, row)| {
+                my_gpui_kit::MyTreemapItem::new(row.key.clone(), row.label.clone(), row.tokens.total as f32)
+                    .detail(tokens_text(row.tokens.total))
+                    .color(series_color(index))
+            }))
+            .selected(self.selected_project.clone().map(SharedString::from))
+            .on_select(move |id, _, cx| {
+                if let Some(panel) = weak_select.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel.selected_project = Some(id.to_string());
+                        cx.notify();
+                    });
+                }
+            });
         let from_label = range
             .as_ref()
             .map(|(from, _)| {
@@ -690,6 +708,7 @@ impl Render for UsagePanel {
                         div()
                             .text_2xl()
                             .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                            .font_features(tabular_digits())
                             .child(format!("{} tokens", tokens_text(tokens.total))),
                     )
                     .child(
@@ -751,7 +770,7 @@ impl Render for UsagePanel {
                     .child(div().flex_1().min_w(px(320.0)).child(section("分模型", p).child(donut("usage-donut-model", &model_rows, p))))
                     .child(div().flex_1().min_w(px(320.0)).child(section("分供应商", p).child(donut("usage-donut-provider", &provider_rows, p)))),
             )
-            .child(section("分项目", p).child(project_table(&project_rows, p)));
+            .child(section("分项目", p).child(project_treemap).child(project_table(&project_rows, p)));
         root
     }
 }

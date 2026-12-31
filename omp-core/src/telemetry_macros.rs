@@ -4,11 +4,12 @@ macro_rules! record_internal_error_here {
         $crate::telemetry::record_internal_error(
             $crate::telemetry::ErrorRecord {
                 code: $code,
-                scope: $crate::telemetry::ErrorScope::App,
+                scope: $scope,
                 stage: $stage,
                 operation: $operation.map(str::to_string),
                 kind: $kind.map(str::to_string),
                 user_visible: $visible,
+                location: None,
             },
             file!(),
             line!(),

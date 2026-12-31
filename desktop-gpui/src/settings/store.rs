@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 use tokio::runtime::Runtime;
 
-use omp_core::{app_state, host::AppDirs, proxy, sidebar_state::ProjectsState};
+use omp_core::model_preferences::ModelPreferences;
+use omp_core::{app_state, host::AppDirs, model_preferences, proxy, sidebar_state::ProjectsState};
 
 use super::reliability::{AutoSwitchData, ReliabilitySettings};
 use serde_json::{Map, Value};
@@ -63,6 +64,8 @@ pub struct SettingsValues {
     pub idle_exit_minutes: i64,
     pub cross_session: bool,
     pub cross_session_mode: String,
+    /// 不受信任项目安全模式：新开会话带 `--untrusted-project`（忽略项目配置/提示词并禁用 LSP）。
+    pub untrusted_project: bool,
     pub max_sessions: i64,
     pub memory_threshold: i64,
     #[serde(default)]
@@ -72,9 +75,17 @@ pub struct SettingsValues {
     pub gc_scope: String,
     pub accent: String,
     pub prose_theme: String,
+    #[serde(default = "default_prose_theme")]
+    pub prose_theme_dark: String,
+    #[serde(default = "default_prose_theme")]
+    pub prose_theme_light: String,
     pub opacity: f32,
+    #[serde(default = "default_opacity")]
+    pub ui_solidity: f32,
     pub popup_opacity: f32,
     pub info_bar: bool,
+    /// 会话执行过程展示模式：never / afterReply / process / compact。
+    pub process_display: String,
     pub window_material: String,
     pub frost: f32,
     pub background_mode: String,
@@ -82,6 +93,14 @@ pub struct SettingsValues {
     pub background_intensity: f32,
     pub floating_ball: bool,
     pub floating_quota_display: String,
+}
+
+fn default_prose_theme() -> String {
+    "default".into()
+}
+
+fn default_opacity() -> f32 {
+    1.0
 }
 
 impl Default for SettingsValues {
@@ -135,6 +154,7 @@ impl Default for SettingsValues {
             idle_exit_minutes: 30,
             cross_session: true,
             cross_session_mode: "default".into(),
+            untrusted_project: false,
             max_sessions: 8,
             memory_threshold: 80,
             shortcuts: std::collections::BTreeMap::new(),
@@ -143,9 +163,13 @@ impl Default for SettingsValues {
             gc_scope: "all".into(),
             accent: "teal".into(),
             prose_theme: "default".into(),
+            prose_theme_dark: default_prose_theme(),
+            prose_theme_light: default_prose_theme(),
             opacity: 1.0,
+            ui_solidity: default_opacity(),
             popup_opacity: 1.0,
             info_bar: true,
+            process_display: "afterReply".into(),
             window_material: "none".into(),
             frost: 40.0,
             background_mode: "none".into(),
@@ -175,6 +199,9 @@ impl SettingsValues {
         }
         if !matches!(self.usage_theme.as_str(), "classic" | "compact") {
             return Err("用量主题必须是 classic 或 compact".into());
+        }
+        if !crate::process_display::ProcessDisplay::is_valid(&self.process_display) {
+            return Err("执行过程展示必须是 never、afterReply、process 或 compact".into());
         }
         if !self.side_window_split.is_finite() || !(20.0..=60.0).contains(&self.side_window_split) {
             return Err("主副窗口占比必须在 20 到 60 之间".into());
@@ -253,6 +280,15 @@ impl SettingsValues {
         if !self.opacity.is_finite() || !(0.3..=1.0).contains(&self.opacity) {
             return Err("窗口不透明度必须在 0.3 到 1.0 之间".into());
         }
+        if !matches!(self.prose_theme_dark.as_str(), "default" | "serif" | "sans" | "mono") {
+            return Err("深色正文字体风格必须是 default、serif、sans 或 mono".into());
+        }
+        if !matches!(self.prose_theme_light.as_str(), "default" | "serif" | "sans" | "mono") {
+            return Err("浅色正文字体风格必须是 default、serif、sans 或 mono".into());
+        }
+        if !self.ui_solidity.is_finite() || !(0.3..=1.0).contains(&self.ui_solidity) {
+            return Err("界面实度必须在 0.3 到 1.0 之间".into());
+        }
         if !self.popup_opacity.is_finite() || !(0.3..=1.0).contains(&self.popup_opacity) {
             return Err("弹窗不透明度必须在 0.3 到 1.0 之间".into());
         }
@@ -286,19 +322,622 @@ impl SettingsValues {
 pub fn load(dirs: &AppDirs) -> Result<SettingsValues, String> {
     let data = app_state::read_data_or_default(dirs, "settings")?;
     match data.get("gpui") {
-        None => Ok(SettingsValues::default()),
+        None => {
+            let mut values = SettingsValues::default();
+            let seed = ModelPreferences {
+                default_model: values.default_model.clone(),
+                default_thinking: values.default_thinking.clone(),
+                ..Default::default()
+            };
+            let shared = model_preferences::load_or_seed(dirs, seed);
+            values.default_model = shared.default_model;
+            values.default_thinking = normalize_shared_thinking(&shared.default_thinking);
+            Ok(values)
+        }
         Some(value) => {
             let mut value = value.clone();
             merge_reliability_defaults(&mut value)?;
+            migrate_prose_theme_defaults(&mut value);
             let mut values: SettingsValues = serde_json::from_value(value)
                 .map_err(|error| format!("GPUI 设置格式错误：{error}"))?;
             if values.chat_mode == "agent" {
                 values.chat_mode = "edit".into();
             }
             values.validate()?;
+            let seed = ModelPreferences {
+                default_model: values.default_model.clone(),
+                default_thinking: values.default_thinking.clone(),
+                ..Default::default()
+            };
+            let shared = model_preferences::load_or_seed(dirs, seed);
+            values.default_model = shared.default_model;
+            values.default_thinking = normalize_shared_thinking(&shared.default_thinking);
             Ok(values)
         }
     }
+}
+
+fn apply_choice(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut String,
+    default: &str,
+    alias: &[(&str, &str)],
+    allowed: &[&str],
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if target.as_str() != default {
+        return;
+    }
+    let Some(value) = source.get(source_key).and_then(Value::as_str) else {
+        return;
+    };
+    let mapped = alias
+        .iter()
+        .find(|(from, _)| *from == value)
+        .map(|(_, to)| *to)
+        .unwrap_or(value);
+    if mapped == default || !allowed.contains(&mapped) {
+        return;
+    }
+    *target = mapped.to_string();
+    changed.push(field.to_string());
+}
+
+fn apply_i64(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut i64,
+    default: i64,
+    min: i64,
+    max: i64,
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if *target != default {
+        return;
+    }
+    let Some(value) = source.get(source_key).and_then(Value::as_f64) else {
+        return;
+    };
+    if !value.is_finite() {
+        return;
+    }
+    let rounded = value.round() as i64;
+    if rounded == default || !(min..=max).contains(&rounded) {
+        return;
+    }
+    *target = rounded;
+    changed.push(field.to_string());
+}
+
+fn apply_u32(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut u32,
+    default: u32,
+    min: u32,
+    max: u32,
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if *target != default {
+        return;
+    }
+    let Some(value) = source.get(source_key).and_then(Value::as_f64) else {
+        return;
+    };
+    if !value.is_finite() {
+        return;
+    }
+    let rounded = value.round() as u32;
+    if rounded == default || !(min..=max).contains(&rounded) {
+        return;
+    }
+    *target = rounded;
+    changed.push(field.to_string());
+}
+
+fn apply_f32(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut f32,
+    default: f32,
+    min: f32,
+    max: f32,
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if (*target - default).abs() > f32::EPSILON {
+        return;
+    }
+    let Some(value) = source.get(source_key).and_then(Value::as_f64) else {
+        return;
+    };
+    let value = value as f32;
+    if !value.is_finite() || (value - default).abs() <= f32::EPSILON {
+        return;
+    }
+    if !(min..=max).contains(&value) {
+        return;
+    }
+    *target = value;
+    changed.push(field.to_string());
+}
+
+fn apply_string_vec(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut Vec<String>,
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if !target.is_empty() {
+        return;
+    }
+    let Some(items) = source.get(source_key).and_then(Value::as_array) else {
+        return;
+    };
+    let list: Vec<String> = items
+        .iter()
+        .filter_map(|item| item.as_str().map(str::to_owned))
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    *target = list;
+    changed.push(field.to_string());
+}
+
+fn apply_value_vec(
+    source: &Map<String, Value>,
+    source_key: &str,
+    target: &mut Vec<Value>,
+    field: &str,
+    changed: &mut Vec<String>,
+) {
+    if !target.is_empty() {
+        return;
+    }
+    let Some(items) = source.get(source_key).and_then(Value::as_array) else {
+        return;
+    };
+    if items.is_empty() {
+        return;
+    }
+    *target = items.clone();
+    changed.push(field.to_string());
+}
+
+/// 从 Tauri 版 `ompdesktop-settings` 同步已知设置项。
+///
+/// 只在 GPUI 侧字段仍为默认值时写入，不覆盖用户已在 GPUI 改过的设置；
+/// 返回实际写入的字段名列表。
+pub fn sync_settings_from_webview(dirs: &AppDirs) -> Result<Vec<String>, String> {
+    let storage = omp_core::webview_storage::read_tauri_local_storage(dirs)?;
+    let Some(raw) = storage.get("ompdesktop-settings") else {
+        return Ok(Vec::new());
+    };
+    let source: Value = serde_json::from_str(raw)
+        .map_err(|error| format!("解析 omp desktop 设置失败：{error}"))?;
+    let Some(source) = source.as_object() else {
+        return Ok(Vec::new());
+    };
+    // 已同步过的字段不再写入：用户之后把它改回默认值也不会被再次覆盖。
+    let mut guarded = source.clone();
+    for field in omp_core::desktop_transfer::synced_settings_fields(dirs) {
+        guarded.remove(&field);
+    }
+    let source = &guarded;
+    let mut values = load(dirs)?;
+    let defaults = SettingsValues::default();
+    let mut changed: Vec<String> = Vec::new();
+
+    let apply_string = |source_key: &str,
+                        target: &mut String,
+                        default: &str,
+                        field: &str,
+                        changed: &mut Vec<String>| {
+        if target.as_str() != default {
+            return;
+        }
+        let Some(value) = source.get(source_key).and_then(Value::as_str) else {
+            return;
+        };
+        if value.is_empty() || value == default {
+            return;
+        }
+        *target = value.to_string();
+        changed.push(field.to_string());
+    };
+    let apply_bool = |source_key: &str,
+                      target: &mut bool,
+                      default: bool,
+                      field: &str,
+                      changed: &mut Vec<String>| {
+        if *target != default {
+            return;
+        }
+        let Some(value) = source.get(source_key).and_then(Value::as_bool) else {
+            return;
+        };
+        if value == default {
+            return;
+        }
+        *target = value;
+        changed.push(field.to_string());
+    };
+
+    apply_string(
+        "defaultModel",
+        &mut values.default_model,
+        &defaults.default_model,
+        "defaultModel",
+        &mut changed,
+    );
+    if values.default_thinking == defaults.default_thinking {
+        if let Some(thinking) = source
+            .get("defaultThinking")
+            .and_then(Value::as_str)
+            .and_then(|value| {
+                omp_core::model_catalog::canonical_thinking_level(value)
+                    .filter(|level| omp_core::model_catalog::is_known_thinking_level(level))
+            })
+        {
+            if thinking != defaults.default_thinking {
+                values.default_thinking = thinking.to_string();
+                changed.push("defaultThinking".into());
+            }
+        }
+    }
+    if values.chat_mode == defaults.chat_mode {
+        if let Some(mode) = source.get("chatMode").and_then(Value::as_str) {
+            if matches!(mode, "plan" | "confirm" | "edit" | "full") && mode != defaults.chat_mode {
+                values.chat_mode = mode.to_string();
+                changed.push("chatMode".into());
+            }
+        }
+    }
+    apply_string(
+        "outputLanguage",
+        &mut values.output_language,
+        &defaults.output_language,
+        "outputLanguage",
+        &mut changed,
+    );
+    apply_bool(
+        "smartPlanEnabled",
+        &mut values.smart_plan_enabled,
+        defaults.smart_plan_enabled,
+        "smartPlanEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "fastModeFeatureEnabled",
+        &mut values.fast_mode_feature_enabled,
+        defaults.fast_mode_feature_enabled,
+        "fastModeFeatureEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "fastMode",
+        &mut values.fast_mode,
+        defaults.fast_mode,
+        "fastMode",
+        &mut changed,
+    );
+    apply_bool(
+        "startupSessionPickerEnabled",
+        &mut values.startup_picker,
+        defaults.startup_picker,
+        "startupSessionPickerEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "askTimeoutEnabled",
+        &mut values.ask_timeout_enabled,
+        defaults.ask_timeout_enabled,
+        "askTimeoutEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "crossSessionEnabled",
+        &mut values.cross_session,
+        defaults.cross_session,
+        "crossSessionEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "untrustedProject",
+        &mut values.untrusted_project,
+        defaults.untrusted_project,
+        "untrustedProject",
+        &mut changed,
+    );
+    if values.ask_timeout_minutes == defaults.ask_timeout_minutes {
+        if let Some(minutes) = source.get("askTimeoutMinutes").and_then(Value::as_i64) {
+            if (1..=30).contains(&minutes) && minutes != defaults.ask_timeout_minutes {
+                values.ask_timeout_minutes = minutes;
+                changed.push("askTimeoutMinutes".into());
+            }
+        }
+    }
+    apply_string(
+        "subagentModelPolicy",
+        &mut values.subagent_model_policy,
+        &defaults.subagent_model_policy,
+        "subagentModelPolicy",
+        &mut changed,
+    );
+    apply_string(
+        "subagentFixedModel",
+        &mut values.subagent_fixed_model,
+        &defaults.subagent_fixed_model,
+        "subagentFixedModel",
+        &mut changed,
+    );
+    apply_string(
+        "terminalShell",
+        &mut values.terminal_shell,
+        &defaults.terminal_shell,
+        "terminalShell",
+        &mut changed,
+    );
+    apply_choice(
+        source,
+        "crossSessionDefaultMode",
+        &mut values.cross_session_mode,
+        &defaults.cross_session_mode,
+        &[("inherit", "default")],
+        &["default", "full"],
+        "crossSessionDefaultMode",
+        &mut changed,
+    );
+    apply_choice(
+        source,
+        "usageWidgetTheme",
+        &mut values.usage_theme,
+        &defaults.usage_theme,
+        &[],
+        &["classic", "compact"],
+        "usageWidgetTheme",
+        &mut changed,
+    );
+    apply_choice(
+        source,
+        "quotaDisplayMode",
+        &mut values.floating_quota_display,
+        &defaults.floating_quota_display,
+        &[],
+        &["used", "remaining", "percent"],
+        "quotaDisplayMode",
+        &mut changed,
+    );
+    apply_choice(
+        source,
+        "terminalCursorStyle",
+        &mut values.terminal_cursor_style,
+        &defaults.terminal_cursor_style,
+        &[],
+        &["block", "bar", "underline"],
+        "terminalCursorStyle",
+        &mut changed,
+    );
+    apply_bool(
+        "expertLibraryEnabled",
+        &mut values.expert_library_enabled,
+        defaults.expert_library_enabled,
+        "expertLibraryEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "memoryToolsDisabled",
+        &mut values.memory_tools_disabled,
+        defaults.memory_tools_disabled,
+        "memoryToolsDisabled",
+        &mut changed,
+    );
+    apply_bool(
+        "sessionIdleExitEnabled",
+        &mut values.idle_exit,
+        defaults.idle_exit,
+        "sessionIdleExitEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "autoSendPrompt",
+        &mut values.auto_send_prompt,
+        defaults.auto_send_prompt,
+        "autoSendPrompt",
+        &mut changed,
+    );
+    apply_bool(
+        "doneNoticeEnabled",
+        &mut values.done_notice_enabled,
+        defaults.done_notice_enabled,
+        "doneNoticeEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "floatBallEnabled",
+        &mut values.floating_ball,
+        defaults.floating_ball,
+        "floatBallEnabled",
+        &mut changed,
+    );
+    apply_bool(
+        "terminalFontAuto",
+        &mut values.terminal_font_auto,
+        defaults.terminal_font_auto,
+        "terminalFontAuto",
+        &mut changed,
+    );
+    apply_bool(
+        "terminalCursorBlink",
+        &mut values.terminal_cursor_blink,
+        defaults.terminal_cursor_blink,
+        "terminalCursorBlink",
+        &mut changed,
+    );
+    apply_bool(
+        "sidebarCollapsed",
+        &mut values.sidebar_collapsed,
+        defaults.sidebar_collapsed,
+        "sidebarCollapsed",
+        &mut changed,
+    );
+    apply_i64(
+        source,
+        "sessionIdleExitMinutes",
+        &mut values.idle_exit_minutes,
+        defaults.idle_exit_minutes,
+        1,
+        1440,
+        "sessionIdleExitMinutes",
+        &mut changed,
+    );
+    apply_i64(
+        source,
+        "maxLiveSessions",
+        &mut values.max_sessions,
+        defaults.max_sessions,
+        1,
+        64,
+        "maxLiveSessions",
+        &mut changed,
+    );
+    apply_i64(
+        source,
+        "liveSessionMemoryThresholdGb",
+        &mut values.memory_threshold,
+        defaults.memory_threshold,
+        10,
+        100,
+        "liveSessionMemoryThresholdGb",
+        &mut changed,
+    );
+    apply_u32(
+        source,
+        "promptHistoryLimit",
+        &mut values.recycle_prompt_history_limit,
+        defaults.recycle_prompt_history_limit,
+        0,
+        200,
+        "promptHistoryLimit",
+        &mut changed,
+    );
+    apply_u32(
+        source,
+        "terminalScrollback",
+        &mut values.terminal_scrollback,
+        defaults.terminal_scrollback,
+        100,
+        100_000,
+        "terminalScrollback",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "terminalFontSize",
+        &mut values.terminal_font_size,
+        defaults.terminal_font_size,
+        10.0,
+        20.0,
+        "terminalFontSize",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "terminalLineHeight",
+        &mut values.terminal_line_height,
+        defaults.terminal_line_height,
+        1.0,
+        2.0,
+        "terminalLineHeight",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "terminalLetterSpacing",
+        &mut values.terminal_letter_spacing,
+        defaults.terminal_letter_spacing,
+        -5.0,
+        10.0,
+        "terminalLetterSpacing",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "terminalBgOpacity",
+        &mut values.terminal_bg_opacity,
+        defaults.terminal_bg_opacity,
+        0.3,
+        1.0,
+        "terminalBgOpacity",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "sidebarWidth",
+        &mut values.sidebar_width,
+        defaults.sidebar_width,
+        220.0,
+        420.0,
+        "sidebarWidth",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "sideWindowSplit",
+        &mut values.side_window_split,
+        defaults.side_window_split,
+        20.0,
+        60.0,
+        "sideWindowSplit",
+        &mut changed,
+    );
+    apply_f32(
+        source,
+        "terminalDockHeight",
+        &mut values.terminal_dock_height,
+        defaults.terminal_dock_height,
+        160.0,
+        640.0,
+        "terminalDockHeight",
+        &mut changed,
+    );
+    apply_string_vec(
+        source,
+        "subagentFollowMainNames",
+        &mut values.subagent_follow_main_names,
+        "subagentFollowMainNames",
+        &mut changed,
+    );
+    apply_string_vec(
+        source,
+        "mcpExcludedFromDefault",
+        &mut values.mcp_excluded_from_default,
+        "mcpExcludedFromDefault",
+        &mut changed,
+    );
+    apply_value_vec(
+        source,
+        "compactTiers",
+        &mut values.compact_tiers,
+        "compactTiers",
+        &mut changed,
+    );
+    if changed.is_empty() {
+        return Ok(changed);
+    }
+    save(dirs, &values)?;
+    if let Err(error) =
+        omp_core::desktop_transfer::record_synced_settings_fields(dirs, &changed)
+    {
+        log::warn!("记录设置项同步账本失败：{error}");
+    }
+    Ok(changed)
 }
 
 /// 桌面会话过滤的真值在 projects.json；只改这一项，保留未知字段与文件包装形态。
@@ -332,6 +971,26 @@ pub fn set_only_desktop_sessions(dirs: &AppDirs, enabled: bool) -> Result<Projec
     omp_core::file_storage::atomic_write(&path, text.as_bytes())
         .map_err(|error| format!("写入项目状态失败：{error}"))?;
     ProjectsState::load(dirs)
+}
+
+/// 旧版只有单值 `proseTheme`：新字段缺失时从它回填 dark/light，
+/// 否则老用户已选的字体风格会在切换主题/保存时被默认值 "default" 覆盖。
+fn migrate_prose_theme_defaults(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(legacy) = object
+        .get("proseTheme")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    for key in ["proseThemeDark", "proseThemeLight"] {
+        if object.get(key).is_none() {
+            object.insert(key.into(), Value::String(legacy.clone()));
+        }
+    }
 }
 
 fn merge_reliability_defaults(value: &mut Value) -> Result<(), String> {
@@ -464,10 +1123,18 @@ pub fn save_autoswitch(dirs: &AppDirs, data: &AutoSwitchData) -> Result<(), Stri
 
 pub fn save(dirs: &AppDirs, values: &SettingsValues) -> Result<(), String> {
     values.validate()?;
+    // 只读模式（另一个应用实例持有 writer 锁）下不得先改共享偏好再在 settings.json 失败。
+    app_state::require_writer(dirs)?;
     let mut data = app_state::read_data_or_default(dirs, "settings")?;
     let object = data
         .as_object_mut()
         .ok_or("settings.json 的 data 必须是对象")?;
+    // 基线只认共享偏好当前值：settings.json 的 defaultModel 只是镜像，可能落后于共享文件。
+    let shared_before = model_preferences::load(dirs);
+    let previous_model = shared_before.default_model.clone();
+    let previous_thinking = normalize_shared_thinking(&shared_before.default_thinking);
+    let model_changed = previous_model != values.default_model;
+    let thinking_changed = previous_thinking != values.default_thinking;
     let gpui = object
         .entry("gpui")
         .or_insert_with(|| serde_json::json!({}));
@@ -510,7 +1177,58 @@ pub fn save(dirs: &AppDirs, values: &SettingsValues) -> Result<(), String> {
             .expect("可靠性设置必须序列化为对象")
             .clone(),
     );
-    app_state::write_data(dirs, "settings", data)
+    if model_changed || thinking_changed {
+        let default_model = values.default_model.clone();
+        let default_thinking = normalize_shared_thinking(&values.default_thinking);
+        // 共享偏好同步失败必须上报：静默成功会让下次 load 把刚改的默认模型/思考档覆盖回去；
+        // 先同步偏好再写 settings.json，失败时设置文件保持旧值。
+        model_preferences::update(dirs, |prefs| {
+            if model_changed {
+                prefs.default_model = default_model;
+            }
+            if thinking_changed {
+                prefs.default_thinking = default_thinking;
+            }
+        })
+        .map_err(|error| format!("保存共享模型偏好失败：{error}"))?;
+    }
+    if let Err(error) = app_state::write_data(dirs, "settings", data) {
+        // settings.json 落盘失败时把刚改的共享偏好恢复回加载时的值，避免留下半套状态。
+        if model_changed || thinking_changed {
+            let restore_model = shared_before.default_model.clone();
+            let restore_thinking =
+                normalize_shared_thinking(&shared_before.default_thinking);
+            if let Err(rollback) = model_preferences::update(dirs, |prefs| {
+                if model_changed {
+                    prefs.default_model = restore_model;
+                }
+                if thinking_changed {
+                    prefs.default_thinking = restore_thinking;
+                }
+            }) {
+                log::warn!("回滚共享模型偏好失败：{rollback}");
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn normalize_shared_thinking(value: &str) -> String {
+    omp_core::model_catalog::canonical_thinking_level(value)
+        .filter(|level| omp_core::model_catalog::is_known_thinking_level(level))
+        .unwrap_or_else(|| ModelPreferences::default().default_thinking)
+}
+
+pub fn load_shared_preferences(dirs: &AppDirs) -> ModelPreferences {
+    model_preferences::load(dirs)
+}
+
+pub fn update_shared_preferences(
+    dirs: &AppDirs,
+    mutate: impl FnOnce(&mut ModelPreferences),
+) -> Result<ModelPreferences, String> {
+    model_preferences::update(dirs, mutate)
 }
 
 fn runtime() -> &'static Runtime {
@@ -545,6 +1263,25 @@ mod tests {
         AutoSwitchKind, AutoSwitchLog, FallbackChainEntry, FallbackMode, FallbackWindow,
     };
 
+    #[test]
+    fn untrusted_project_defaults_off_and_round_trips() {
+        let values = SettingsValues::default();
+        assert!(!values.untrusted_project);
+        let parsed: SettingsValues = serde_json::from_str(r#"{"untrustedProject":true}"#).unwrap();
+        assert!(parsed.untrusted_project);
+        assert_eq!(parsed.validate(), Ok(()));
+    }
+
+    #[test]
+    fn process_display_defaults_and_validates() {
+        let values = SettingsValues::default();
+        assert_eq!(values.process_display, "afterReply");
+        assert!(values.validate().is_ok());
+        let mut invalid = values.clone();
+        invalid.process_display = "bogus".into();
+        assert!(invalid.validate().is_err());
+    }
+
     fn dirs() -> (tempfile::TempDir, AppDirs) {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().to_path_buf();
@@ -557,6 +1294,20 @@ mod tests {
         );
         assert!(omp_core::app_state::initialize(&dirs));
         (temp, dirs)
+    }
+
+    #[test]
+    fn legacy_prose_theme_migrates_to_dark_and_light() {
+        let (_temp, dirs) = dirs();
+        omp_core::app_state::write_data(
+            &dirs,
+            "settings",
+            serde_json::json!({"gpui": {"theme": "dark", "proseTheme": "serif"}}),
+        )
+        .unwrap();
+        let values = load(&dirs).unwrap();
+        assert_eq!(values.prose_theme_dark, "serif");
+        assert_eq!(values.prose_theme_light, "serif");
     }
 
     #[test]
@@ -738,6 +1489,53 @@ mod tests {
             };
             assert!(save(&dirs, &values).is_err());
         }
+    }
+
+    #[test]
+    fn read_only_save_does_not_touch_shared_preferences() {
+        let (_temp, dirs) = dirs();
+        app_state::initialize(&dirs);
+        app_state::release_writer(&dirs);
+        let values = SettingsValues {
+            default_model: "changed/model".into(),
+            ..SettingsValues::default()
+        };
+        assert!(save(&dirs, &values).is_err());
+        assert_eq!(
+            model_preferences::load(&dirs).default_model,
+            "",
+            "只读实例保存失败时不得改动共享偏好"
+        );
+    }
+
+    #[test]
+    fn stale_settings_mirror_does_not_trigger_shared_write() {
+        let (_temp, dirs) = dirs();
+        app_state::initialize(&dirs);
+        // settings.json 镜像还停在旧值，共享偏好已被其他写入者更新。
+        app_state::write_data(
+            &dirs,
+            "settings",
+            serde_json::json!({"gpui": {"defaultModel": "old/model"}}),
+        )
+        .unwrap();
+        let mut seeded = ModelPreferences::default();
+        seeded.default_model = "new/model".into();
+        model_preferences::load_or_seed(&dirs, seeded);
+        // 持有一把新鲜锁：若误判模型有变更，保存会去抢锁并超时失败。
+        let lock = dirs
+            .omp_dir()
+            .unwrap()
+            .join(".ompdesktop")
+            .join("model-preferences.lock");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "held-by-other").unwrap();
+        let values = SettingsValues {
+            default_model: "new/model".into(),
+            ..SettingsValues::default()
+        };
+        save(&dirs, &values).expect("未改默认模型时不该写共享偏好");
+        std::fs::remove_file(&lock).unwrap();
     }
 
     #[test]
@@ -982,5 +1780,117 @@ mod tests {
         };
         assert!(save(&dirs, &values).is_err());
         assert!(app_state::read_data(&dirs, "settings").unwrap().is_null());
+    }
+
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+        out
+    }
+
+    fn webview_log(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&1u64.to_le_bytes());
+        batch.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (key, value) in entries {
+            let raw_key = format!("_http://tauri.localhost\u{0}\u{1}{key}").into_bytes();
+            let mut raw_value = vec![0u8];
+            for unit in value.encode_utf16() {
+                raw_value.extend_from_slice(&unit.to_le_bytes());
+            }
+            batch.push(1);
+            batch.extend_from_slice(&varint(raw_key.len() as u64));
+            batch.extend_from_slice(&raw_key);
+            batch.extend_from_slice(&varint(raw_value.len() as u64));
+            batch.extend_from_slice(&raw_value);
+        }
+        let mut log = vec![0u8; 4];
+        log.extend_from_slice(&(batch.len() as u16).to_le_bytes());
+        log.push(1);
+        log.extend_from_slice(&batch);
+        log
+    }
+
+    fn write_webview(dirs: &AppDirs, entries: &[(&str, &str)]) {
+        let dir = dirs
+            .local_data_dir()
+            .join("EBWebView/Default/Local Storage/leveldb");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("000001.log"), webview_log(entries)).unwrap();
+    }
+
+    #[test]
+    fn sync_settings_from_webview_only_writes_default_fields() {
+        let (_temp, dirs) = dirs();
+        let settings = r#"{"defaultModel":"magpie/test","defaultThinking":"max","chatMode":"full","smartPlanEnabled":false,"outputLanguage":"en","fastModeFeatureEnabled":true,"fastMode":true,"startupSessionPickerEnabled":false,"askTimeoutEnabled":true,"askTimeoutMinutes":10,"crossSessionEnabled":false,"expertLibraryEnabled":true,"memoryToolsDisabled":false,"sessionIdleExitEnabled":true,"sessionIdleExitMinutes":45,"maxLiveSessions":4,"liveSessionMemoryThresholdGb":10,"promptHistoryLimit":80,"terminalShell":"pwsh","terminalFontSize":15,"terminalScrollback":10000,"terminalCursorStyle":"bar","terminalCursorBlink":false,"terminalLineHeight":1,"terminalLetterSpacing":1.5,"terminalBgOpacity":0.8,"terminalFontAuto":false,"sidebarCollapsed":true,"sidebarWidth":329,"terminalDockHeight":332,"sideWindowSplit":60,"usageWidgetTheme":"classic","doneNoticeEnabled":true,"floatBallEnabled":true,"autoSendPrompt":false,"crossSessionDefaultMode":"full","quotaDisplayMode":"used","subagentModelPolicy":"followMain","subagentFixedModel":"magpie/test","subagentFollowMainNames":["dev"],"mcpExcludedFromDefault":["mcp-a"],"compactTiers":[{"tier":"low","value":0.2}],"activeWorkspace":"F:/tmp","recentWorkspaces":["F:/tmp"],"streamMode":"followUp","openTarget":"explorer","btwPanelWidth":400}"#;
+        write_webview(&dirs, &[("ompdesktop-settings", settings)]);
+        let changed = sync_settings_from_webview(&dirs).unwrap();
+        assert!(!changed.is_empty());
+        let loaded = load(&dirs).unwrap();
+        assert_eq!(loaded.default_model, "magpie/test");
+        assert_eq!(loaded.default_thinking, "max");
+        assert_eq!(loaded.chat_mode, "full");
+        assert_eq!(loaded.output_language, "en");
+        assert!(!loaded.smart_plan_enabled);
+        assert!(loaded.fast_mode_feature_enabled);
+        assert!(loaded.fast_mode);
+        assert!(!loaded.startup_picker);
+        assert!(loaded.ask_timeout_enabled);
+        assert_eq!(loaded.ask_timeout_minutes, 10);
+        assert!(!loaded.cross_session);
+        assert!(loaded.expert_library_enabled);
+        assert!(!loaded.memory_tools_disabled);
+        assert!(loaded.idle_exit);
+        assert_eq!(loaded.idle_exit_minutes, 45);
+        assert_eq!(loaded.max_sessions, 4);
+        assert_eq!(loaded.memory_threshold, 10);
+        assert_eq!(loaded.recycle_prompt_history_limit, 80);
+        assert_eq!(loaded.terminal_shell, "pwsh");
+        assert_eq!(loaded.terminal_font_size, 15.0);
+        assert_eq!(loaded.terminal_scrollback, 10000);
+        assert_eq!(loaded.terminal_cursor_style, "bar");
+        assert!(!loaded.terminal_cursor_blink);
+        assert_eq!(loaded.terminal_line_height, 1.0);
+        assert_eq!(loaded.terminal_letter_spacing, 1.5);
+        assert_eq!(loaded.terminal_bg_opacity, 0.8);
+        assert!(!loaded.terminal_font_auto);
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(loaded.sidebar_width, 329.0);
+        assert_eq!(loaded.terminal_dock_height, 332.0);
+        assert_eq!(loaded.side_window_split, 60.0);
+        assert_eq!(loaded.usage_theme, "classic");
+        assert!(loaded.done_notice_enabled);
+        assert!(loaded.floating_ball);
+        assert!(!loaded.auto_send_prompt);
+        assert_eq!(loaded.cross_session_mode, "full");
+        assert_eq!(loaded.floating_quota_display, "used");
+        assert_eq!(loaded.subagent_model_policy, "followMain");
+        assert_eq!(loaded.subagent_fixed_model, "magpie/test");
+        assert_eq!(loaded.subagent_follow_main_names, vec!["dev"]);
+        assert_eq!(loaded.mcp_excluded_from_default, vec!["mcp-a"]);
+        assert_eq!(loaded.compact_tiers.len(), 1);
+
+        // 用户已在 GPUI 改过的字段不被下一次同步覆盖。
+        let mut values = loaded.clone();
+        values.chat_mode = "plan".into();
+        values.output_language = "zh".into();
+        values.max_sessions = 16;
+        values.terminal_cursor_style = "block".into();
+        save(&dirs, &values).unwrap();
+        let changed = sync_settings_from_webview(&dirs).unwrap();
+        assert!(changed.is_empty(), "unexpected: {changed:?}");
+        let loaded = load(&dirs).unwrap();
+        assert_eq!(loaded.chat_mode, "plan");
+        assert_eq!(loaded.output_language, "zh");
+        assert_eq!(loaded.max_sessions, 16);
+        assert_eq!(loaded.terminal_cursor_style, "block");
     }
 }

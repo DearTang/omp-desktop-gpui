@@ -6,9 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use gpui_component::input::{InputEvent, InputState, TextareaState};
-use gpui_component::scroll::ScrollableElement as _;
-use my_gpui_kit::services::{FeedbackKind, ToastOptions};
+use my_gpui_kit::{InputEvent, InputState, TextareaState};
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _,
@@ -195,7 +194,7 @@ fn diff_path_from_key(key: &str) -> String {
         key.split_once(':').map(|(_, path)| path).unwrap_or("").to_string()
     }
 }
-fn report<T: 'static>(cx: &mut Context<T>, result: &git_ops::GitCommandOutput) -> bool { if result.ok { true } else { let text = if result.output.trim().is_empty() { format!("Git 退出码 {:?}", result.exit_code) } else { result.output.trim().into() }; my_gpui_kit::services::toast(cx, text, ToastOptions { kind: Some(FeedbackKind::Error), ..Default::default() }); false } }
+fn report<T: 'static>(cx: &mut Context<T>, result: &git_ops::GitCommandOutput) -> bool { if result.ok { true } else { let text = if result.output.trim().is_empty() { format!("Git 退出码 {:?}", result.exit_code) } else { result.output.trim().into() }; my_gpui_kit::services::toast_error(cx, text); false } }
 
 impl GitPanel {
     pub fn new(workbench: Entity<Workbench>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -212,7 +211,7 @@ impl GitPanel {
             pending_ai_message: None, pending_ai_confirm: None, loaded_cwd: None, loaded_remote: false, generation: 0, pending_clear_message: false, _subscriptions: subscriptions }
     }
     fn cwd(&self, cx: &App) -> String { self.workbench.read(cx).active_cwd.clone().unwrap_or_default() }
-    fn fail(&mut self, error: String, cx: &mut Context<Self>) { self.error = Some(error.clone()); my_gpui_kit::services::toast(cx, error, ToastOptions { kind: Some(FeedbackKind::Error), ..Default::default() }); }
+    fn fail(&mut self, error: String, cx: &mut Context<Self>) { self.error = Some(error.clone()); my_gpui_kit::services::toast_error(cx, error); }
     pub fn ensure_loaded(&mut self, cx: &mut Context<Self>) {
         let cwd = self.cwd(cx); let remote = parse_remote_cwd(&cwd).is_some();
         if self.loaded_cwd.as_deref() != Some(cwd.as_str()) || self.loaded_remote != remote {
@@ -396,7 +395,7 @@ impl GitPanel {
         }).detach();
     }
     fn render_diff(&self, key: &str, weak: my_gpui_kit::WeakEntity<Self>, cx: &App) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         if self.diff_loading.as_ref() == Some(&key.to_string()) { return div().p_2().text_xs().text_color(p.text_tertiary).child("正在加载 Diff…").into_any_element(); }
         if let Some(error) = self.diff_errors.get(key) { return div().p_2().text_xs().text_color(p.danger_text).child(error.clone()).into_any_element(); }
         let Some(diff) = self.diffs.get(key) else { return div().into_any_element(); };
@@ -418,7 +417,7 @@ impl GitPanel {
         body.into_any_element()
     }
     fn render_changes(&self, weak: my_gpui_kit::WeakEntity<Self>, cx: &App) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette; let mut column = div().id("git-panel-changes").flex().flex_col().gap_1().p_2();
+        let p = my_gpui_kit::palette(cx); let mut column = div().id("git-panel-changes").flex().flex_col().gap_1().p_2();
         column = column.child(div().text_xs().text_color(p.text_tertiary).child(status_summary(&self.status)));
         if !self.branch_changes_error.is_empty() { column = column.child(div().text_xs().text_color(p.text_tertiary).child(self.branch_changes_error.clone())); }
         for (section, indices) in classify_changes(&self.status.changes).into_iter().chain(std::iter::once(("branch", (0..self.branch_changes.len()).collect::<Vec<_>>()))) {
@@ -444,7 +443,7 @@ impl GitPanel {
         column.into_any_element()
     }
     fn render_branches(&self, weak: my_gpui_kit::WeakEntity<Self>, cx: &App) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette; let query = self.branch_filter.read(cx).value().to_string(); let filter = self.branch_filter.clone();
+        let p = my_gpui_kit::palette(cx); let query = self.branch_filter.read(cx).value().to_string(); let filter = self.branch_filter.clone();
         let mut column = div().id("git-panel-branches").flex().flex_col().gap_1().p_2().text_xs();
         let weak_new = weak.clone(); column = column.child(div().flex().gap_1().child(div().flex_1().min_w_0().child(MyInput::new(&filter).placeholder("搜索分支"))).child(MyButton::new("git-branch-new").label("新建分支").on_click(move |window, cx| { if let Some(e) = weak_new.upgrade() { e.update(cx, |this, cx| { this.new_branch_open = true; this.new_branch_error = None; this.new_branch_input.update(cx, |input, cx| input.set_value("", window, cx)); cx.notify(); }); } })));
         for remote in [false, true] {
@@ -476,7 +475,7 @@ impl GitPanel {
         graph.child(div().absolute().top(px(6.0)).left(lane_x(node.lane)).w(px(9.0)).h(px(9.0)).rounded(px(5.0)).bg(if !node.commit.refs.is_empty() { p.accent } else if node.commit.parents.len() > 1 { p.warning } else { p.text_secondary }).border_2().border_color(p.bg_base)).into_any_element()
     }
     fn render_history(&self, weak: my_gpui_kit::WeakEntity<Self>, cx: &App) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette; let mut column = div().id("git-commit-graph").flex().flex_col().gap_1().p_2().text_xs();
+        let p = my_gpui_kit::palette(cx); let mut column = div().id("git-commit-graph").flex().flex_col().gap_1().p_2().text_xs();
         if self.commits.is_empty() { return column.child(div().py_3().text_color(p.text_tertiary).child(if self.history_loading { "正在加载历史…" } else { "暂无提交历史" })).into_any_element(); }
         let (nodes, lane_count) = layout_git_lanes(&self.commits);
         for node in &nodes {
@@ -507,7 +506,7 @@ impl GitPanel {
         column.into_any_element()
     }
     fn render_remote(&self, cx: &App) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette; let Some((host, workspace, status)) = &self.remote else { return div().into_any_element(); };
+        let p = my_gpui_kit::palette(cx); let Some((host, workspace, status)) = &self.remote else { return div().into_any_element(); };
         let mut body = div().p_2().flex().flex_col().gap_1().text_xs().child(div().text_color(p.text_tertiary).child(format!("远程 · {host} · {workspace}（只读）")));
         if let Some(error) = &self.error { body = body.child(div().text_color(p.danger_text).child(error.clone())); } else { body = body.child(div().child(status_summary(status))).child(div().text_color(p.text_tertiary).child(status.repo_root.clone())); }
         body = body.children(status.changes.iter().map(|c| div().flex().gap_1().child(div().flex_1().min_w_0().truncate().child(c.path.clone())).child(div().text_color(p.text_tertiary).child(c.status.clone())).child(div().text_color(p.success_text).child(format!("+{}", c.added))).child(div().text_color(p.danger_text).child(format!("-{}", c.removed)))));
@@ -520,7 +519,7 @@ impl Render for GitPanel {
         self.ensure_loaded(cx);
         if self.pending_clear_message { self.pending_clear_message = false; self.message.update(cx, |input, cx| input.set_value("", window, cx)); }
         if let Some(message) = self.pending_ai_message.take() { self.message.update(cx, |input, cx| input.set_value(message, window, cx)); }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette; let weak = cx.weak_entity();
+        let p = my_gpui_kit::palette(cx); let weak = cx.weak_entity();
         let preselect = if self.loading { None } else { self.workbench.update(cx, |wb, _| wb.git_preselect_path.take()) };
         if let Some(path) = preselect { let cwd = self.cwd(cx); if let Some(relative) = git_ops::to_workspace_relative(&cwd, &cwd, &path) { if let Some((section, path)) = self.status.changes.iter().find(|c| c.path == relative).map(|c| (c.section.clone(), c.path.clone())) { self.tab = GitTab::Changes; self.toggle_diff(&section, &path, cx); } else { self.error = Some(format!("当前没有未提交的改动：{relative}")); } } }
         let usable = self.remote.is_none() && self.status.is_repo && self.status.git_available;

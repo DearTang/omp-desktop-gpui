@@ -4,7 +4,8 @@
 //! 不重建行模型，只在结构变化（新增消息、流式结束、工具状态、历史替换）时重建。
 //!
 //! 助手正文与紧随其后的工具调用合并为同一行（对齐 Tauri `MessageRow` 把
-//! `tools` 挂在 assistant 消息上的结构），落单的连续工具调用仍单独成组。
+//! `tools` 挂在 assistant 消息上的结构）；没有正文的思考消息与连续工具调用
+//! 一起收进同一组（`ToolGroup`），避免每个思考/工具各占一行。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -16,25 +17,75 @@ use omp_core::turn_stats::{compute_turn_summaries, TurnSummary};
 pub enum RowKind {
     /// 用户 / 系统 / 命令等非工具消息。
     Message { index: usize },
-    /// 助手正文 + 紧随其后的工具调用；`latest` 表示属于最新一轮（工具卡默认展开）。
+    /// 助手正文 + 紧随其后的工具调用。
     Assistant {
         message: usize,
         tools: Vec<usize>,
-        latest: bool,
         /// 该消息是计划卡片挂点（计划正文不参与长文折叠）。
         plan_anchor: bool,
+        /// 消息仍在流式输出：参与行相等性，流式起止时让该行重新测量高度。
+        live: bool,
     },
-    /// 没有前置助手正文的连续工具调用（例如历史片段只有工具卡）。
-    ToolGroup { indices: Vec<usize>, latest: bool },
+    /// 没有前置助手正文的连续步骤：思考消息 + 工具调用（例如历史片段只有工具卡）。
+    ToolGroup {
+        indices: Vec<usize>,
+        /// 组内有消息仍在流式输出（同上，用于触发行重测）。
+        live: bool,
+    },
     TurnSummary { summary: TurnSummary },
     PlanCard { card: PlanCard },
     Waiting,
+    /// 一轮执行过程的折叠摘要行（点击展开/收起整轮过程）。
+    ///
+    /// 行模型与展示模式无关；`never` 模式下由视图隐藏该行，不参与折叠。
+    TurnFold { fold: TurnFold },
+    /// 运行中的状态行（计时起点 + 状态语）。
+    RunningStatus { start_at: i64 },
+}
+
+/// 一轮执行过程的折叠信息：摘要行显示用。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnFold {
+    /// 折叠键（`fold:<question_id>`）。
+    pub key: String,
+    /// 该轮是否仍在进行（运行中默认展开，完成后默认折叠）。
+    pub running: bool,
+    /// 该轮起始时刻（毫秒时间戳），运行中耗时实时计算。
+    pub start_at: i64,
+    /// 完成后的耗时（毫秒）。
+    pub duration_ms: i64,
+    /// 思考次数（thinking 非空的消息数）。
+    pub thinking_count: usize,
+    /// 工具调用次数。
+    pub tool_count: usize,
+    /// 本轮 assistant usage 之和（底部状态行显示）。
+    pub tokens: Option<i64>,
+    /// 会话级后台任务数（只挂在最后一轮）。
+    pub background_jobs: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldRole {
+    /// 过程行：折叠时整行隐藏。
+    Process,
+    /// 最终回答行：折叠时隐藏思考与工具，只留正文。
+    Final,
+}
+
+/// 行所属轮次的折叠角色。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowFold {
+    pub key: String,
+    pub running: bool,
+    pub role: FoldRole,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TranscriptRow {
     pub key: String,
     pub kind: RowKind,
+    /// 所属轮次的执行过程折叠角色；None 表示不参与折叠。
+    pub fold: Option<RowFold>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,10 +103,76 @@ pub struct StoreSync {
     pub changed: bool,
 }
 
+const INTERNAL_CUSTOM_TYPES: &[&str] = &[
+    "irc:incoming",
+    "async-result",
+    "async-notify",
+    "mem0-recall",
+    "mid-run-todo-nudge",
+    "tool-command-mount-notice",
+    "eval-state-context",
+    "lsp-late-diagnostic",
+    "mcp-instructions-notice",
+    "tool-call-loop-redirect",
+    "eval-prelude-guide",
+    "xdev-mount-notice",
+    "eval-prelude-notice",
+    "todo-error-reminder",
+    "resolve-reminder",
+    "image-attachment-description",
+    "goal-mode-context",
+    "interrupted-thinking",
+    "idle-compaction-marker",
+    "thinking-loop-redirect",
+    "skill-notice",
+];
+
+const INTERNAL_ENVELOPES: &[(&str, &str)] = &[
+    ("<irc", "</irc>"),
+    ("<system-notice", "</system-notice>"),
+    ("<system-reminder", "</system-reminder>"),
+    ("<system-interrupt", "</system-interrupt>"),
+    ("<goal_context", "</goal_context>"),
+    ("<instruction", "</instruction>"),
+];
+
+fn has_internal_envelope(text: &str, open: &str, close: &str) -> bool {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix(open) else {
+        return false;
+    };
+    rest.chars()
+        .next()
+        .is_some_and(|ch| ch == '>' || ch.is_whitespace())
+        && text.ends_with(close)
+}
+
+fn is_internal_wrapped_message(message: &TranscriptMessage) -> bool {
+    if message
+        .custom_type
+        .as_deref()
+        .is_some_and(|custom_type| INTERNAL_CUSTOM_TYPES.contains(&custom_type))
+    {
+        return true;
+    }
+    if message.role == "user" {
+        return false;
+    }
+    let is_envelope = |text: &str| {
+        INTERNAL_ENVELOPES
+            .iter()
+            .any(|(open, close)| has_internal_envelope(text, open, close))
+    };
+    is_envelope(&message.text) || is_envelope(&message.tool_result)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct MessageSig {
     id: String,
     role: String,
+    hidden: bool,
+    /// 是否归类为“步骤”（无正文助手/工具）。正文从空变非空会翻转它，必须触发行结构重建。
+    step: bool,
     streaming: bool,
     interrupted: bool,
     tool_status: Option<String>,
@@ -64,6 +181,9 @@ struct MessageSig {
     tool_name: Option<String>,
     usage: Option<i64>,
     output_usage: Option<i64>,
+    background_job: bool,
+    /// 思考正文是否为空：变化要重建行模型，折叠摘要的「思考 N 次」才会在流式期间刷新。
+    has_thinking: bool,
 }
 
 impl MessageSig {
@@ -71,6 +191,8 @@ impl MessageSig {
         Self {
             id: message.id.clone(),
             role: message.role.clone(),
+            hidden: is_internal_wrapped_message(message),
+            step: is_step_message(message),
             streaming: message.streaming,
             interrupted: message.interrupted,
             tool_status: message.tool_status.clone(),
@@ -79,6 +201,8 @@ impl MessageSig {
             tool_name: message.tool_name.clone(),
             usage: message.usage,
             output_usage: message.output_usage,
+            background_job: message.background_job,
+            has_thinking: !message.thinking.trim().is_empty(),
         }
     }
 }
@@ -92,6 +216,7 @@ struct Structure {
     compacting: bool,
     retrying: bool,
     queued: u32,
+    background_jobs: u32,
     prose_only: bool,
     first_id: Option<String>,
     tail: Vec<MessageSig>,
@@ -109,6 +234,7 @@ impl Structure {
             compacting: transcript.compacting,
             retrying: transcript.retrying,
             queued: transcript.queued_count,
+            background_jobs: transcript.background_jobs,
             prose_only,
             first_id: messages.first().map(|message| message.id.clone()),
             tail: messages[skip..]
@@ -123,6 +249,8 @@ impl Structure {
 struct Totals {
     duration_ms: i64,
     tokens: i64,
+    output_tokens: i64,
+    output_duration_ms: i64,
     running_start: Option<i64>,
     running_duration_ms: i64,
 }
@@ -199,6 +327,29 @@ impl TranscriptStore {
 
     pub fn total_tokens(&self) -> i64 {
         self.totals.tokens
+    }
+
+    pub fn total_output_tokens(&self) -> i64 {
+        self.totals.output_tokens
+    }
+
+    pub fn total_output_duration_ms(&self) -> i64 {
+        self.totals.output_duration_ms
+    }
+
+    /// 某个轮次折叠键对应的行区间 `[摘要行, 最后一个过程/最终回答行)`，用于只重测这一段。
+    pub fn fold_row_range(&self, key: &str) -> Option<(usize, usize)> {
+        let mut start = None;
+        let mut end = 0;
+        for (index, row) in self.rows.iter().enumerate() {
+            let part = matches!(&row.kind, RowKind::TurnFold { fold } if fold.key == key)
+                || row.fold.as_ref().is_some_and(|fold| fold.key == key);
+            if part {
+                start.get_or_insert(index);
+                end = index + 1;
+            }
+        }
+        start.map(|start| (start, end))
     }
 
     /// 同步最新转录。返回需要执行的增量 splice 或 reset。
@@ -386,7 +537,11 @@ fn row_contains(row: &TranscriptRow, index: usize) -> bool {
             *message == index || tools.contains(&index)
         }
         RowKind::ToolGroup { indices, .. } => indices.contains(&index),
-        RowKind::TurnSummary { .. } | RowKind::PlanCard { .. } | RowKind::Waiting => false,
+        RowKind::TurnSummary { .. }
+        | RowKind::PlanCard { .. }
+        | RowKind::Waiting
+        | RowKind::TurnFold { .. }
+        | RowKind::RunningStatus { .. } => false,
     }
 }
 
@@ -424,6 +579,8 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
     for summary in &summaries {
         totals.duration_ms += summary.duration_ms;
         totals.tokens += summary.tokens.unwrap_or(0);
+        totals.output_tokens += summary.output_tokens.unwrap_or(0);
+        totals.output_duration_ms += summary.output_duration_ms;
         if summary.running {
             totals.running_start = Some(summary.start_at);
             totals.running_duration_ms = summary.duration_ms;
@@ -434,9 +591,6 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
         .enumerate()
         .map(|(index, message)| (message.id.as_str(), index))
         .collect();
-    let last_turn_anchor = summaries
-        .last()
-        .and_then(|summary| id_to_index.get(summary.anchor_id.as_str()).copied());
     let mut plan_anchors: HashSet<usize> = HashSet::new();
     for card in compute_plan_cards(messages, live) {
         if let Some(index) = id_to_index.get(card.anchor_id.as_str()) {
@@ -446,34 +600,26 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             });
         }
     }
-    for summary in summaries {
-        if let Some(index) = id_to_index.get(summary.anchor_id.as_str()) {
-            extras
-                .entry(*index)
-                .or_default()
-                .push(RowKind::TurnSummary {
-                    summary: summary.clone(),
-                });
-        }
-    }
 
     let mut rows = Vec::with_capacity(messages.len() + extras.len() + 1);
     let mut index = 0;
     while index < messages.len() {
-        if messages[index].tool_name.is_some() {
+        if is_step_message(&messages[index]) {
             let start = index;
-            while index < messages.len() && messages[index].tool_name.is_some() {
+            let mut indices = Vec::new();
+            while index < messages.len() && is_step_message(&messages[index]) {
+                if !is_internal_wrapped_message(&messages[index]) {
+                    indices.push(index);
+                }
                 index += 1;
             }
-            if !prose_only {
-                let latest = last_turn_anchor.is_some_and(|anchor| anchor >= start && anchor < index);
-                let first = &messages[start];
+            if !prose_only && !indices.is_empty() {
+                let first = &messages[indices[0]];
+                let live = indices.iter().any(|index| messages[*index].streaming);
                 rows.push(TranscriptRow {
                     key: format!("tools:{start}:{}", first.id),
-                    kind: RowKind::ToolGroup {
-                        indices: (start..index).collect(),
-                        latest,
-                    },
+                    kind: RowKind::ToolGroup { indices, live },
+                    fold: None,
                 });
             }
             for at in start..index {
@@ -492,20 +638,22 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             while index < messages.len() && messages[index].tool_name.is_some() {
                 index += 1;
             }
-            let tools: Vec<usize> = (tool_start..index).collect();
-            let latest = last_turn_anchor.is_some_and(|anchor| {
-                anchor == message_index || tools.contains(&anchor)
-            });
+            let tools: Vec<usize> = (tool_start..index)
+                .filter(|tool_index| !is_internal_wrapped_message(&messages[*tool_index]))
+                .collect();
             let message = &messages[message_index];
-            rows.push(TranscriptRow {
-                key: format!("msg:{message_index}:{}", message.id),
-                kind: RowKind::Assistant {
-                    message: message_index,
-                    tools: if prose_only { Vec::new() } else { tools },
-                    latest,
-                    plan_anchor: plan_anchors.contains(&message_index),
-                },
-            });
+            if !is_internal_wrapped_message(message) {
+                rows.push(TranscriptRow {
+                    key: format!("msg:{message_index}:{}", message.id),
+                    kind: RowKind::Assistant {
+                        message: message_index,
+                        tools: if prose_only { Vec::new() } else { tools },
+                        plan_anchor: plan_anchors.contains(&message_index),
+                        live: message.streaming,
+                    },
+                    fold: None,
+                });
+            }
             for at in message_index..index {
                 if let Some(items) = extras.remove(&at) {
                     for kind in items {
@@ -516,10 +664,13 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             continue;
         }
         let message = &messages[index];
-        rows.push(TranscriptRow {
-            key: format!("msg:{index}:{}", message.id),
-            kind: RowKind::Message { index },
-        });
+        if !is_internal_wrapped_message(message) {
+            rows.push(TranscriptRow {
+                key: format!("msg:{index}:{}", message.id),
+                kind: RowKind::Message { index },
+                fold: None,
+            });
+        }
         if let Some(items) = extras.remove(&index) {
             for kind in items {
                 rows.push(extra_row(kind));
@@ -527,20 +678,168 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
         }
         index += 1;
     }
-    let has_running_tool = messages
+    apply_turn_folds(&mut rows, messages, &summaries);
+    let has_running_tool = messages.iter().any(|message| {
+        !is_internal_wrapped_message(message) && message.tool_status.as_deref() == Some("running")
+    });
+    let has_streaming = messages
         .iter()
-        .any(|message| message.tool_status.as_deref() == Some("running"));
-    let has_streaming = messages.iter().any(|message| message.streaming);
-    if (transcript.busy || transcript.awaiting_response || transcript.retrying)
+        .any(|message| !is_internal_wrapped_message(message) && message.streaming);
+    let has_running_status_row = rows.iter().any(|row| match &row.kind {
+        RowKind::TurnFold { fold } => fold.running,
+        RowKind::TurnSummary { summary } => summary.running,
+        _ => false,
+    });
+    if has_running_status_row {
+        // 运行中轮次已有单行状态行（TurnFold/TurnSummary），不再追加第二行。
+    } else if (transcript.busy || transcript.awaiting_response || transcript.retrying)
         && !has_running_tool
         && !has_streaming
     {
         rows.push(TranscriptRow {
             key: "waiting".into(),
             kind: RowKind::Waiting,
+            fold: None,
+        });
+    } else if live && (has_running_tool || has_streaming) {
+        let start_at = summaries.last().map(|summary| summary.start_at).unwrap_or(now);
+        rows.push(TranscriptRow {
+            key: "running-status".into(),
+            kind: RowKind::RunningStatus { start_at },
+            fold: None,
         });
     }
     (rows, totals)
+}
+
+/// 按用户消息切轮次：每轮末只放一行状态行（运行中显示活动，完成后显示耗时/次数/Tokens）。
+///
+/// 有过程且可折叠的轮次用 `TurnFold` 承载折叠键；其余轮次用同样单行样式的
+/// `TurnSummary`。过程行折叠时隐藏、最终回答常显，点击状态行展开/收起。
+fn apply_turn_folds(
+    rows: &mut Vec<TranscriptRow>,
+    messages: &[TranscriptMessage],
+    summaries: &[TurnSummary],
+) {
+    let summary_by_question: HashMap<&str, &TurnSummary> = summaries
+        .iter()
+        .map(|summary| (summary.question_id.as_str(), summary))
+        .collect();
+    let mut user_rows: Vec<(usize, usize)> = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        if let RowKind::Message { index } = &row.kind {
+            if messages
+                .get(*index)
+                .is_some_and(|message| message.role == "user")
+            {
+                user_rows.push((row_index, *index));
+            }
+        }
+    }
+    // 从后往前插入状态行，前面的行下标不受影响。
+    for turn_index in (0..user_rows.len()).rev() {
+        let (user_row, user_message_index) = user_rows[turn_index];
+        let start = user_row + 1;
+        let end = user_rows
+            .get(turn_index + 1)
+            .map(|(next_row, _)| *next_row)
+            .unwrap_or(rows.len());
+        if start >= end {
+            continue;
+        }
+        let question = &messages[user_message_index];
+        let Some(summary) = summary_by_question.get(question.id.as_str()).copied() else {
+            continue;
+        };
+        let running = summary.running;
+        let final_row = rows[start..end]
+            .iter()
+            .rposition(|row| matches!(&row.kind, RowKind::Assistant { tools, .. } if tools.is_empty()))
+            .map(|offset| start + offset);
+        let process_rows: Vec<usize> = rows[start..end]
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, row)| match &row.kind {
+                RowKind::ToolGroup { .. } | RowKind::Assistant { .. } => Some(start + offset),
+                _ => None,
+            })
+            .filter(|row_index| Some(*row_index) != final_row)
+            .collect();
+        let turn_end_message = messages[user_message_index + 1..]
+            .iter()
+            .position(|message| message.role == "user")
+            .map(|offset| user_message_index + 1 + offset)
+            .unwrap_or(messages.len());
+        let turn_messages = &messages[user_message_index + 1..turn_end_message];
+        let thinking_count = turn_messages
+            .iter()
+            .filter(|message| {
+                !is_internal_wrapped_message(message) && !message.thinking.trim().is_empty()
+            })
+            .count();
+        let tool_count = turn_messages
+            .iter()
+            .filter(|message| {
+                !is_internal_wrapped_message(message) && message.tool_name.is_some()
+            })
+            .count();
+        let foldable = !process_rows.is_empty() && (final_row.is_some() || running);
+        if foldable {
+            let key = format!("fold:{}", question.id);
+            for row_index in &process_rows {
+                rows[*row_index].fold = Some(RowFold {
+                    key: key.clone(),
+                    running,
+                    role: FoldRole::Process,
+                });
+            }
+            if let Some(final_row) = final_row {
+                rows[final_row].fold = Some(RowFold {
+                    key: key.clone(),
+                    running,
+                    role: FoldRole::Final,
+                });
+            }
+            rows.insert(
+                end,
+                TranscriptRow {
+                    key: key.clone(),
+                    kind: RowKind::TurnFold {
+                        fold: TurnFold {
+                            key,
+                            running,
+                            start_at: summary.start_at,
+                            duration_ms: summary.duration_ms,
+                            thinking_count,
+                            tool_count,
+                            tokens: summary.tokens,
+                            background_jobs: summary.background_jobs,
+                        },
+                    },
+                    fold: None,
+                },
+            );
+        } else {
+            rows.insert(
+                end,
+                TranscriptRow {
+                    key: format!("turn:{}", summary.anchor_id),
+                    kind: RowKind::TurnSummary {
+                        summary: summary.clone(),
+                    },
+                    fold: None,
+                },
+            );
+        }
+    }
+}
+
+/// 无正文的助手消息（思考/空回包）与工具调用都属于「步骤」：连续出现时收进同一组。
+fn is_step_message(message: &TranscriptMessage) -> bool {
+    message.tool_name.is_some()
+        || (message.role == "assistant"
+            && message.text.trim().is_empty()
+            && message.images.is_empty())
 }
 
 fn extra_row(kind: RowKind) -> TranscriptRow {
@@ -553,8 +852,14 @@ fn extra_row(kind: RowKind) -> TranscriptRow {
             format!("tools:{}", indices.first().copied().unwrap_or(0))
         }
         RowKind::Waiting => "waiting".into(),
+        RowKind::TurnFold { fold } => fold.key.clone(),
+        RowKind::RunningStatus { .. } => "running-status".into(),
     };
-    TranscriptRow { key, kind }
+    TranscriptRow {
+        key,
+        kind,
+        fold: None,
+    }
 }
 
 #[cfg(test)]
@@ -568,6 +873,87 @@ mod tests {
             text: text.into(),
             created_at: 1_000,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn internal_wrapped_messages_are_hidden_from_rows() {
+        let mut transcript = Transcript::default();
+        let mut irc = message("irc-1", "system", "<irc>\nIncoming IRC message from agent `34600`:\ninternal\n</irc>");
+        irc.custom_type = Some("irc:incoming".into());
+        let mut irc_tool = message("irc-tool", "tool", "<irc>\nIncoming RPC message from agent '34600':\ninternal\n</irc>");
+        irc_tool.tool_name = Some("wait".into());
+        irc_tool.tool_status = Some("success".into());
+        let mut memory = message("memory-1", "system", "internal memory injection");
+        memory.custom_type = Some("mem0-recall".into());
+        transcript.messages = vec![
+            irc,
+            irc_tool,
+            memory,
+            message("notice-1", "system", "<system-notice id=\"mcp-instructions\">internal</system-notice>"),
+            message("reminder-1", "system", "<system-reminder>internal</system-reminder>"),
+            message("interrupt-1", "system", "<system-interrupt reason=\"loop\">internal</system-interrupt>"),
+            message("goal-1", "system", "<goal_context>internal</goal_context>"),
+            message("instruction-1", "system", "<instruction>internal</instruction>"),
+        ];
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert!(store.rows().is_empty(), "内部包装消息不应生成会话行");
+    }
+
+    #[test]
+    fn internal_irc_tool_is_hidden_from_assistant_row() {
+        let mut transcript = Transcript::default();
+        let mut hidden_tool = message("irc-tool-2", "tool", "<irc>\nIncoming IRC message from agent `34600`:\ninternal\n</irc>");
+        hidden_tool.tool_name = Some("wait".into());
+        hidden_tool.tool_status = Some("success".into());
+        transcript.messages = vec![message("a1", "assistant", "visible answer"), hidden_tool];
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert_eq!(store.rows().len(), 1);
+        match &store.rows()[0].kind {
+            RowKind::Assistant { tools, .. } => assert!(tools.is_empty()),
+            other => panic!("expected assistant row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ordinary_system_and_tool_messages_stay_visible() {
+        let mut transcript = Transcript::default();
+        let mut tool = message("tool-1", "tool", "ordinary output");
+        tool.tool_name = Some("bash".into());
+        tool.tool_status = Some("success".into());
+        transcript.messages = vec![message("sys-1", "system", "ordinary notice"), tool];
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert_eq!(store.rows().len(), 2);
+        assert!(matches!(store.rows()[0].kind, RowKind::Message { index: 0 }));
+        assert!(matches!(store.rows()[1].kind, RowKind::ToolGroup { .. }));
+    }
+
+    #[test]
+    fn user_text_and_visible_custom_messages_stay_visible() {
+        let mut transcript = Transcript::default();
+        let mut workflow = message("workflow-1", "system", "workflow output");
+        workflow.custom_type = Some("workflow-result".into());
+        let mut daemon = message("daemon-1", "system", "Supervised process api exited without an exit code.");
+        daemon.custom_type = Some("launch-completion".into());
+        transcript.messages = vec![
+            message("user-1", "user", "<system-notice>用户粘贴的文本</system-notice>"),
+            workflow,
+            daemon,
+        ];
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        for index in 0..3 {
+            assert!(
+                store.rows().iter().any(|row| row_contains(row, index)),
+                "可见消息 {index} 不应被过滤"
+            );
         }
     }
 
@@ -597,28 +983,47 @@ mod tests {
         assert!(sync.reset);
         let kinds: Vec<_> = store.rows().iter().map(|row| row.kind.clone()).collect();
         assert!(matches!(kinds[0], RowKind::Message { index: 0 }));
-        match &kinds[1] {
-            RowKind::Assistant {
-                message,
-                tools,
-                latest,
-                ..
-            } => {
+        let assistant_index = kinds
+            .iter()
+            .position(|kind| matches!(kind, RowKind::Assistant { message: 1, .. }))
+            .expect("过程助手行");
+        match &kinds[assistant_index] {
+            RowKind::Assistant { message, tools, .. } => {
                 assert_eq!(*message, 1);
                 assert_eq!(tools, &vec![2, 3]);
-                assert!(!*latest);
             }
-            other => panic!("expected assistant row, got {other:?}"),
+            _ => unreachable!(),
         }
-        assert!(matches!(
-            kinds[2],
-            RowKind::Assistant {
-                message: 4,
-                latest: true,
-                ..
+        let final_index = kinds
+            .iter()
+            .position(|kind| matches!(kind, RowKind::Assistant { message: 4, .. }))
+            .expect("最终回答行");
+        let fold_index = kinds
+            .iter()
+            .position(|kind| matches!(kind, RowKind::TurnFold { .. }))
+            .expect("轮末状态行");
+        assert_eq!(fold_index, kinds.len() - 1, "状态行位于每轮最底部");
+        match &kinds[fold_index] {
+            RowKind::TurnFold { fold } => {
+                assert_eq!(fold.key, "fold:u1");
+                assert!(!fold.running);
+                assert_eq!(fold.tool_count, 2);
             }
-        ));
-        assert!(kinds.iter().any(|kind| matches!(kind, RowKind::TurnSummary { .. })));
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            store.rows()[assistant_index].fold.as_ref().map(|fold| fold.role),
+            Some(FoldRole::Process)
+        );
+        assert_eq!(
+            store.rows()[final_index].fold.as_ref().map(|fold| fold.role),
+            Some(FoldRole::Final)
+        );
+        assert_eq!(
+            store.fold_row_range("fold:u1"),
+            Some((assistant_index, store.rows().len()))
+        );
+        assert!(!kinds.iter().any(|kind| matches!(kind, RowKind::TurnSummary { .. })));
         assert!(kinds.iter().any(|kind| matches!(kind, RowKind::PlanCard { .. })));
         let plan = kinds
             .iter()
@@ -628,6 +1033,62 @@ mod tests {
             })
             .unwrap();
         assert!(plan.pending);
+    }
+
+    #[test]
+    fn 无正文思考与相邻工具调用合并为同一组() {
+        let mut transcript = Transcript::default();
+        let mut think = message("think-1", "assistant", "");
+        think.thinking = "先看下代码".into();
+        let mut t1 = message("t1", "tool", "");
+        t1.tool_name = Some("read".into());
+        t1.tool_status = Some("done".into());
+        let mut think2 = message("think-2", "assistant", "");
+        think2.thinking = "再看下测试".into();
+        let answer = message("a1", "assistant", "结论");
+        transcript.messages = vec![think, t1, think2, answer];
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let kinds: Vec<_> = store.rows().iter().map(|row| row.kind.clone()).collect();
+        match &kinds[0] {
+            RowKind::ToolGroup { indices, .. } => assert_eq!(indices, &vec![0, 1, 2]),
+            other => panic!("expected step group, got {other:?}"),
+        }
+        assert!(matches!(kinds[1], RowKind::Assistant { message: 3, .. }));
+    }
+
+    #[test]
+    fn 多轮提问只保留最后一轮小结条() {
+        let mut transcript = Transcript::default();
+        let mut u1 = message("u1", "user", "问一");
+        u1.created_at = 0;
+        let mut a1 = message("a1", "assistant", "答一");
+        a1.created_at = 100;
+        a1.completed_at = Some(200);
+        a1.usage = Some(10);
+        let mut u2 = message("u2", "user", "问二");
+        u2.created_at = 1_000;
+        let mut a2 = message("a2", "assistant", "答二");
+        a2.created_at = 1_100;
+        a2.completed_at = Some(1_500);
+        a2.usage = Some(20);
+        transcript.messages = vec![u1, a1, u2, a2];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let summaries: Vec<_> = store
+            .rows()
+            .iter()
+            .filter_map(|row| match &row.kind {
+                RowKind::TurnSummary { summary } => Some(summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 2, "每轮各一条单行状态摘要");
+        assert_eq!(summaries[0].anchor_id, "a1");
+        assert_eq!(summaries[0].tokens, Some(10));
+        assert_eq!(summaries[1].anchor_id, "a2");
+        assert_eq!(summaries[1].tokens, Some(20));
     }
 
     #[test]
@@ -648,8 +1109,9 @@ mod tests {
         let keys: Vec<_> = store.rows().iter().map(|row| row.key.clone()).collect();
         assert_eq!(keys[0], "msg:0:u1");
         assert_eq!(keys[1], "tools:1:t1");
-        assert!(matches!(store.rows()[1].kind, RowKind::ToolGroup { .. }));
         assert_eq!(keys[2], "msg:2:a1");
+        assert_eq!(keys[3], "fold:u1");
+        assert!(matches!(store.rows()[1].kind, RowKind::ToolGroup { .. }));
     }
 
     #[test]
@@ -724,6 +1186,162 @@ mod tests {
             .rows()
             .iter()
             .any(|row| matches!(row.kind, RowKind::ToolGroup { .. })));
+    }
+
+    #[test]
+    fn running_turn_fold_header_and_status_row() {
+        let mut transcript = Transcript::default();
+        transcript.busy = true;
+        let mut user = message("u1", "user", "问");
+        user.created_at = 1_000;
+        let mut think = message("think-1", "assistant", "");
+        think.thinking = "先想一想".into();
+        think.streaming = true;
+        think.created_at = 1_100;
+        transcript.messages = vec![user, think];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let fold = store
+            .rows()
+            .iter()
+            .find_map(|row| match &row.kind {
+                RowKind::TurnFold { fold } => Some(fold.clone()),
+                _ => None,
+            })
+            .expect("运行中轮次应有折叠摘要行");
+        assert!(fold.running);
+        assert_eq!(fold.thinking_count, 1);
+        assert!(
+            matches!(store.rows().last().unwrap().kind, RowKind::TurnFold { .. }),
+            "运行中轮次只有一条状态行，位于轮末"
+        );
+        assert!(!store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::RunningStatus { .. })));
+        let process = store
+            .rows()
+            .iter()
+            .find(|row| matches!(row.kind, RowKind::ToolGroup { .. }))
+            .expect("思考步骤组");
+        assert_eq!(process.fold.as_ref().map(|fold| fold.role), Some(FoldRole::Process));
+    }
+
+    #[test]
+    fn thinking_count_refreshes_when_thinking_streams_in() {
+        let mut transcript = Transcript::default();
+        transcript.busy = true;
+        let mut user = message("u1", "user", "问");
+        user.created_at = 1_000;
+        let mut think = message("think-1", "assistant", "");
+        think.streaming = true;
+        think.created_at = 1_100;
+        transcript.messages = vec![user, think];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let fold_count = |store: &TranscriptStore| {
+            store
+                .rows()
+                .iter()
+                .find_map(|row| match &row.kind {
+                    RowKind::TurnFold { fold } => Some(fold.thinking_count),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(fold_count(&store), 0);
+        transcript.messages[1].thinking = "先想清楚".into();
+        transcript.revision += 1;
+        store.sync("s1", &transcript);
+        assert_eq!(fold_count(&store), 1, "思考开始输出后折叠摘要计数要跟上");
+    }
+
+    #[test]
+    fn streaming_assistant_text_switches_step_row_to_message_row() {
+        let mut transcript = Transcript::default();
+        transcript.busy = true;
+        let mut user = message("u1", "user", "问");
+        user.created_at = 1_000;
+        let mut assistant = message("a1", "assistant", "");
+        assistant.streaming = true;
+        assistant.created_at = 1_100;
+        transcript.messages = vec![user, assistant];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert!(
+            store
+                .rows()
+                .iter()
+                .any(|row| matches!(&row.kind, RowKind::ToolGroup { .. })),
+            "空文本流式助手先归为步骤组"
+        );
+        assert!(
+            !store
+                .rows()
+                .iter()
+                .any(|row| matches!(&row.kind, RowKind::Assistant { message: 1, .. })),
+            "正文出现前不应生成助手消息行"
+        );
+
+        transcript.revision += 1;
+        let text = "正文到了".to_string();
+        transcript.messages[1].text = text;
+        store.sync("s1", &transcript);
+        assert!(
+            store
+                .rows()
+                .iter()
+                .any(|row| matches!(&row.kind, RowKind::Assistant { message: 1, .. })),
+            "正文出现后必须重建为可见助手消息行"
+        );
+    }
+
+    #[test]
+    fn completed_turn_without_final_answer_is_not_folded() {
+        let mut transcript = Transcript::default();
+        let mut user = message("u1", "user", "问");
+        user.created_at = 0;
+        let mut assistant = message("a1", "assistant", "我先查一下");
+        assistant.created_at = 100;
+        let mut tool = message("t1", "tool", "");
+        tool.tool_name = Some("read".into());
+        tool.tool_status = Some("done".into());
+        tool.created_at = 200;
+        transcript.messages = vec![user, assistant, tool];
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert!(
+            !store
+                .rows()
+                .iter()
+                .any(|row| matches!(row.kind, RowKind::TurnFold { .. })),
+            "最后一条 Assistant 挂着工具调用时不算最终回答，不应折叠"
+        );
+        assert!(store.rows().iter().all(|row| row.fold.is_none()));
+    }
+
+    #[test]
+    fn prose_only_skips_turn_folds() {
+        let mut transcript = Transcript::default();
+        let mut user = message("u1", "user", "问");
+        user.created_at = 0;
+        let mut think = message("think-1", "assistant", "");
+        think.thinking = "先看下代码".into();
+        let mut tool = message("t1", "tool", "");
+        tool.tool_name = Some("read".into());
+        tool.tool_status = Some("done".into());
+        let mut answer = message("a1", "assistant", "结论");
+        answer.created_at = 500;
+        transcript.messages = vec![user, think, tool, answer];
+        let mut store = TranscriptStore::new();
+        store.sync_with_prose("s1", &transcript, true);
+        assert!(
+            !store
+                .rows()
+                .iter()
+                .any(|row| matches!(row.kind, RowKind::TurnFold { .. })),
+            "只看对话不插入折叠摘要行"
+        );
     }
 
     #[test]

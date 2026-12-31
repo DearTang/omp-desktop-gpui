@@ -14,7 +14,7 @@ OMP Desktop 的 GPUI 原生实现（独立仓库，与 Tauri 版 `ompDesktop` �
 - **跨层契约**：`host.rs` 的 `RuntimeHost`/`AppDirs`/`Event`/`EventSink`；`app_state.rs` 带单写者锁的 JSON 读写（`read_data`/`update_data`/`require_writer`/`initialize`）；`agent.rs` 的 `start_agent_process(AgentStartOptions, AgentObservers)`、`send_agent_line`、`AgentRegistry`；`session_process.rs` 的 `SessionSpawn`/`spawn_omp_session`/`spawn_remote_omp_session`；`session_transcript.rs` 的 `Transcript::apply_frame`；`sidebar_state.rs` 的 `ProjectsState`。
 - **数据流**：`UiEvent`（`workbench.rs`）→ `app.rs:on_ui_event` → `session_actor::Command`（`Open`/`Prompt`/`Stop`/`SetModel`/`Rpc` 等）→ `SessionActor`（独立 `std::thread`，`recv_timeout(200ms)` 循环 + `drain_events()`）→ 经 `agent.rs` 启动 omp 子进程发 JSON 行 RPC → 子进程输出经 `EventSink` 成 `Event::Frame` → `events::drain()`（`OnceLock` + `mpsc::channel`）→ `Transcript::apply_frame` → `Update::Transcript` → `transcript_store::TranscriptStore::sync` 压成 `TranscriptRow`（`Message`/`ToolGroup`/`TurnSummary`/`PlanCard`/`Waiting`）并输出增量 `RowPatch` → `Workbench` drain + `cx.notify()`。
 - **状态与异步模式**：actor + `Command`/`Update` 枚举 + 轮询排空；`Actor` 按 `tab_id` 维护 `HashMap` 状态与 `Transcript`（`revision`/`structure_epoch`/`busy`/`queued_count`）；历史恢复走 `restore_history`/`request_history_page`/`restore_messages`。GPUI 侧用 `cx.spawn(...).detach()`、`background_executor().timer(...)`（`app.rs` 每秒 `schedule_frame`）；设置页用 `EventEmitter<SettingsEvent>` + `cx.subscribe`，保存/代理测试用 `mpsc::Receiver` 轮询。`tokio` 仅用于 `proxy.rs`、`session_sync.rs`、`remote_host.rs`、`model_health.rs`、`app_update.rs`、`settings/store.rs`（多线程 runtime，同步逻辑包 `spawn_blocking` 或独立线程）。
-- **设置系统**：`desktop-gpui/src/settings/settings-fields.json`（6 domain / 35 page / 150 field）→ `build.rs` 校验 `version==1` 并合并 `src/settings/labels.json` 写入 `OUT_DIR/settings-fields.json` → `settings/model.rs` 的 `Catalog::get()` 用 `include_str!(concat!(env!("OUT_DIR"), ...))` 读取；`settings/store.rs` 持久化 `settings.json` 的 `gpui` 字段（serde camelCase，兼容旧 `reliability` 扁平键）与 `autoswitch.json`；`settings/state.rs` 维护草稿与已保存值，出错回滚。
+- **设置系统**：`desktop-gpui/src/settings/settings-fields.json`（6 domain / 35 page / 151 field）→ `build.rs` 校验 `version==1` 并合并 `src/settings/labels.json` 写入 `OUT_DIR/settings-fields.json` → `settings/model.rs` 的 `Catalog::get()` 用 `include_str!(concat!(env!("OUT_DIR"), ...))` 读取；`settings/store.rs` 持久化 `settings.json` 的 `gpui` 字段（serde camelCase，兼容旧 `reliability` 扁平键）与 `autoswitch.json`；`settings/state.rs` 维护草稿与已保存值，出错回滚。
 - **错误处理**：不用 anyhow/thiserror，统一 `Result<T, String>` 且错误消息为中文；日志 `log::{warn,info,error,debug}!` 格式「中文 + 英文键值」，如 `log::error!("创建 PTY 失败 tab={tab_id}: {e}")`。
 
 ## Key Directories
@@ -69,11 +69,12 @@ pnpm gpui:build:test                             # 测试包 → artifacts/gpui-
 - `omp-core/src/agent.rs` — omp 子进程与 JSON 行 RPC 帧管道。
 - `omp-core/src/session_transcript.rs` — frame → `Transcript` 归并。
 - `omp-core/src/app_state.rs` — 带单写者锁的数据持久化。
-- `omp-core/src/remote_host.rs` — `include_str!("../../omp-recommended.json")` 内嵌建议 omp 版本（当前 `19.8.0`）。
+- `omp-core/src/remote_host.rs` — `include_str!("../../omp-recommended.json")` 内嵌建议 omp 版本（当前 `19.9.0`）。
 - `omp-core/src/manual_qa_runtime.rs` — 写运行版本元数据 `runtimes/com.argustang.ompdesktop.json`。
 - `desktop-gpui/tests/status_window.rs` — 唯一集成测试（16 个窗口渲染/设置页/持久化测试，`OnceLock<tempfile::TempDir>` 共享临时宿主 + `TEST_LOCK` 串行）。
 - `scripts/package-gpui-test.mjs`、`scripts/package-gpui-archive.ps1`、`scripts/manual-qa.mjs`、`scripts/gpui-shadow-verify.mjs`。
 - `docs/23-gpui-migration-method.md` — 迁移工作法（冻结基线、功能台账、影子验收、垂直切片、降级登记、禁止项）。
+- `docs/25-app-control-contract.md` — 应用控制接口契约（127.0.0.1 HTTP + 隐藏 `control` 子命令、权限/确认/审计、作业、批量回滚、回收站、门禁）；能力目录 `docs/app-control/capabilities.json`，校验 `node scripts/check-app-control.mjs`。
 - `docs/18-home-behavior-baseline.md`、`docs/21-gpui-new-session-baseline.md`、`docs/22-gpui-session-baseline.md` — 主题行为基线（语义验收依据）；`docs/19-gpui-home-parity.md` — 主页差异台账；`docs/16-settings-redesign.md` — 设置中心 6 域 35 子页规范。
 - `docs/20-gpui-feature-inventory.md` + `docs/gpui-inventory.json` — 自动生成功能台账（8 主题：主页/新建会话/侧栏/会话/设置中心/独立窗口/业务服务与配置/壳层与移动端；411 文件、1434 交互点、451 v-model、3683 i18n 键、333 注册命令）；生成/校验脚本 `scripts/gen-gpui-feature-inventory.mjs`（测试 `scripts/gen-gpui-feature-inventory.test.mjs`）。
 - `docs/gpui-feature-status.json` — 人工维护特性状态（`migrated|partial|todo|degraded|not-applicable` + gpui 落点）；`docs/gpui-session-handoff.md` — 会话交接记录（当前分支 `gpui-new`，P0 阻塞：`@pending` 会话绑定未落盘，QA-076 blocked）。
@@ -84,7 +85,7 @@ pnpm gpui:build:test                             # 测试包 → artifacts/gpui-
 
 - Rust：`rust-toolchain.toml` 固定 `1.101.0-x86_64-pc-windows-msvc`，`profile = "minimal"`（仅 Windows MSVC）。
 - Node：`package.json` engines `^22.12.0 || ^24.0.0 || >=26.0.0`；无 dependencies、无 JS lockfile，脚本只用 Node 内置模块；文档用 `pnpm`，npm 亦可。仅 `Cargo.lock` 入库。
-- 依赖来源：`my-gpui-kit`（features `syntax`/`speech`/`test-support`）与 `my-gpui-shell` 均为 `git = https://gitee.com/argustang/my-gpui-kit, tag = "v0.8.5"`；`gpui` 实为 `gpui-kit =1.0.0`（features `gpui-pre`，dev 加 `test-support`）。
+- 依赖来源：`my-gpui-kit`（features `syntax`/`speech`/`test-support`）与 `my-gpui-shell` 均为 `git = https://gitee.com/argustang/my-gpui-kit, tag = "v0.13.0"`；`gpui` 实为 `gpui-kit =1.2.0`（features `gpui-pre`，dev 加 `test-support`）。
 - `build.rs` 注入 `OMP_APP_VERSION`/`OMP_APP_IDENTIFIER`/`OMP_APP_TITLE`；`OMP_BUILD_CHANNEL=test` 时版本加 `-test`、标识切 `com.argustang.ompdesktop.test`、标题 `OMP Desktop Test`，其他非空值直接 panic。
 - Workspace profile：dev/test `debug-assertions = false`、dev `incremental = true`；release `lto = "thin"`、`codegen-units = 16`、`strip = true`、`panic = "unwind"`。
 - `.gitignore`：`/target`、`/omp-core/target`、`/desktop-gpui/target`、`node_modules`、`/artifacts`、`/.tmp/`、`*.log`、`.DS_Store`。

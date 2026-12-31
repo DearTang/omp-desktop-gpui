@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::Dimensions as _;
@@ -18,7 +18,8 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle as TermCursorStyle, NamedColor, Rgb};
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, AnyElement, App, AppContext as _, Bounds, Context,
-    Entity, Font, FontStyle, FontWeight, Hsla, InputHandler, InteractiveElement as _, IntoElement,
+    Entity, Font, FontFallbacks, FontStyle, FontWeight, Hsla, InputHandler,
+    InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render,
     ScrollEvent, ScrollDelta, SharedString, StatefulInteractiveElement as _, StrikethroughStyle,
     Styled as _, TestSupportExt as _, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -572,14 +573,15 @@ impl TerminalDock {
             .map(|emulator| emulator.mode())
             .unwrap_or_default();
 
-        // 复制：Ctrl+Shift+C，或存在选区时的 Ctrl+C（有选区优先复制，不再发 SIGINT）。
-        if ctrl && key.eq_ignore_ascii_case("c") {
+        // 复制：Ctrl+Shift+C / Ctrl+Insert，或存在选区时的 Ctrl+C（有选区优先复制，不再发 SIGINT）。
+        let insert_copy = ctrl && key == "insert";
+        if insert_copy || (ctrl && key.eq_ignore_ascii_case("c")) {
             let selection = emulator.lock().ok().and_then(|emulator| emulator.selection_text());
-            if shift || selection.is_some() {
+            if insert_copy || shift || selection.is_some() {
                 if let Some(text) = selection {
                     cx.write_to_clipboard(my_gpui_kit::ClipboardItem::new_string(text));
                 }
-                if !shift {
+                if !shift && !insert_copy {
                     if let Ok(mut emulator) = emulator.lock() {
                         emulator.clear_selection();
                     }
@@ -726,7 +728,7 @@ impl TerminalDock {
     }
 
     fn render_placeholder(&self, cx: &mut Context<Self>, key: String) -> AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let (starting, error) = self
             .owners
             .get(&key)
@@ -765,6 +767,17 @@ impl TerminalDock {
                     let weak = weak.clone();
                     move |_, cx| {
                         weak.update(cx, |this, cx| this.new_tab(cx));
+                    }
+                }))
+                .child(my_gpui_kit::MyButton::new("terminal-dock-placeholder-close").label("关闭").on_click({
+                    let weak = weak.clone();
+                    move |_, cx| {
+                        weak.update(cx, |this, cx| {
+                            this.workbench.update(cx, |wb, cx| {
+                                wb.terminal_dock = false;
+                                cx.notify();
+                            });
+                        });
                     }
                 }));
         }
@@ -1863,6 +1876,7 @@ fn paint_text_run(
         } else {
             FontStyle::Normal
         },
+        fallbacks: Some(terminal_font_fallbacks()),
         ..Font::default()
     };
     let run = TextRun {
@@ -1903,12 +1917,88 @@ fn terminal_exit_label(code: u32) -> String {
     }
 }
 
-fn terminal_font_family(prefs: &SettingsValues) -> String {
+/// 终端字体回退：等宽字体普遍缺中文字形，缺字时逐级落到系统 CJK / 符号字体，
+/// 避免出现豆腐块（对齐 Tauri 版「等宽首选 + CJK 回退」的字体栈）。
+fn terminal_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: LazyLock<FontFallbacks> = LazyLock::new(|| {
+        FontFallbacks::from_fonts(
+            ["Microsoft YaHei UI", "Microsoft YaHei", "SimSun", "Segoe UI Symbol"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
+    });
+    FALLBACKS.clone()
+}
+
+/// 终端首选字体：显式配置 > 自动探测的 Windows Terminal 字体 > 系统等宽 Consolas。
+pub(crate) fn terminal_font_family(prefs: &SettingsValues) -> String {
     let configured = prefs.terminal_font_family.trim();
     if !configured.is_empty() {
         return configured.to_string();
     }
+    if prefs.terminal_font_auto {
+        if let Some(face) = detected_terminal_font() {
+            return face.to_string();
+        }
+    }
     crate::MONO_FONT_FAMILY.to_string()
+}
+
+/// 系统终端（Windows Terminal）配置的字体名；进程内只读一次。
+fn detected_terminal_font() -> Option<&'static str> {
+    static DETECTED: LazyLock<Option<String>> = LazyLock::new(windows_terminal_font_face);
+    DETECTED.as_deref()
+}
+
+fn windows_terminal_font_face() -> Option<String> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let base = std::path::PathBuf::from(local);
+    let candidates = [
+        base.join("Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json"),
+        base.join("Microsoft/Windows Terminal/settings.json"),
+    ];
+    for path in candidates {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(face) = find_terminal_font_face(&value) {
+            return Some(face);
+        }
+    }
+    None
+}
+
+/// 从 Windows Terminal settings.json 取字体名：defaults → 默认 profile → 任意 profile。
+fn find_terminal_font_face(value: &serde_json::Value) -> Option<String> {
+    fn face_of(node: &serde_json::Value) -> Option<String> {
+        node.get("font")?
+            .get("face")?
+            .as_str()
+            .map(str::trim)
+            .filter(|face| !face.is_empty())
+            .map(str::to_string)
+    }
+    let profiles = value.get("profiles")?;
+    if let Some(face) = profiles.get("defaults").and_then(face_of) {
+        return Some(face);
+    }
+    let list = profiles.get("list")?.as_array()?;
+    fn normalized_guid(node: &serde_json::Value, key: &str) -> Option<String> {
+        node.get(key)
+            .and_then(|id| id.as_str())
+            .map(|id| id.trim_matches(|c| c == '{' || c == '}').to_ascii_lowercase())
+    }
+    let default_profile = normalized_guid(value, "defaultProfile").and_then(|guid| {
+        list.iter()
+            .find(|profile| normalized_guid(profile, "guid").as_deref() == Some(guid.as_str()))
+    });
+    default_profile
+        .and_then(face_of)
+        .or_else(|| list.iter().find_map(face_of))
 }
 
 const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -2164,6 +2254,49 @@ mod tests {
             assert_eq!(dock.finish_resize(cx), None);
         });
         assert_eq!(cx.update(|cx| workbench.read(cx).terminal_dock_height), 160.0);
+    }
+
+    #[test]
+    fn terminal_font_face_prefers_defaults_then_default_profile() {
+        let value = serde_json::json!({
+            "defaultProfile": "{11111111-2222-3333-4444-555555555555}",
+            "profiles": {
+                "defaults": { "font": { "face": "Defaults Face" } },
+                "list": [
+                    { "guid": "{11111111-2222-3333-4444-555555555555}", "font": { "face": "Profile Face" } },
+                    { "guid": "{99999999-8888-7777-6666-555555555555}", "font": { "face": "Other Face" } }
+                ]
+            }
+        });
+        assert_eq!(find_terminal_font_face(&value).as_deref(), Some("Defaults Face"));
+
+        let mut no_defaults = value.clone();
+        no_defaults["profiles"]["defaults"] = serde_json::json!({});
+        assert_eq!(
+            find_terminal_font_face(&no_defaults).as_deref(),
+            Some("Profile Face")
+        );
+
+        let mut only_other = no_defaults.clone();
+        only_other["profiles"]["list"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            find_terminal_font_face(&only_other).as_deref(),
+            Some("Other Face")
+        );
+        assert_eq!(find_terminal_font_face(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn terminal_font_family_prefers_configured_over_auto() {
+        let mut prefs = SettingsValues::default();
+        prefs.terminal_font_family = "JetBrains Mono".into();
+        assert_eq!(terminal_font_family(&prefs), "JetBrains Mono");
+        prefs.terminal_font_family.clear();
+        prefs.terminal_font_auto = false;
+        assert_eq!(terminal_font_family(&prefs), crate::MONO_FONT_FAMILY);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 > 状态：v1（2026-12-24）。
 > 相关：[18 主页/侧栏行为基线](./18-home-behavior-baseline.md)、[19 GPUI 对齐差异台账](./19-gpui-home-parity.md)、
 > [20 功能台账](./20-gpui-feature-inventory.md)、[21 新建会话基线](./21-gpui-new-session-baseline.md)、
-> [22 会话界面基线](./22-gpui-session-baseline.md)。
+> [22 会话界面基线](./22-gpui-session-baseline.md)、[25 应用控制接口契约](./25-app-control-contract.md)。
 
 ## 1. 结论与根因
 
@@ -183,11 +183,11 @@ GPUI 侧需要测试钩子 / 控制桥转 trace。在驱动落地前，每个切
 | 富文本 / IME 细节（输入法候选、组合输入、复杂选区） | WebView 原生 | GPUI 文本输入需自实现 | 逐点实测；不达标的交互登记降级 |
 | 系统听写 / 语音输入（若依赖 WebView Speech API） | Web API 或命令 | 需调用系统能力 | 确认后决定降级或接系统接口 |
 | Hermes 网关 / 远程开发 | `src/services/hermes/*` 与远程会话桥 | GPUI 尚未接通 relay 与 Hermes 网关（`remote_access.rs` 仅只读配置） | 降级：`src/services/hermes/*`、`src/services/omp/remote-*.ts`、`model-sync.ts`、`dictation-model.ts` 标 `degraded`；远程项目/远程会话见 `docs/24-rpc-compat.md` |
-| 设置中心 6 域 35 子页 | 完整 | GPUI 已完成 35 页 / 148 字段：此前已有通用与外观 / 默认值 / 可靠性 / 上下文与记忆 / 提示词与人格；S3 模型与对话（供应商/默认值/可靠性/上下文/提示词/压缩阈值）、工作区（项目/终端/远程开发/omp 配置/远程访问）、数据与系统（用量/回收站与 omp gc/配置目录/应用控制/关于/配额）；S4 通用 8 页（语言/启动/运行时/网络/通知/快捷键/隐私/诊断）、外观 5 页（主题与配色/字体与密度/布局与信息/窗口与背景/悬浮球）、扩展 6 页（MCP/技能/插件/命令与钩子/工具/子智能体） | 全部 35 页在台账标 `partial`（未影子验收，`docs/gpui-feature-status.json` 与本节一致）；远程访问 relay 与配额查询仅读写本地配置/不发起网络请求，MCP 探活与市场刷新依赖 omp CLI，已在面板内提示；桌宠功能废弃，无 pet 字段；规范见 16 |
+| 设置中心 6 域 35 子页 | 完整 | GPUI 已完成 35 页 / 148 字段：此前已有通用与外观 / 默认值 / 可靠性 / 上下文与记忆 / 提示词与人格；S3 模型与对话（供应商/默认值/可靠性/上下文/提示词/压缩阈值）、工作区（项目/终端/远程开发/omp 配置/远程访问）、数据与系统（用量/回收站与 omp gc/配置目录/应用控制/关于/配额）；S4 通用 8 页（语言/启动/运行时/网络/通知/快捷键/隐私/诊断）、外观 5 页（主题与配色/字体与密度/布局与信息/窗口与背景/悬浮球）、扩展 6 页（MCP/技能/插件/命令与钩子/工具/子智能体） | 全部 35 页在台账标 `partial`（未影子验收，`docs/gpui-feature-status.json` 与本节一致）；远程访问 relay 仅读写本地配置/不发起网络请求；配额查询已接入实时查询（omp-core quota 引擎 + 30 秒轮询，悬浮球双环与面板展示），MCP 探活与市场刷新依赖 omp CLI，已在面板内提示；桌宠功能废弃，无 pet 字段；规范见 16 |
 | 会话统计 / 上下文与能力面板（session-stats 切片） | `SessionStatsDialog.vue`、`ContextPanel.vue`、`CapabilityPanel.vue` 完整支持 | 未实测项：omp 不支持 `set_auto_compaction` 时的失败 toast + 回滚已用窗口测试断言（kit `overlay_state(cx).toasts`），但未实测真实引擎；`clear_context` 入口按 omp ≥ 19.4.1 门控（Tauri `supportsClearContext` 同阈值），低版本不显示；回合结束 `TurnFinished` 与进行中回合的 3s / 30s 定时器均触发 `get_session_stats` 400ms 防抖刷新（已测）；顶栏 context / capability 按钮的弹层承载（`MyPopover` 包裹 `context_popover_content` / `capability_popover_content`）归 transcript-ui 的状态条；图表与回合汇总 / 运行胶囊中属数据源的部分归 transcript-ui（范围外，本切片只提供 `parse_session_stats` / `SessionLedger` 数据） | 降级：台账 ContextPanel.vue / CapabilityPanel.vue / SessionStatsDialog.vue / stats-*.ts 条目保持 `partial` 并在 note 写明；行为差异见 `docs/19` §5.8.3 |
 
 | 会话输入栏队列拖拽排序 / 慢速模式等 composer-queue 剩余项 | `ComposerBar.vue` 拖拽、`set_slow_mode` + `slowModeSupported` | kit 暂无排序列表原语 | 降级：队列保留 ↑/⤒/↓/⤓ 按钮重排；慢速模式已接（welcome_view 模式菜单 + workbench slow_modes/active_slow_mode + session_actor SetSlowMode RPC）；planAutoEnter/Exit、approvePlanByTyping、保存为流程、规则角标、ModelPicker 常用前 3/上限 12、PersonaChip 搜索/market、极速·思考 toast、窄宽收纳分包、草稿快照含图片 20 份、选中文字拖入 6px、exited 态门控在 docs/19 §5.8.4 列为遗留，feature-status 对应条目保持 `partial` |
-| MCP 会话级热重载与临时解禁（reliability-notice） | `use-workbench-sessions.ts`：overlay 写 `set_session_mcp_allowed` + 等 900ms + `/mcp reload`；全局停用服务器写用户级 `enabledServers` | 本仓 `omp-recommended.json` 无 `liveMcpReloadMinVersion`、`omp-core` 未暴露该键（`live_mcp_reload_supported` 恒为 false）；`mcp_config` 无 `enabledServers` 写入 API | 默认走重启路径：待应用表 1s 轮询空闲后 `--resume` 重启会话保留历史；不提供本会话临时解禁全局停用服务器 |
+| MCP 会话级热重载与临时解禁（reliability-notice） | `use-workbench-sessions.ts`：overlay 写 `set_session_mcp_allowed` + 等 900ms + `/mcp reload`；全局停用服务器写用户级 `enabledServers` | 已补 `liveMcpReloadMinVersion`（`omp-recommended.json` 19.9.0）与 `omp_env::live_mcp_reload_min_version()`；`mcp_pending::hot_reload_supported` 按本机 omp 版本判定；`mcp_config` 无 `enabledServers` 写入 API | 待应用表 1s 轮询空闲后：≥19.9.0 发 `/mcp reload` 热重载；旧版退回 `--resume` 重启保留历史；不提供本会话临时解禁全局停用服务器 |
 | 会话恢复自动探测 / 连接告警条 UI / maxTokens 自动修复（reliability-notice） | `session-recovery.ts` 超时中止与恢复队列；`index.vue` 告警条重连 / 结束按钮；`auto-retry.ts` maxTokens 修复 | 本轮未接通 actor 恢复循环与 workbench 告警条视图（仅有状态、文案与纯逻辑模块） | 降级：会话进程退出告警条仅有 `connection_lost` 状态与 toast，无重连 / 结束按钮；恢复阶段常量与文案已备但不自动触发；`maxTokensRepaired` 不自动改配置 |
 | 用户消息 `blob:` 图片缩略图（transcript-ui） | `MessageRow.vue` 支持 WebView `blob:` URL | GPUI 桌面端无 `URL.createObjectURL` / `blob:` 协议，图片以本地路径或 `http(s)` 引用呈现 | `not-applicable`：`http(s)` 引用缩略图与多图切换已实现；`blob:` 不适用（台账 MessageRow.vue note 已写明） |
 | 落盘「保存中」中间态（transcript-ui） | 超长工具输出异步落盘期间显示 saving | core-frames 在 `end` 帧同步完成落盘并直接给出 `ToolFileOutput::Saved / Failed`，GPUI 无 saving 中间态 | `not-applicable`：仅渲染 Saved / Failed 两态，已在 ToolCard.vue / TranscriptRawOutput.vue note 写明 |
@@ -208,4 +208,8 @@ pnpm test:scripts
 node scripts/gpui-shadow-verify.mjs fixture --label <场景> --out <沙箱>
 node scripts/gpui-shadow-verify.mjs snapshot --root <沙箱>/workspace --out <快照.json>
 node scripts/gpui-shadow-verify.mjs compare --expected <基线.json> --actual <实测.json>
+# 应用控制层门禁（能力目录、执行/测试覆盖、界面写入收口、生成文档）
+node scripts/check-app-control.mjs
+node scripts/check-app-control.mjs --write
+pnpm control:test
 ```

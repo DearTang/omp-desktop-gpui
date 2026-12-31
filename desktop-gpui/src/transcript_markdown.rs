@@ -194,7 +194,7 @@ fn code_block(
     session: &str,
     cx: &mut App,
 ) -> my_gpui_kit::AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let hash = code_hash(code);
     let toggle_key = format!("code:{hash}");
     let wrap_key = format!("wrap:{hash}");

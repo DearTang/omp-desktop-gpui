@@ -17,6 +17,8 @@ pub struct TurnSummary {
     pub tokens: Option<i64>,
     /// 轮内 assistant 输出 token 之和（速度口径）；没有上报时为 None。
     pub output_tokens: Option<i64>,
+    /// 轮内 assistant 实际生成耗时之和（流式开始到 message_end；不含工具执行与等待）。
+    pub output_duration_ms: i64,
     /// 该轮是否仍在进行（有消息在流式输出或工具仍在运行）。
     pub running: bool,
     /// 会话内仍在后台运行的工具数：只挂到最后一轮，其余轮为 0（对齐 Tauri `computeTurnSummaries`）。
@@ -51,6 +53,7 @@ pub fn compute_turn_summaries(
         let mut end_at = start_at;
         let mut tokens: Option<i64> = None;
         let mut output_tokens: Option<i64> = None;
+        let mut output_duration_ms = 0i64;
         let mut running = false;
         for message in turn {
             if let Some(completed) = message.completed_at {
@@ -70,6 +73,14 @@ pub fn compute_turn_summaries(
                 if let Some(used) = message.output_usage {
                     *output_tokens.get_or_insert(0) += used;
                 }
+                let generated = match message.duration_ms {
+                    Some(ms) if ms > 0 => ms,
+                    _ if message.streaming && live && message.created_at > 0 => {
+                        (now_ms - message.created_at).max(0)
+                    }
+                    _ => 0,
+                };
+                output_duration_ms = output_duration_ms.saturating_add(generated);
             }
         }
         if running && live {
@@ -87,6 +98,7 @@ pub fn compute_turn_summaries(
             duration_ms: (end_at - start_at).max(0),
             tokens,
             output_tokens,
+            output_duration_ms,
             running: running && live,
             background_jobs: 0,
         });
@@ -273,6 +285,30 @@ mod tests {
         let turns = compute_turn_summaries(&[user, assistant], 4_000, true);
         assert!(turns[0].running);
         assert_eq!(turns[0].duration_ms, 4_000);
+    }
+
+    #[test]
+    fn turn_generation_duration_excludes_tool_time() {
+        let user = message("u1", "user", 0);
+        let mut assistant = message("a1", "assistant", 1_000);
+        assistant.completed_at = Some(5_000);
+        assistant.duration_ms = Some(400);
+        assistant.output_usage = Some(100);
+        let mut tool = message("t1", "tool", 5_500);
+        tool.tool_name = Some("bash".into());
+        tool.tool_status = Some("success".into());
+        tool.duration_ms = Some(10_000);
+        let turns = compute_turn_summaries(&[user, assistant, tool], 20_000, false);
+        assert_eq!(turns[0].output_duration_ms, 400);
+        assert_eq!(turns[0].duration_ms, 15_500);
+        let speed = average_tokens_per_second(100, turns[0].output_duration_ms);
+        assert_eq!(format_tokens_per_second(speed), "250");
+
+        let user = message("u2", "user", 100_000);
+        let mut live = message("a2", "assistant", 101_000);
+        live.streaming = true;
+        let running = compute_turn_summaries(&[user, live], 103_000, true);
+        assert_eq!(running[0].output_duration_ms, 2_000);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::{
-    component::input::InputEvent, div, prelude::FluentBuilder as _, Context, Entity,
+    component::input::InputEvent, div, prelude::FluentBuilder as _, px, Context, Entity,
     EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, TestSupportExt as _, Window,
 };
@@ -77,6 +77,8 @@ pub enum SettingsEvent {
     SetNumber(String, f64),
     SetText(String, String),
     GcPreview,
+    /// 设置页左上角「返回首页」：由宿主关闭设置页。
+    Back,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsState {}
@@ -119,6 +121,19 @@ pub struct SettingsState {
     subscriptions: Vec<Subscription>,
 }
 
+/// 主题字符串（dark/light/system）按当前实际明暗解析：system 看 KitConfig 当前模式。
+fn theme_is_dark(theme: &str, cx: &my_gpui_kit::App) -> bool {
+    match theme {
+        "dark" => true,
+        "light" => false,
+        // system：apply_kit 之前 KitConfig 里还是旧主题，直接读当前窗口外观
+        _ => matches!(
+            cx.window_appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ),
+    }
+}
+
 fn settings_title(query: &str, current_page: &str, language: super::model::Language) -> String {
     if query.trim().is_empty() {
         super::model::Catalog::get()
@@ -127,6 +142,47 @@ fn settings_title(query: &str, current_page: &str, language: super::model::Langu
             .unwrap_or_else(|| "设置".into())
     } else {
         format!("搜索“{}”", query.trim())
+    }
+}
+
+fn settings_breadcrumb(query: &str, current_page: &str, language: super::model::Language) -> String {
+    if !query.trim().is_empty() {
+        return "设置 / 搜索结果".into();
+    }
+    let catalog = super::model::Catalog::get();
+    let Some(page) = catalog.page(current_page) else {
+        return "设置".into();
+    };
+    let domain = catalog
+        .domains
+        .iter()
+        .find(|domain| domain.id == page.domain)
+        .map(|domain| language.text(&domain.label))
+        .unwrap_or("设置");
+    format!("设置 / {domain} / {}", language.text(&page.label))
+}
+
+fn settings_description(query: &str, current_page: &str, language: super::model::Language) -> String {
+    if !query.trim().is_empty() {
+        return match language {
+            super::model::Language::Zh => "按字段名称、描述或关键词查找设置项。".into(),
+            super::model::Language::En => "Search settings by label, description, or keyword.".into(),
+        };
+    }
+    match (language, current_page) {
+        (super::model::Language::Zh, "model.providers") => {
+            "管理供应商连接、模型清单与登录方式。".into()
+        }
+        (super::model::Language::En, "model.providers") => {
+            "Manage provider connections, model catalogs, and sign-in methods.".into()
+        }
+        _ => {
+            let title = settings_title("", current_page, language);
+            match language {
+                super::model::Language::Zh => format!("管理{title}相关偏好。"),
+                super::model::Language::En => format!("Manage preferences for {title}."),
+            }
+        }
     }
 }
 
@@ -139,7 +195,9 @@ impl SettingsState {
             .err()
             .cloned()
             .or_else(|| projects.as_ref().err().cloned());
-        let values = loaded.unwrap_or_default();
+        let mut values = loaded.unwrap_or_default();
+        // 遥测开关的唯一真值是 telemetry-consent.json，设置项只是镜像。
+        values.telemetry_enabled = omp_core::telemetry::consent_status(&dirs).enabled;
         let only_desktop_sessions = projects.unwrap_or_default().only_desktop_sessions;
         let saved_values = values.clone();
         let autoswitch = store::load_autoswitch(&dirs);
@@ -498,12 +556,64 @@ impl SettingsState {
         cx.notify();
     }
 
+    /// 设置页存在尚未保存的草稿时，控制接口的写入需要让路。
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.values != self.saved_values
+            || self.reliability_draft != self.saved_values.reliability
+            || self.autoswitch_draft.is_some()
+            || self.proxy != self.saved_proxy
+    }
+
+    /// 批量回滚后从磁盘重新加载设置，丢弃草稿并重新应用外观。
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        // 读取失败时保留当前内存值并记错误：用默认值覆盖会把用户设置静默重置。
+        let mut values = match store::load(&self.dirs) {
+            Ok(values) => values,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        // 与 new() 同口径：遥测开关的唯一真值是 telemetry-consent.json，settings.json 只是镜像
+        values.telemetry_enabled = omp_core::telemetry::consent_status(&self.dirs).enabled;
+        let autoswitch = match store::load_autoswitch(&self.dirs) {
+            Ok(data) => data,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        self.values = values;
+        self.saved_values = self.values.clone();
+        self.reliability_draft = self.values.reliability.clone();
+        self.autoswitch = autoswitch;
+        self.saved_autoswitch = self.autoswitch.clone();
+        self.autoswitch_draft = None;
+        self.proxy = omp_core::proxy::current_settings();
+        self.saved_proxy = self.proxy.clone();
+        match ProjectsState::load(&self.dirs) {
+            Ok(projects) => self.only_desktop_sessions = projects.only_desktop_sessions,
+            Err(error) => self.error = Some(error),
+        }
+        self.refresh_reliability_inputs = true;
+        self.refresh_proxy_input = true;
+        super::view::apply_kit(&self.values, cx);
+        cx.notify();
+    }
+
     pub fn on_event(&mut self, event: SettingsEvent, cx: &mut Context<Self>) {
         self.error = None;
         self.notice = None;
         let previous = self.values.clone();
         let previous_autoswitch = self.autoswitch.clone();
         match &event {
+            SettingsEvent::Back => {
+                cx.emit(event);
+                cx.notify();
+                return;
+            }
             SettingsEvent::Domain(id) => {
                 self.domain = id.clone();
                 if let Some(page) = super::model::Catalog::get().domain_pages(id).first() {
@@ -522,7 +632,14 @@ impl SettingsState {
                     .first()
                     .map(|field| field.id.clone());
             }
-            SettingsEvent::Theme(value) => self.values.theme = value.clone(),
+            SettingsEvent::Theme(value) => {
+                self.values.theme = value.clone();
+                self.values.prose_theme = if theme_is_dark(value, cx) {
+                    self.values.prose_theme_dark.clone()
+                } else {
+                    self.values.prose_theme_light.clone()
+                };
+            }
             SettingsEvent::Accent(value) => self.values.accent_hue = *value,
             SettingsEvent::FontScale(value) => self.values.font_size_scale = *value,
             SettingsEvent::SessionFontSize(value) => {
@@ -841,7 +958,7 @@ impl SettingsState {
                         Language::Zh
                     };
                 } else {
-                    self.apply_field_string(id, value);
+                    self.apply_field_string(id, value, cx);
                 }
             }
             SettingsEvent::SetBool(id, value) => {
@@ -915,8 +1032,23 @@ impl SettingsState {
                 self.error = Some(error);
             } else {
                 self.saved_values = self.values.clone();
+                if previous.cross_session != self.values.cross_session
+                    || previous.cross_session_mode != self.values.cross_session_mode
+                    || previous.output_language != self.values.output_language
+                {
+                    if let Err(error) = crate::app_ui_actions::sync_cross_session_config(
+                        &self.dirs,
+                        &self.values,
+                        None,
+                    ) {
+                        log::warn!("同步跨项目协作配置失败：{error}");
+                    }
+                }
                 super::view::apply_kit(&self.values, cx);
                 self.notice = Some("设置已保存".into());
+                if previous.log_retention != self.values.log_retention {
+                    crate::logging::cleanup_now(&self.dirs);
+                }
             }
         }
         if self.values != previous {
@@ -929,7 +1061,7 @@ impl SettingsState {
         cx.notify();
     }
 
-    fn apply_field_string(&mut self, id: &str, value: &str) {
+    fn apply_field_string(&mut self, id: &str, value: &str, cx: &my_gpui_kit::App) {
         match id {
             "general.language.output" => self.values.output_language = value.to_string(),
             "general.runtime.crossSessionMode" => {
@@ -945,7 +1077,15 @@ impl SettingsState {
                     _ => 180.0,
                 };
             }
-            "appearance.theme.prose" => self.values.prose_theme = value.to_string(),
+            "appearance.theme.prose" => {
+                self.values.prose_theme = value.to_string();
+                // 同步写回当前明暗对应的 dark/light 字段：切主题时按它回写，不写会覆盖用户选择
+                if theme_is_dark(&self.values.theme, cx) {
+                    self.values.prose_theme_dark = value.to_string();
+                } else {
+                    self.values.prose_theme_light = value.to_string();
+                }
+            }
             "appearance.window.material" => self.values.window_material = value.to_string(),
             "appearance.window.backgroundMode" => {
                 self.values.background_mode = value.to_string()
@@ -955,6 +1095,9 @@ impl SettingsState {
             }
             "general.diagnostics.logRetention" => self.values.log_retention = value.to_string(),
             "general.diagnostics.gcScope" => self.values.gc_scope = value.to_string(),
+            "appearance.layout.processDisplay" => {
+                self.values.process_display = value.to_string()
+            }
             _ => {}
         }
     }
@@ -966,6 +1109,7 @@ impl SettingsState {
             "general.startup.picker" => self.values.startup_picker = value,
             "general.runtime.idleExit" => self.values.idle_exit = value,
             "general.runtime.crossSession" => self.values.cross_session = value,
+            "general.runtime.untrustedProject" => self.values.untrusted_project = value,
             "appearance.layout.infoBar" => self.values.info_bar = value,
             "appearance.floating.ball" => self.values.floating_ball = value,
             _ => {}
@@ -1057,12 +1201,14 @@ impl SettingsState {
                     self.values.font_size_scale = value.as_f64().unwrap_or(1.0) as f32
                 }
                 "motionEnabled" => self.values.motion = value.as_bool().unwrap_or(true),
-                "proseThemeDark" | "proseThemeLight" => {
-                    self.values.prose_theme = value.as_str().unwrap_or_default().to_string()
+                "proseThemeDark" => {
+                    self.values.prose_theme_dark = value.as_str().unwrap_or_default().to_string();
+                }
+                "proseThemeLight" => {
+                    self.values.prose_theme_light = value.as_str().unwrap_or_default().to_string();
                 }
                 "uiSolidity" => {
-                    self.values = previous;
-                    return Err("外观设置 uiSolidity 尚未在 GPUI 接通".into());
+                    self.values.ui_solidity = value.as_f64().unwrap_or(1.0) as f32
                 }
                 other => {
                     self.values = previous;
@@ -1081,6 +1227,13 @@ impl SettingsState {
             );
             self.values.theme = if dark { "dark" } else { "light" }.into();
         }
+        // 按最终主题把对应口径写回 prose_theme（跟随系统时看当前实际明暗），
+        // 补丁里同时改 theme 与 proseTheme* 时不再读到旧主题
+        self.values.prose_theme = if theme_is_dark(&self.values.theme, cx) {
+            self.values.prose_theme_dark.clone()
+        } else {
+            self.values.prose_theme_light.clone()
+        };
         self.commit_patched_values(previous, cx)
     }
 
@@ -1165,6 +1318,7 @@ impl SettingsState {
                 self.values.ask_timeout_minutes = minutes;
             }
             "crossSessionEnabled" => self.values.cross_session = flag(value),
+            "untrustedProject" => self.values.untrusted_project = flag(value),
             "crossSessionDefaultMode" => self.values.cross_session_mode = text(value),
             "maxLiveSessions" => {
                 let max = number(value).round() as i64;
@@ -1260,6 +1414,21 @@ impl SettingsState {
         }
         self.saved_values = self.values.clone();
         self.reliability_draft = self.values.reliability.clone();
+        if previous.cross_session != self.values.cross_session
+            || previous.cross_session_mode != self.values.cross_session_mode
+            || previous.output_language != self.values.output_language
+        {
+            if let Err(error) = crate::app_ui_actions::sync_cross_session_config(
+                &self.dirs,
+                &self.values,
+                None,
+            ) {
+                log::warn!("同步跨项目协作配置失败：{error}");
+            }
+        }
+        if previous.log_retention != self.values.log_retention {
+            crate::logging::cleanup_now(&self.dirs);
+        }
         super::view::apply_kit(&self.values, cx);
         self.notice = Some("设置已保存".into());
         cx.notify();
@@ -1512,7 +1681,7 @@ fn next_autoswitch_id() -> u64 {
 impl Render for SettingsState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_inputs(window, cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let catalog = super::model::Catalog::get();
         let language = self.language;
         let entity = cx.weak_entity();
@@ -1520,28 +1689,94 @@ impl Render for SettingsState {
         let current_page = self.page.clone();
         let selected_page = current_page.clone();
         let query = self.query.clone();
+        let back_entity = entity.clone();
         let mut nav = my_gpui_kit::div()
-            .w(my_gpui_kit::px(190.0))
+            .w(my_gpui_kit::px(224.0))
             .min_h_0()
             .flex_shrink_0()
             .flex_col()
             .gap_1()
-            .p_2()
+            .p_3()
             .overflow_y_scrollbar()
             .border_r_1()
             .border_color(p.border_subtle)
-            .bg(p.bg_surface);
+            .bg(p.bg_surface)
+            .child(
+                div()
+                    .id("settings-page-close")
+                    .test_support()
+                    .child(
+                        my_gpui_kit::MyListRow::new("settings-back-row")
+                            .aria_label("返回首页")
+                            .leading(
+                                my_gpui_kit::MyIcon::new("ArrowLeft")
+                                    .size(px(crate::ui_metrics::icon::INLINE))
+                                    .color(p.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(p.text_secondary)
+                                    .child("返回首页"),
+                            )
+                            .on_click(move |_, cx| {
+                                if let Some(entity) = back_entity.upgrade() {
+                                    entity.update(cx, |_, cx| cx.emit(SettingsEvent::Back));
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                            .child("设置"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("偏好、模型与工作区"),
+                    ),
+            );
         if let Some(input) = self.inputs.get("search") {
             nav = nav.child(
                 my_gpui_kit::MyInput::new(input)
                     .id("settings-search-input")
                     .accessibility_label("搜索设置")
+                    .prefix(
+                        my_gpui_kit::MyIcon::new("Search")
+                            .size(px(crate::ui_metrics::icon::INLINE))
+                            .color(p.text_tertiary),
+                    )
                     .clearable(true),
             );
         }
+        nav = nav.child(div().h(px(1.0)).bg(p.border_subtle).my_2());
+        nav = nav.child(
+            div()
+                .px_2()
+                .text_xs()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(p.text_tertiary)
+                .child("分区"),
+        );
         for domain in &catalog.domains {
             let id = domain.id.clone();
             let domain_entity = entity.clone();
+            let selected = domain.id == current_domain;
+            let count = catalog.domain_pages(&domain.id).len();
+            let icon = if domain.icon.is_empty() {
+                "Setting"
+            } else {
+                domain.icon.as_str()
+            };
             nav = nav.child(
                 div()
                     .id(format!("settings-domain-{}", domain.id))
@@ -1549,8 +1784,34 @@ impl Render for SettingsState {
                     .child(
                         my_gpui_kit::MyListRow::new(format!("settings-domain-row-{}", domain.id))
                             .aria_label(language.text(&domain.label))
-                            .selected(domain.id == current_domain)
-                            .child(language.text(&domain.label).to_string())
+                            .selected(selected)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        my_gpui_kit::MyIcon::new(icon)
+                                            .size(px(crate::ui_metrics::icon::INLINE))
+                                            .color(if selected { p.accent } else { p.text_tertiary }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(language.text(&domain.label).to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if selected {
+                                                p.accent
+                                            } else {
+                                                p.text_tertiary
+                                            })
+                                            .child(count.to_string()),
+                                    ),
+                            )
                             .on_click(move |_, cx| {
                                 if let Some(entity) = domain_entity.upgrade() {
                                     entity.update(cx, |this, cx| {
@@ -1560,46 +1821,63 @@ impl Render for SettingsState {
                             }),
                     ),
             );
-            if domain.id == current_domain {
-                let page_entity = entity.clone();
-                let selected_page = selected_page.clone();
-                nav =
-                    nav.child(
-                        my_gpui_kit::div().pl_3().flex_col().gap_1().children(
-                            catalog
-                                .domain_pages(&domain.id)
-                                .into_iter()
-                                .map(move |page| {
-                                    let entity = page_entity.clone();
-                                    let selected_page = selected_page.clone();
-                                    let page_id = page.id.clone();
-                                    let label = language.text(&page.label).to_string();
-                                    div()
-                                        .id(format!("settings-page-{}", page.id))
-                                        .test_support()
-                                        .child(
-                                            my_gpui_kit::MyListRow::new(format!(
-                                                "settings-page-row-{}",
-                                                page.id
-                                            ))
-                                            .aria_label(label.clone())
-                                            .selected(page.id == selected_page)
-                                            .child(label)
-                                            .on_click(move |_, cx| {
-                                                if let Some(entity) = entity.upgrade() {
-                                                    entity.update(cx, |this, cx| {
-                                                        this.on_event(
-                                                            SettingsEvent::Page(page_id.clone()),
-                                                            cx,
-                                                        )
-                                                    });
-                                                }
-                                            }),
+        }
+        nav = nav.child(
+            div()
+                .px_2()
+                .pt_4()
+                .pb_1()
+                .text_xs()
+                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(p.text_tertiary)
+                .child("当前分区页面"),
+        );
+        let page_entity = entity.clone();
+        let selected_page = selected_page.clone();
+        for page in catalog.domain_pages(&current_domain) {
+            let entity = page_entity.clone();
+            let selected_page = selected_page.clone();
+            let page_id = page.id.clone();
+            let label = language.text(&page.label).to_string();
+            let selected = page.id == selected_page;
+            let icon = if page.icon.is_empty() {
+                "FolderOpened"
+            } else {
+                page.icon.as_str()
+            };
+            nav = nav.child(
+                div()
+                    .id(format!("settings-page-{}", page.id))
+                    .test_support()
+                    .child(
+                        my_gpui_kit::MyListRow::new(format!("settings-page-row-{}", page.id))
+                            .aria_label(label.clone())
+                            .selected(selected)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        my_gpui_kit::MyIcon::new(icon)
+                                            .size(px(crate::ui_metrics::icon::INLINE))
+                                            .color(if selected { p.accent } else { p.text_tertiary }),
+                                    )
+                                    .child(div().flex_1().child(label)),
+                            )
+                            .on_click(move |_, cx| {
+                                if let Some(entity) = entity.upgrade() {
+                                    entity.update(cx, |this, cx| {
+                                        this.on_event(
+                                            SettingsEvent::Page(page_id.clone()),
+                                            cx,
                                         )
-                                }),
-                        ),
-                    );
-            }
+                                    });
+                                }
+                            }),
+                    ),
+            );
         }
         let error = self.error.clone();
         let notice = self.notice.clone();
@@ -1610,18 +1888,30 @@ impl Render for SettingsState {
             .min_h_0()
             .p_6()
             .flex_col()
-            .gap_4()
-            .overflow_y_scrollbar();
+            .gap_4();
+        // 页面头（面包屑 + 标题）固定，只滚动正文区；供应商页正文不滚，由面板内部两栏各自滚动。
+        let mut body = my_gpui_kit::div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .gap_4();
         let title = settings_title(&query, &current_page, language);
-        content = content.child(
-            my_gpui_kit::div()
-                .text_xl()
-                .font_weight(my_gpui_kit::FontWeight::BOLD)
-                .child(title),
-        );
+        content = content
+            .child(
+                div()
+                    .id("settings-breadcrumb")
+                    .test_support()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(settings_breadcrumb(&query, &current_page, language)),
+            )
+            .child(
+                my_gpui_kit::MyPageHeader::new(title)
+                    .description(settings_description(&query, &current_page, language)),
+            );
         if !query.trim().is_empty() {
             let results = catalog.search(&query, language);
-            content = content.child(
+            body = body.child(
                 my_gpui_kit::div()
                     .text_xs()
                     .text_color(p.text_secondary)
@@ -1635,7 +1925,7 @@ impl Render for SettingsState {
                     .map(|page| language.text(&page.label).to_string())
                     .unwrap_or_default();
                 let label = language.text(&field.label).to_string();
-                content = content.child(
+                body = body.child(
                     div()
                         .id(format!("settings-result-{}", field.id))
                         .test_support()
@@ -1661,17 +1951,17 @@ impl Render for SettingsState {
             if let Some(view) =
                 super::general_view::render_page(self, &current_page, window, cx)
             {
-                content = content.child(view);
+                body = body.child(view);
             }
             if let Some(view) =
                 super::appearance_view::render_page(self, &current_page, window, cx)
             {
-                content = content.child(view);
+                body = body.child(view);
             }
             if let Some(view) =
                 super::extensions_view::render_page(self, &current_page, window, cx)
             {
-                content = content.child(view);
+                body = body.child(view);
             }
             if current_page == "model.context" {
                 let dirs = self.dirs.clone();
@@ -1685,10 +1975,10 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "model.context" {
-                content = content.child(render_field(
+                body = body.child(render_field(
                     self,
                     "model.context.memoryTools",
                     window,
@@ -1707,7 +1997,14 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                if panel.update(cx, |panel, _| panel.take_settings_changed()) {
+                    if let Ok(values) = store::load(&self.dirs) {
+                        self.values = values.clone();
+                        self.saved_values = values;
+                        self.reliability_draft = self.values.reliability.clone();
+                    }
+                }
+                body = body.child(panel);
             }
             if current_page == "model.providers" {
                 let dirs = self.dirs.clone();
@@ -1722,15 +2019,7 @@ impl Render for SettingsState {
                 if !rpc_results.is_empty() {
                     panel.update(cx, |panel, cx| panel.apply_rpc_results(rpc_results, cx));
                 }
-                content = content.child(panel);
-                let dirs = self.dirs.clone();
-                let quota = window.use_keyed_state("settings-quota", cx, |_, cx| {
-                    super::data_view::QuotaPanel::new(&dirs)
-                });
-                if !quota.read(cx).is_loaded() {
-                    quota.update(cx, |quota, cx| quota.refresh(cx));
-                }
-                content = content.child(quota);
+                body = body.child(panel);
             }
             if current_page == "model.compaction" {
                 let dirs = self.dirs.clone();
@@ -1740,7 +2029,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "workspace.projects" {
                 let dirs = self.dirs.clone();
@@ -1750,7 +2039,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "workspace.terminal" {
                 let dirs = self.dirs.clone();
@@ -1761,7 +2050,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "workspace.remoteDev" {
                 let panel = window.use_keyed_state("settings-remote-hosts", cx, |_, cx| {
@@ -1770,7 +2059,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "workspace.ompConfig" {
                 let dirs = self.dirs.clone();
@@ -1783,7 +2072,7 @@ impl Render for SettingsState {
                 } else {
                     panel.update(cx, |panel, cx| panel.set_workspace(&workspace, cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "workspace.remoteAccess" {
                 let dirs = self.dirs.clone();
@@ -1793,7 +2082,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "data.usage" {
                 let dirs = self.dirs.clone();
@@ -1803,7 +2092,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "data.recycle" {
                 let dirs = self.dirs.clone();
@@ -1814,14 +2103,14 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "data.configDir" {
                 let dirs = self.dirs.clone();
                 let panel = window.use_keyed_state("settings-config-dir", cx, |_, cx| {
                     super::data_view::ConfigDirPanel::new(&dirs)
                 });
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "data.appControl" {
                 let dirs = self.dirs.clone();
@@ -1831,7 +2120,7 @@ impl Render for SettingsState {
                 if !panel.read(cx).is_loaded() {
                     panel.update(cx, |panel, cx| panel.refresh(cx));
                 }
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "data.about" {
                 let dirs = self.dirs.clone();
@@ -1839,10 +2128,10 @@ impl Render for SettingsState {
                 let panel = window.use_keyed_state("settings-about", cx, |_, cx| {
                     super::data_view::AboutPanel::new(&dirs, status.clone())
                 });
-                content = content.child(panel);
+                body = body.child(panel);
             }
             if current_page == "general.network" {
-                content = content.child(
+                body = body.child(
                     div().flex().gap_2().child(
                         my_gpui_kit::MyButton::new("setting-proxy-save")
                             .label("保存代理设置")
@@ -1860,7 +2149,7 @@ impl Render for SettingsState {
                             }),
                     ),
                 );
-                content = content.child(
+                body = body.child(
                     div()
                         .id("setting-proxy-test-status")
                         .test_support()
@@ -1873,7 +2162,7 @@ impl Render for SettingsState {
                 );
             }
             if current_page == "model.reliability" {
-                content = content.child(
+                body = body.child(
                     my_gpui_kit::MyButton::new("save-reliability")
                         .label("保存可靠性设置")
                         .primary()
@@ -1915,17 +2204,22 @@ impl Render for SettingsState {
                         .first()
                         .map(|field| field.group_label.clone())
                         .unwrap_or_default();
-                    content = content.child(
+                    body = body.child(
                         my_gpui_kit::div()
                             .text_sm()
                             .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
                             .child(group),
                     );
                     for field in fields {
-                        content = content.child(render_field(self, &field.id, window, cx));
+                        body = body.child(render_field(self, &field.id, window, cx));
                     }
                 }
             }
+        }
+        if current_page == "model.providers" {
+            content = content.child(body);
+        } else {
+            content = content.child(body.overflow_y_scrollbar());
         }
         my_gpui_kit::div()
             .w_full()
@@ -2035,6 +2329,25 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn reload_from_disk_refreshes_inputs_and_projects_flag(cx: &mut my_gpui_kit::TestAppContext) {
+        let (_temp, dirs, status) = setup();
+        cx.update(|app| my_gpui_kit::init(app));
+        let entity = cx.update(|cx| cx.new(|_| SettingsState::new(dirs.clone(), status)));
+        cx.run_until_parked();
+        let mut values = store::load(&dirs).unwrap();
+        values.theme = "light".into();
+        store::save(&dirs, &values).unwrap();
+        store::set_only_desktop_sessions(&dirs, true).unwrap();
+        entity.update(cx, |state, cx| {
+            state.reload_from_disk(cx);
+            assert_eq!(state.values.theme, "light");
+            assert!(state.only_desktop_sessions);
+            assert!(state.refresh_reliability_inputs);
+            assert!(state.refresh_proxy_input);
+        });
+    }
+
+    #[my_gpui_kit::test]
     fn theme_change_is_applied_and_persisted(cx: &mut my_gpui_kit::TestAppContext) {
         let (_temp, dirs, status) = setup();
         cx.update(|app| my_gpui_kit::init(app));
@@ -2049,6 +2362,19 @@ mod tests {
             );
         });
         assert_eq!(store::load(&dirs).unwrap().theme, "light");
+    }
+
+    #[test]
+    fn settings_breadcrumb_and_description_explain_model_page() {
+        assert_eq!(
+            settings_breadcrumb("", "model.providers", Language::Zh),
+            "设置 / 模型与对话 / 提供商与模型"
+        );
+        assert_eq!(
+            settings_breadcrumb("代理", "model.providers", Language::Zh),
+            "设置 / 搜索结果"
+        );
+        assert!(settings_description("", "model.providers", Language::Zh).contains("供应商连接"));
     }
 
     #[test]
@@ -2176,7 +2502,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 57);
+        assert_eq!(count, 58);
     }
 
     #[my_gpui_kit::test]
@@ -2206,6 +2532,13 @@ mod tests {
                 SettingsEvent::SetString("appearance.theme.prose".into(), "serif".into()),
                 cx,
             );
+            state.on_event(
+                SettingsEvent::SetString(
+                    "appearance.layout.processDisplay".into(),
+                    "compact".into(),
+                ),
+                cx,
+            );
             assert_eq!(state.values.accent, "blue");
             assert_eq!(state.values.accent_hue, 210.0);
             assert!(state.values.autostart);
@@ -2215,6 +2548,7 @@ mod tests {
                 Some("Ctrl+K")
             );
             assert_eq!(state.values.prose_theme, "serif");
+            assert_eq!(state.values.process_display, "compact");
             assert!(state.error.is_none());
         });
         let loaded = store::load(&dirs).unwrap();
@@ -2222,6 +2556,7 @@ mod tests {
         assert!(loaded.autostart);
         assert_eq!(loaded.max_sessions, 4);
         assert_eq!(loaded.prose_theme, "serif");
+        assert_eq!(loaded.process_display, "compact");
     }
 
     #[my_gpui_kit::test]

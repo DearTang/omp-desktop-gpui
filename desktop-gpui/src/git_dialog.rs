@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::component::input::{InputEvent, InputState};
-use my_gpui_kit::services::{toast, FeedbackKind, ToastOptions};
 use my_gpui_kit::{
     div, px, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
     Subscription, WeakEntity, Window,
@@ -145,27 +144,13 @@ impl GitDialog {
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error.clone());
-        toast(
-            cx,
-            error,
-            ToastOptions {
-                kind: Some(FeedbackKind::Error),
-                ..Default::default()
-            },
-        );
+        my_gpui_kit::services::toast_error(cx, error);
     }
 
     fn success(&mut self, message: String, cx: &mut Context<Self>) {
         self.notice = Some(message.clone());
         self.error = None;
-        toast(
-            cx,
-            message,
-            ToastOptions {
-                kind: Some(FeedbackKind::Success),
-                ..Default::default()
-            },
-        );
+        my_gpui_kit::services::toast_success(cx, message);
         self.refresh(cx);
     }
 

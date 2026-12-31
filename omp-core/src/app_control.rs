@@ -1,8 +1,7 @@
 //! 应用控制接口设置、状态查询与审计日志（对应 Tauri `app_actions` 命令）。
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -114,6 +113,9 @@ pub fn state_status(dirs: &AppDirs) -> Result<AppStateStatus, String> {
     })
 }
 
+const AUDIT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const AUDIT_KEEP_LINES: usize = 1000;
+
 pub fn append_audit(dirs: &AppDirs, entry: AuditEntry) -> Result<(), String> {
     crate::app_state::require_writer(dirs)?;
     let _guard = lock(&CONTROL_LOCK);
@@ -122,20 +124,40 @@ pub fn append_audit(dirs: &AppDirs, entry: AuditEntry) -> Result<(), String> {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建应用审计目录失败：{error}"))?;
     }
-    let mut text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(format!("读取应用审计日志失败：{error}")),
-    };
+    // 追加写而不是整文件重写：控制作业轮询会频繁写审计，整文件读写是 O(n²)。
+    if std::fs::metadata(&path)
+        .map(|meta| meta.len() > AUDIT_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let kept: Vec<&str> = existing.lines().rev().take(AUDIT_KEEP_LINES).collect();
+            let mut text: String = kept.into_iter().rev().collect::<Vec<_>>().join("\n");
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            let _ = file_storage::atomic_write(&path, text.as_bytes());
+        }
+    }
     let line = serde_json::to_string(&entry)
         .map_err(|error| format!("序列化应用审计记录失败：{error}"))?;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("打开应用审计日志失败：{error}"))?;
+    // 上次写入中断或外部截断可能让文件尾缺换行：先补一个，否则新记录会拼在残行后一起解析失败。
+    if file.metadata().map(|meta| meta.len() > 0).unwrap_or(false) {
+        let mut last = [0u8; 1];
+        if file.seek(SeekFrom::End(-1)).is_ok()
+            && file.read_exact(&mut last).is_ok()
+            && last[0] != b'\n'
+        {
+            let _ = file.write_all(b"\n");
+        }
     }
-    text.push_str(&line);
-    text.push('\n');
-    file_storage::atomic_write(&path, text.as_bytes())
-        .map_err(|error| format!("保存应用审计记录失败：{error}"))
+    writeln!(file, "{line}").map_err(|error| format!("保存应用审计记录失败：{error}"))
 }
 
 pub fn audit_tail(dirs: &AppDirs, limit: usize) -> Result<Vec<AuditEntry>, String> {
@@ -167,150 +189,10 @@ pub fn audit_clear(dirs: &AppDirs) -> Result<(), String> {
     }
     Ok(())
 }
-/// 主窗 UI 请求（对应 Tauri `app-control-ui-request` 事件）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppControlUiRequest {
-    pub request_id: String,
-    pub kind: String,
-    #[serde(default)]
-    pub payload: Value,
-}
-
-/// 解析 UI 请求事件载荷；缺 requestId 或 kind 返回 None。
-pub fn parse_ui_request(payload: &Value) -> Option<AppControlUiRequest> {
-    let request_id = payload.get("requestId").and_then(Value::as_str)?.trim();
-    let kind = payload.get("kind").and_then(Value::as_str)?.trim();
-    if request_id.is_empty() || kind.is_empty() {
-        return None;
-    }
-    Some(AppControlUiRequest {
-        request_id: request_id.to_string(),
-        kind: kind.to_string(),
-        payload: payload.get("payload").cloned().unwrap_or(Value::Null),
-    })
-}
-
-/// 需要用户弹窗确认的种类；其余（`activeSessions` / `uiAction`）立即 resolve。
-pub fn is_dialog_kind(kind: &str) -> bool {
-    matches!(kind, "confirm" | "secret")
-}
-
-/// 过滤出仍然存活的会话 id（对应 `isSessionFileLive`）。
-pub fn live_session_ids(ids: &[String], is_live: impl Fn(&str) -> bool) -> Vec<String> {
-    ids.iter().filter(|id| is_live(id)).cloned().collect()
-}
-
-static UI_QUEUE: LazyLock<Mutex<VecDeque<AppControlUiRequest>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
-
-/// 入队 UI 请求；同 requestId 已存在时不重复入队（返回 false）。
-pub fn enqueue_ui_request(request: AppControlUiRequest) -> bool {
-    let mut queue = lock(&UI_QUEUE);
-    if queue.iter().any(|item| item.request_id == request.request_id) {
-        return false;
-    }
-    queue.push_back(request);
-    true
-}
-
-pub fn ui_queue_len() -> usize {
-    lock(&UI_QUEUE).len()
-}
-
-/// 当前队首（不改变队列）。
-pub fn ui_queue_front() -> Option<AppControlUiRequest> {
-    lock(&UI_QUEUE).front().cloned()
-}
-
-pub fn ui_queue_snapshot() -> Vec<AppControlUiRequest> {
-    lock(&UI_QUEUE).iter().cloned().collect()
-}
-
-pub fn has_ui_request(request_id: &str) -> bool {
-    lock(&UI_QUEUE)
-        .iter()
-        .any(|item| item.request_id == request_id)
-}
-
-/// 按 requestId 出队；不存在返回 None。
-pub fn dequeue_ui_request(request_id: &str) -> Option<AppControlUiRequest> {
-    let mut queue = lock(&UI_QUEUE);
-    let index = queue.iter().position(|item| item.request_id == request_id)?;
-    queue.remove(index)
-}
-
-/// resolve 失败时把请求放回队首（保持顺序，避免整轮挂死）。
-pub fn requeue_ui_request(request: AppControlUiRequest) {
-    let mut queue = lock(&UI_QUEUE);
-    if queue.iter().any(|item| item.request_id == request.request_id) {
-        return;
-    }
-    queue.push_front(request);
-}
-
-pub fn clear_ui_queue() {
-    lock(&UI_QUEUE).clear();
-}
-
-/// 应用控制扩展读取的设置环境变量（JSON `AppControlSettings`）。
-pub const APP_CONTROL_ENV_KEY: &str = "OMP_DESKTOP_APP_CONTROL";
-/// 应用控制扩展读取的会话工作目录环境变量。
-pub const APP_CONTROL_CWD_ENV_KEY: &str = "OMP_DESKTOP_APP_CONTROL_CWD";
-
-const EXTENSION_SOURCE: &str = include_str!("ompdesktop_app_control.js");
-
-static EXTENSION_SOURCE_LF: LazyLock<String> =
-    LazyLock::new(|| EXTENSION_SOURCE.replace("\r\n", "\n"));
-
-fn extension_source() -> &'static str {
-    &EXTENSION_SOURCE_LF
-}
-
-fn extension_file() -> &'static str {
-    "omp/app-control.js"
-}
-
-/// app_data/omp/app-control.js 的绝对路径。
-pub fn extension_path() -> Result<PathBuf, String> {
-    crate::host::try_host()
-        .map(|host| host.dirs().data_file(extension_file()))
-        .ok_or_else(|| "共享运行时宿主尚未初始化".to_string())
-}
-
-/// 把内嵌的应用控制扩展写到 app_data 下，返回绝对路径。
-pub fn ensure_extension() -> Result<PathBuf, String> {
-    let path = extension_path()?;
-    let dir = path
-        .parent()
-        .ok_or("应用控制扩展路径缺少父目录")?
-        .to_path_buf();
-    std::fs::create_dir_all(&dir).map_err(|err| format!("创建应用控制扩展目录失败：{err}"))?;
-    if std::fs::read_to_string(&path)
-        .map(|old| old == extension_source())
-        .unwrap_or(false)
-    {
-        return Ok(path);
-    }
-    file_storage::atomic_write(&path, extension_source().as_bytes())
-        .map_err(|err| format!("写入应用控制扩展失败：{err}"))?;
-    Ok(path)
-}
-
-/// 挂载应用控制扩展时传给 omp 进程的环境变量。
-pub fn attachment_env(settings: &AppControlSettings, cwd: &str) -> Vec<(String, String)> {
-    let payload = serde_json::to_string(settings).unwrap_or_else(|_| "{}".to_string());
-    vec![
-        (APP_CONTROL_ENV_KEY.to_string(), payload),
-        (APP_CONTROL_CWD_ENV_KEY.to_string(), cwd.to_string()),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
-    use serde_json::json;
 
     fn dirs(root: &std::path::Path) -> AppDirs {
         let home = root.join("home");
@@ -370,66 +252,42 @@ mod tests {
     }
 
     #[test]
-    fn ui_request_parse_and_queue_state_machine() {
-        clear_ui_queue();
-        assert!(parse_ui_request(&serde_json::json!({"kind": "confirm"})).is_none());
-        assert!(parse_ui_request(&serde_json::json!({"requestId": "r1"})).is_none());
-        let request = parse_ui_request(&serde_json::json!({
-            "requestId": "r1",
-            "kind": "confirm",
-            "payload": {"title": "确认操作"}
-        }))
-        .unwrap();
-        assert_eq!(request.request_id, "r1");
-        assert_eq!(request.kind, "confirm");
-        assert_eq!(request.payload["title"], "确认操作");
-        assert!(is_dialog_kind("confirm"));
-        assert!(is_dialog_kind("secret"));
-        assert!(!is_dialog_kind("uiAction"));
-        assert!(!is_dialog_kind("activeSessions"));
-
-        assert!(enqueue_ui_request(request.clone()));
-        assert!(!enqueue_ui_request(request.clone()));
-        assert!(enqueue_ui_request(AppControlUiRequest {
-            request_id: "r2".into(),
-            kind: "secret".into(),
-            payload: Value::Null,
-        }));
-        assert_eq!(ui_queue_len(), 2);
-        assert_eq!(ui_queue_front().unwrap().request_id, "r1");
-
-        // 失败回队：先出队再放回队首，不改变顺序
-        let taken = dequeue_ui_request("r2").unwrap();
-        assert_eq!(ui_queue_len(), 1);
-        requeue_ui_request(taken);
-        assert_eq!(ui_queue_front().unwrap().request_id, "r2");
-        assert!(dequeue_ui_request("missing").is_none());
-        assert!(has_ui_request("r1"));
-        clear_ui_queue();
-        assert_eq!(ui_queue_len(), 0);
-    }
-
-    #[test]
-    fn live_session_ids_filter_keeps_live_only() {
-        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let live = live_session_ids(&ids, |id| id != "b");
-        assert_eq!(live, vec!["a".to_string(), "c".to_string()]);
-    }
-
-    #[test]
-    fn extension_env_carries_settings_and_cwd() {
-        let settings = AppControlSettings {
-            enabled: true,
-            write_enabled: false,
-            admin_enabled: true,
+    fn append_audit_repairs_missing_trailing_newline() {
+        let temp = tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let first = AuditEntry {
+            ts: 1,
+            tab_id: "tab".into(),
+            action: "first".into(),
+            risk: "low".into(),
+            outcome: "ok".into(),
+            error: None,
+            args: None,
+            duration_ms: Some(1),
         };
-        let env = attachment_env(&settings, "D:/work");
-        assert_eq!(env.len(), 2);
-        assert_eq!(env[0].0, APP_CONTROL_ENV_KEY);
-        assert_eq!(env[1].0, APP_CONTROL_CWD_ENV_KEY);
-        assert_eq!(env[1].1, "D:/work");
-        let parsed: AppControlSettings = serde_json::from_str(&env[0].1).unwrap();
-        assert_eq!(parsed, settings);
+        let path = audit_path(&dirs);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 模拟写入中断留下的无换行尾行。
+        std::fs::write(&path, serde_json::to_string(&first).unwrap()).unwrap();
+        append_audit(
+            &dirs,
+            AuditEntry {
+                ts: 2,
+                tab_id: "tab".into(),
+                action: "second".into(),
+                risk: "low".into(),
+                outcome: "ok".into(),
+                error: None,
+                args: None,
+                duration_ms: Some(1),
+            },
+        )
+        .unwrap();
+        let tail = audit_tail(&dirs, 10).unwrap();
+        assert_eq!(
+            tail.iter().map(|entry| entry.action.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
     }
 
     #[test]

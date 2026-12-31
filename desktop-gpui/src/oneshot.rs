@@ -79,7 +79,9 @@ pub fn ask_cancellable_with(
             AgentStartOptions {
                 tab_id: tab_id.clone(),
                 cwd: cwd.to_owned(),
-                model: (!model.trim().is_empty()).then(|| model.to_owned()),
+                // "默认模型" 是界面占位文案（表示跟随 omp 默认），不能当 --model 传给 omp。
+                model: (!model.trim().is_empty() && model.trim() != "默认模型")
+                    .then(|| model.trim().to_owned()),
                 thinking: Some(thinking.to_owned()),
                 cli_flags: Some(cli_flags),
                 allowed_tools: Some(allowed_tools),

@@ -39,6 +39,10 @@
     "允许跨会话上下文",
     "Allow cross-session context"
   ],
+  "general.runtime.untrustedProject": [
+    "不受信任项目安全模式",
+    "Untrusted project mode"
+  ],
   "general.runtime.crossSessionMode": [
     "跨会话默认模式",
     "Default cross-session mode"
@@ -170,6 +174,10 @@
   "appearance.layout.usageTheme": [
     "用量显示样式",
     "Usage display style"
+  ],
+  "appearance.layout.processDisplay": [
+    "执行过程展示",
+    "Process display"
   ],
   "appearance.window.material": [
     "窗口材质",

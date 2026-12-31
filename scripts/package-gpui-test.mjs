@@ -9,6 +9,28 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const ROOT = resolve(dirname(SCRIPT_PATH), '..')
 const PACKAGE_PREFIX = 'OMP-Desktop-GPUI'
 
+/** 打包渠道：测试渠道用 -test 版本与独立数据目录，正式渠道保持版本号原样。 */
+export const GPUI_CHANNELS = {
+  test: {
+    suffix: '-test',
+    outputSubdir: 'gpui-test',
+    appId: 'com.argustang.ompdesktop.test',
+    productName: 'OMP Desktop Test',
+  },
+  release: {
+    suffix: '',
+    outputSubdir: 'gpui',
+    appId: 'com.argustang.ompdesktop',
+    productName: 'OMP Desktop',
+  },
+}
+
+export function channelSpec(channel) {
+  const spec = GPUI_CHANNELS[channel]
+  if (!spec) throw new Error(`未知打包渠道：${channel}`)
+  return spec
+}
+
 // 版本唯一来源：desktop-gpui/Cargo.toml（GPUI 独立项目，不再依赖 version-sync）
 async function readCargoVersion(root = ROOT) {
   const cargo = await readFile(join(root, 'desktop-gpui', 'Cargo.toml'), 'utf8')
@@ -18,15 +40,16 @@ async function readCargoVersion(root = ROOT) {
   return version
 }
 
-export function packagePaths(root, version) {
+export function packagePaths(root, version, channel = 'test') {
   if (!/^\d+\.\d+\.\d+$/.test(version)) {
-    throw new Error(`GPUI 测试包只接受 X.Y.Z 版本号，收到：${version}`)
+    throw new Error(`GPUI 打包只接受 X.Y.Z 版本号，收到：${version}`)
   }
-  const testVersion = `${version}-test`
-  const directoryName = `${PACKAGE_PREFIX}-${testVersion}`
-  const outputDir = join(root, 'artifacts', 'gpui-test')
+  const spec = channelSpec(channel)
+  const fullVersion = `${version}${spec.suffix}`
+  const directoryName = `${PACKAGE_PREFIX}-${fullVersion}`
+  const outputDir = join(root, 'artifacts', spec.outputSubdir)
   return {
-    version: testVersion,
+    version: fullVersion,
     directoryName,
     outputDir,
     stagingDir: join(outputDir, directoryName),
@@ -45,22 +68,41 @@ export async function sha256File(path) {
   return hash.digest('hex')
 }
 
-export async function writePackageMetadata(stagingDir, version) {
+export async function writePackageMetadata(stagingDir, version, channel = 'test') {
+  const spec = channelSpec(channel)
+  const isTest = channel === 'test'
+  const notes = isTest
+    ? [
+        'Windows x64 便携测试包，仅供真机验收，不是正式发布版。',
+        '',
+        '## 使用',
+        '',
+        '1. 将整个 ZIP 解压到同一个目录。',
+        '2. 确保本机已安装并登录 omp。',
+        '3. 双击 `desktop-gpui.exe` 启动。',
+        '',
+        `测试包使用 \`${spec.appId}\` 数据目录，`,
+        '不会读取或覆盖正式版 `com.argustang.ompdesktop` 的配置与会话。',
+        '',
+        '本包不包含 omp、不提供安装器、开始菜单项或自动更新。',
+      ]
+    : [
+        'Windows x64 便携版。',
+        '',
+        '## 使用',
+        '',
+        '1. 将整个 ZIP 解压到同一个目录。',
+        '2. 确保本机已安装并登录 omp。',
+        '3. 双击 `desktop-gpui.exe` 启动。',
+        '',
+        `使用正式版数据目录 \`${spec.appId}\`。`,
+        '',
+        '本包不包含 omp、不提供自动更新。',
+      ]
   await writeFile(join(stagingDir, 'README.md'), [
     `# OMP Desktop GPUI ${version}`,
     '',
-    'Windows x64 便携测试包，仅供真机验收，不是正式发布版。',
-    '',
-    '## 使用',
-    '',
-    '1. 将整个 ZIP 解压到同一个目录。',
-    '2. 确保本机已安装并登录 omp。',
-    '3. 双击 `desktop-gpui.exe` 启动。',
-    '',
-    '测试包使用 `com.argustang.ompdesktop.test` 数据目录，',
-    '不会读取或覆盖正式版 `com.argustang.ompdesktop` 的配置与会话。',
-    '',
-    '本包不包含 omp、不提供安装器、开始菜单项或自动更新。',
+    ...notes,
     '',
   ].join('\n'), 'utf8')
   const files = ['desktop-gpui.exe', 'README.md']
@@ -97,12 +139,21 @@ async function findExecutable(root) {
   return join(parsed.target_directory, 'release', 'desktop-gpui.exe')
 }
 
-export async function packageGpuiTest(root = ROOT) {
+export async function packageGpuiPortable(root = ROOT, channel = 'test') {
+  const spec = channelSpec(channel)
+  const tag = channel === 'test' ? 'gpui-test' : 'gpui-release'
   const version = await readCargoVersion(root)
-  const paths = packagePaths(root, version)
-  console.log(`[gpui-test] 目标版本：${paths.version}`)
+  const paths = packagePaths(root, version, channel)
+  console.log(`[${tag}] 目标版本：${paths.version}`)
   const executable = await findExecutable(root)
-  console.log(`[gpui-test] 构建隔离测试渠道：OMP_BUILD_CHANNEL=test`)
+  const env = { ...process.env }
+  if (channel === 'test') {
+    env.OMP_BUILD_CHANNEL = 'test'
+    console.log(`[${tag}] 构建隔离测试渠道：OMP_BUILD_CHANNEL=test`)
+  } else {
+    delete env.OMP_BUILD_CHANNEL
+    console.log(`[${tag}] 构建正式渠道（数据目录 ${spec.appId}）`)
+  }
   run('cargo', [
     'build',
     '--manifest-path', join(root, 'Cargo.toml'),
@@ -111,7 +162,7 @@ export async function packageGpuiTest(root = ROOT) {
     '--release',
     '--locked',
     '--offline',
-  ], { cwd: root, env: { ...process.env, OMP_BUILD_CHANNEL: 'test' } })
+  ], { cwd: root, env })
   await readFile(executable).catch((error) => {
     throw new Error(`构建后未找到 ${executable}：${error.message}`)
   })
@@ -121,7 +172,7 @@ export async function packageGpuiTest(root = ROOT) {
   await rm(paths.checksumPath, { force: true })
   await mkdir(paths.stagingDir, { recursive: true })
   await copyFile(executable, join(paths.stagingDir, 'desktop-gpui.exe'))
-  await writePackageMetadata(paths.stagingDir, paths.version)
+  await writePackageMetadata(paths.stagingDir, paths.version, channel)
   run('powershell', [
     '-NoProfile', '-ExecutionPolicy', 'Bypass',
     '-File', join(ROOT, 'scripts', 'package-gpui-archive.ps1'),
@@ -148,13 +199,13 @@ export async function packageGpuiTest(root = ROOT) {
   for (const entry of expected) {
     if (!entries.includes(entry)) throw new Error(`ZIP 缺少 ${entry}`)
   }
-  console.log(`[gpui-test] 产物：${paths.zipPath}`)
-  console.log(`[gpui-test] SHA256：${zipDigest}`)
+  console.log(`[${tag}] 产物：${paths.zipPath}`)
+  console.log(`[${tag}] SHA256：${zipDigest}`)
   return paths
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
-  packageGpuiTest().catch((error) => {
+  packageGpuiPortable().catch((error) => {
     console.error(`[gpui-test] ${error.message}`)
     process.exitCode = 1
   })

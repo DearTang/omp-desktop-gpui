@@ -89,6 +89,10 @@ pub struct PromptsPanel {
     notice: Option<String>,
     loaded: bool,
     transfer_request: Option<bool>,
+    sync_request: bool,
+    sync_error: Option<String>,
+    settings_changed: bool,
+    last_sync: Option<String>,
 }
 
 impl PromptsPanel {
@@ -121,6 +125,10 @@ impl PromptsPanel {
             notice: None,
             loaded: false,
             transfer_request: None,
+            sync_request: false,
+            sync_error: None,
+            settings_changed: false,
+            last_sync: None,
         }
     }
 
@@ -146,6 +154,7 @@ impl PromptsPanel {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.loaded = true;
+        self.last_sync = sync_time_label(&self.dirs);
         match prompt_data::load_prompts(&self.root) {
             Ok(state) => self.prompts = state,
             Err(error) => self.errors[0] = Some(error),
@@ -929,7 +938,11 @@ impl Render for PromptsPanel {
                 self.import_shared(window, cx);
             }
         }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        if self.sync_request {
+            self.sync_request = false;
+            self.sync_webview(cx);
+        }
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let tabs =
             my_gpui_kit::MyTabs::new("prompt-settings-tabs", ["提示词", "人格", "记忆与护栏"])
@@ -990,8 +1003,35 @@ impl Render for PromptsPanel {
                                     }
                                 }
                             }),
-                    ),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("prompts-sync-webview")
+                            .label("从 omp desktop 同步")
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, _| panel.request_sync());
+                                    }
+                                }
+                            }),
+                    )
+                    .when_some(self.last_sync.clone(), |row, label| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(format!("上次同步：{label}")),
+                        )
+                    }),
             )
+            .when_some(self.sync_error.clone(), |view, error| {
+                view.child(
+                    my_gpui_kit::MyAlert::new("prompts-sync-error", error)
+                        .title("同步失败")
+                        .tone(my_gpui_kit::MyTone::Danger),
+                )
+            })
             .child(tabs)
             .child(body)
             .when_some(self.notice.clone(), |view, notice| {
@@ -1008,6 +1048,17 @@ impl Render for PromptsPanel {
     }
 }
 
+fn sync_time_label(dirs: &AppDirs) -> Option<String> {
+    let status = omp_core::desktop_transfer::load_sync_status(dirs);
+    let ms = status.get("lastSyncAt").and_then(Value::as_i64)?;
+    let time = chrono::DateTime::from_timestamp_millis(ms)?;
+    Some(
+        time.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+    )
+}
+
 impl PromptsPanel {
     pub fn request_import(&mut self) {
         self.transfer_request = Some(false);
@@ -1015,6 +1066,64 @@ impl PromptsPanel {
 
     pub fn request_export(&mut self) {
         self.transfer_request = Some(true);
+    }
+
+    pub fn request_sync(&mut self) {
+        self.sync_request = true;
+    }
+
+    /// 设置项同步后置位，由设置页宿主读取并刷新内存中的已保存值。
+    pub fn take_settings_changed(&mut self) -> bool {
+        std::mem::take(&mut self.settings_changed)
+    }
+
+    pub fn sync_webview(&mut self, cx: &mut Context<Self>) {
+        self.sync_error = None;
+        let result = omp_core::desktop_transfer::sync_from_webview(&self.dirs);
+        let settings = match crate::settings::store::sync_settings_from_webview(&self.dirs) {
+            Ok(fields) => fields,
+            Err(error) => {
+                self.sync_error = Some(format!("设置项同步失败：{error}"));
+                Vec::new()
+            }
+        };
+        match result {
+            Ok(report) => {
+                let details = report.get("details").cloned().unwrap_or(Value::Null);
+                let count = |key: &str| details.get(key).and_then(Value::as_u64).unwrap_or(0);
+                let mut parts = Vec::new();
+                for (key, label) in [
+                    ("prompts", "提示词"),
+                    ("personas", "人格"),
+                    ("memories", "记忆"),
+                    ("welcomeDrafts", "欢迎草稿"),
+                    ("worktreeOwners", "worktree 归属"),
+                ] {
+                    let value = count(key);
+                    if value > 0 {
+                        parts.push(format!("{label} {value}"));
+                    }
+                }
+                if !settings.is_empty() {
+                    parts.push(format!("设置项 {}", settings.len()));
+                }
+                self.notice = Some(if parts.is_empty() {
+                    "已从 omp desktop 同步：没有需要导入的新数据".into()
+                } else {
+                    format!("已从 omp desktop 同步：{}", parts.join("、"))
+                });
+                if !settings.is_empty() {
+                    self.settings_changed = true;
+                }
+                self.errors = [None, None, None];
+                self.reload(cx);
+            }
+            Err(error) => {
+                self.notice = None;
+                self.sync_error = Some(format!("从 omp desktop 同步失败：{error}"));
+                cx.notify();
+            }
+        }
     }
 
     pub fn import_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1096,7 +1205,7 @@ impl PromptsPanel {
     }
 
     fn render_prompts(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let candidates = self.prompt_candidates();
         let scope_options = self.scope_options();
@@ -1456,7 +1565,7 @@ impl PromptsPanel {
     }
 
     fn render_personas(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let values = self
             .personas
@@ -1650,7 +1759,7 @@ impl PromptsPanel {
     }
 
     fn render_memories(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let kind = self.memory_kind;
         let tabs = my_gpui_kit::MyTabs::new("memory-tabs", ["项目记忆", "路径护栏"])

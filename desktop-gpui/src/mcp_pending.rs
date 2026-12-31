@@ -14,23 +14,19 @@ pub fn live_mcp_reload_supported(current: Option<&str>, min: Option<&str>) -> bo
     let (Some(current), Some(min)) = (current, min) else {
         return false;
     };
-    let (Some(current), Some(min)) = (version_tuple(current), version_tuple(min)) else {
+    let (Some(current), Some(min)) = (
+        omp_core::omp_env::version_tuple(current),
+        omp_core::omp_env::version_tuple(min),
+    ) else {
         return false;
     };
     current >= min
 }
 
-fn version_tuple(version: &str) -> Option<(u64, u64, u64)> {
-    let cleaned = version.trim().trim_start_matches('v');
-    let mut parts = cleaned.split('.');
-    let major = parts.next()?.split(|ch: char| !ch.is_ascii_digit()).next()?.parse().ok()?;
-    let minor = parts.next()?.split(|ch: char| !ch.is_ascii_digit()).next()?.parse().ok()?;
-    let patch = parts
-        .next()
-        .and_then(|value| value.split(|ch: char| !ch.is_ascii_digit()).next())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+/// 按内嵌门槛（`omp-recommended.json` 的 `liveMcpReloadMinVersion`）判定本机 omp 是否支持热重载。
+pub fn hot_reload_supported(omp_version: &str) -> bool {
+    let min = omp_core::omp_env::live_mcp_reload_min_version();
+    live_mcp_reload_supported(Some(omp_version), min.as_deref())
 }
 
 /// 待应用表：taskId 集合（只需知道「这个会话有未应用改动」，最终状态以覆盖表为准）。
@@ -91,6 +87,15 @@ impl PendingMcpApply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 内嵌门槛下_19_9_0_及以上才支持热重载() {
+        assert!(hot_reload_supported("omp/19.9.0"));
+        assert!(hot_reload_supported("omp/19.9.0-beta.1"));
+        assert!(hot_reload_supported("19.10.0"));
+        assert!(!hot_reload_supported("omp/19.8.16"));
+        assert!(!hot_reload_supported("test"));
+    }
 
     #[test]
     fn 热重载门槛在键缺席或版本不足时为假() {

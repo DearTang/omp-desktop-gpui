@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::component::input::{InputEvent, InputState};
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, AnyElement, AppContext, Context, DialogSize, Entity,
@@ -19,6 +19,7 @@ use my_gpui_kit::{
 use serde_json::{json, Value};
 
 use crate::session_actor::Command;
+use crate::task_hud::{AgentEntry, AgentState};
 use crate::workbench::{UiEvent, Workbench};
 
 /// 快照最多保留的条目数（与 Vue 侧 `MAX_SUBAGENT_VIEWS` 一致）。
@@ -470,6 +471,83 @@ pub fn apply_subagent_frame(list: &mut Vec<SubagentView>, frame: &Value) -> bool
     true
 }
 
+/// HUD 状态 → 详情状态。
+fn hud_status(state: AgentState) -> SubagentStatus {
+    match state {
+        AgentState::Running | AgentState::Queued => SubagentStatus::Running,
+        AgentState::Done => SubagentStatus::Completed,
+        AgentState::Failed => SubagentStatus::Failed,
+        AgentState::Cancelled | AgentState::Interrupted => SubagentStatus::Aborted,
+        AgentState::Unknown => SubagentStatus::Unknown,
+    }
+}
+
+/// 把 HUD 累积的条目并入详情清单：只补缺省字段，不覆盖帧/快照带来的进度与状态。
+fn merge_hud_agents(list: &mut Vec<SubagentView>, hud: &[AgentEntry]) -> bool {
+    let mut changed = false;
+    for agent in hud {
+        let status = hud_status(agent.state);
+        match list.iter_mut().find(|view| view.id == agent.id) {
+            Some(view) => {
+                if view.session_file.is_none() && agent.session_file.is_some() {
+                    view.session_file = agent.session_file.clone();
+                    changed = true;
+                }
+                if view.task.is_none() && agent.task.is_some() {
+                    view.task = agent.task.clone();
+                    changed = true;
+                }
+                if view.description.is_none() && !agent.summary.is_empty() {
+                    view.description = Some(agent.summary.clone());
+                    changed = true;
+                }
+                if (view.agent.is_empty() || view.agent == "task") && !agent.name.is_empty() {
+                    view.agent = agent.name.clone();
+                    changed = true;
+                }
+                let hud_terminal = matches!(
+                    status,
+                    SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Aborted
+                );
+                let view_terminal = matches!(
+                    view.status,
+                    SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Aborted
+                );
+                if status != SubagentStatus::Unknown
+                    && (view.status == SubagentStatus::Unknown
+                        || (hud_terminal && !view_terminal))
+                {
+                    view.status = status;
+                    changed = true;
+                }
+            }
+            None => {
+                if list.len() >= MAX_VIEWS {
+                    // 只跳过新增，已有条目仍要补齐缺省字段。
+                    continue;
+                }
+                list.push(SubagentView {
+                    id: agent.id.clone(),
+                    agent: if agent.name.is_empty() {
+                        "task".to_string()
+                    } else {
+                        agent.name.clone()
+                    },
+                    description: (!agent.summary.is_empty()).then(|| agent.summary.clone()),
+                    status,
+                    task: agent.task.clone(),
+                    session_file: agent.session_file.clone(),
+                    detached: Some(agent.background),
+                    last_update: agent.started_at.unwrap_or_else(now_ms),
+                    ..Default::default()
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /* ---------- 转录页 ---------- */
 
 fn tool_id_of(item: &Value) -> String {
@@ -688,6 +766,8 @@ pub struct AgentCore {
     generation: u64,
     seq: u64,
     snapshot_seq: u64,
+    /// 已响应过的任务 HUD 选中项：变化时切到对应子智能体并拉转录。
+    last_focus: Option<String>,
 }
 
 impl AgentCore {
@@ -708,6 +788,7 @@ impl AgentCore {
             generation: 0,
             seq: 0,
             snapshot_seq: 0,
+            last_focus: None,
         }
     }
 
@@ -728,6 +809,7 @@ impl AgentCore {
             self.session = session;
             self.subagents.clear();
             self.selected = None;
+            self.last_focus = None;
             self.reset_transcript();
             changed = true;
         }
@@ -738,17 +820,39 @@ impl AgentCore {
         if !enabled || self.session.is_none() {
             return changed;
         }
+        // 面板可能晚于子智能体运行才创建：先并入 HUD 已累积的当前会话条目。
+        let hud_agents = self.hud_agents(cx);
+        changed |= merge_hud_agents(&mut self.subagents, &hud_agents);
         if self.snapshot_seq == 0 || changed && self.subagents.is_empty() {
             self.request_snapshot(cx);
+        }
+        // 任务 HUD 点击条目：聚焦对应子智能体并拉转录。
+        let focused = self.workbench.read(cx).focused_hud_agent.clone();
+        if focused != self.last_focus {
+            self.last_focus = focused;
+            if let Some(id) = self.last_focus.clone() {
+                changed |= self.select(id, cx);
+            }
         }
         if self.selected.is_none() {
             // 进入标签先选第一条，否则右侧永远是空转录。
             if let Some(first) = self.subagents.first() {
-                self.select(first.id.clone(), cx);
-                changed = true;
+                let id = first.id.clone();
+                changed |= self.select(id, cx);
             }
         }
         changed
+    }
+
+    fn hud_agents<T: 'static>(&self, cx: &mut Context<T>) -> Vec<AgentEntry> {
+        let (hud, session) = {
+            let wb = self.workbench.read(cx);
+            (wb.task_hud.clone(), self.session.clone())
+        };
+        let (Some(hud), Some(session)) = (hud, session) else {
+            return Vec::new();
+        };
+        hud.read(cx).agents_for(&session).to_vec()
     }
 
     fn reset_transcript(&mut self) {
@@ -777,7 +881,7 @@ impl AgentCore {
         self.send(
             "get_subagents",
             json!({}),
-            format!("{}/snapshot", self.prefix),
+            format!("{}/snapshot/{}", self.prefix, self.snapshot_seq),
             self.workbench.read(&*cx),
         );
     }
@@ -804,13 +908,14 @@ impl AgentCore {
         );
     }
 
-    pub fn select<T: 'static>(&mut self, id: String, cx: &mut Context<T>) {
+    pub fn select<T: 'static>(&mut self, id: String, cx: &mut Context<T>) -> bool {
         if self.selected.as_deref() == Some(id.as_str()) {
-            return;
+            return false;
         }
         self.selected = Some(id);
         self.reset_transcript();
         self.pull(cx);
+        true
     }
 
     pub fn cancel<T: 'static>(&mut self, cx: &mut Context<T>) {
@@ -855,10 +960,21 @@ impl AgentCore {
         else {
             return false;
         };
-        if kind == "snapshot" {
+        if kind == "snapshot" || kind.starts_with("snapshot/") {
+            if let Some(seq) = kind
+                .strip_prefix("snapshot/")
+                .and_then(|rest| rest.parse::<u64>().ok())
+            {
+                // 切换会话后迟到的旧快照不能混进新会话列表。
+                if seq != self.snapshot_seq {
+                    return true;
+                }
+            }
             match result {
                 Ok(payload) => {
                     merge_snapshot(&mut self.subagents, &payload["subagents"]);
+                    let hud_agents = self.hud_agents(cx);
+                    merge_hud_agents(&mut self.subagents, &hud_agents);
                     let stale = self.selected.clone().is_some_and(|selected| {
                         !self.subagents.iter().any(|view| view.id == selected)
                     });
@@ -1026,7 +1142,7 @@ fn status_dot(
     status: SubagentStatus,
     cx: &impl std::ops::Deref<Target = my_gpui_kit::App>,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let color = match status {
         SubagentStatus::Running => p.accent,
         SubagentStatus::Completed => p.success,
@@ -1050,7 +1166,7 @@ pub fn render_subagent_list<H: AgentPanelHost>(
     weak: &WeakEntity<H>,
     cx: &Context<H>,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let now = now_ms();
     if core.subagents.is_empty() {
         return div()
@@ -1087,7 +1203,15 @@ pub fn render_subagent_list<H: AgentPanelHost>(
                 let weak = weak.clone();
                 move |_, _, cx| {
                     if let Some(entity) = weak.upgrade() {
-                        entity.update(cx, |this, cx| this.core().select(id.clone(), cx));
+                        entity.update(cx, |this, cx| {
+                            let workbench = this.core().workbench.clone();
+                            this.core().select(id.clone(), cx);
+                            // 回写 HUD 高亮，任务面板与详情列表保持同一选中项。
+                            workbench.update(cx, |wb, cx| {
+                                wb.focused_hud_agent = Some(id.clone());
+                                cx.notify();
+                            });
+                        });
                     }
                 }
             })
@@ -1132,17 +1256,17 @@ pub fn render_subagent_list<H: AgentPanelHost>(
 }
 
 fn render_tool(tool: &SubagentTool, cx: &Context<impl Sized>) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let color = if tool.is_error {
         p.danger
     } else {
         p.text_secondary
     };
     let args = flatten(&tool.args);
-    div()
+    let mut card = div()
         .flex()
-        .items_center()
-        .gap_2()
+        .flex_col()
+        .gap_1()
         .px_2()
         .py_1()
         .rounded(px(6.0))
@@ -1150,22 +1274,40 @@ fn render_tool(tool: &SubagentTool, cx: &Context<impl Sized>) -> AnyElement {
         .text_xs()
         .text_color(color)
         .child(
-            MyIcon::new(if tool.is_error {
-                "CircleClose"
-            } else {
-                "Tools"
-            })
-            .size(px(crate::ui_metrics::icon::TINY)),
-        )
-        .child(div().flex_shrink_0().child(tool.name.clone()))
-        .child(
             div()
-                .min_w_0()
-                .truncate()
-                .text_color(p.text_tertiary)
-                .child(clip(&args, 120)),
-        )
-        .into_any_element()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    MyIcon::new(if tool.is_error {
+                        "CircleClose"
+                    } else {
+                        "Tools"
+                    })
+                    .size(px(crate::ui_metrics::icon::TINY)),
+                )
+                .child(div().flex_shrink_0().child(tool.name.clone()))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.text_tertiary)
+                        .child(clip(&args, 120)),
+                ),
+        );
+    let output = tool.output.trim();
+    if !output.is_empty() {
+        card = card.child(
+            div()
+                .text_color(if tool.is_error {
+                    p.danger
+                } else {
+                    p.text_tertiary
+                })
+                .child(clip(output, 400)),
+        );
+    }
+    card.into_any_element()
 }
 
 /// 右侧转录：消息流 + 运行中条目的取消/插话入口。
@@ -1175,7 +1317,7 @@ pub fn render_transcript<H: AgentSteerInput>(
     steer_input: Option<&Entity<InputState>>,
     cx: &Context<H>,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let prefix = core.prefix;
     let Some(view) = core.selected_view().cloned() else {
         return div()
@@ -1290,6 +1432,32 @@ pub fn render_transcript<H: AgentSteerInput>(
     }
 
     let mut body = div().flex().flex_col().gap_2().p_2();
+    let prompt = view
+        .task
+        .as_deref()
+        .or(view.assignment.as_deref())
+        .or(view.description.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if let Some(prompt) = prompt {
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .bg(p.bg_elevated)
+                .child(div().text_xs().text_color(p.text_tertiary).child("任务"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child(prompt.to_string()),
+                ),
+        );
+    }
     if let Some(activity) = view.activity() {
         body = body.child(
             div()
@@ -1311,16 +1479,33 @@ pub fn render_transcript<H: AgentSteerInput>(
         body = body.child(div().text_xs().text_color(p.danger).child(error));
     }
     if core.messages.is_empty() {
-        body = body.child(
-            div()
-                .text_xs()
-                .text_color(p.text_tertiary)
-                .child(if core.loading {
-                    "正在拉取转录…"
-                } else {
-                    "该子智能体还没有可读的转录"
-                }),
-        );
+        let tail = view.tail_output();
+        if !tail.trim().is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(if core.loading { "正在拉取转录…" } else { "输出" }),
+                    )
+                    .child(div().text_xs().text_color(p.text_secondary).child(tail)),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(if core.loading {
+                        "正在拉取转录…"
+                    } else {
+                        "该子智能体还没有可读的转录"
+                    }),
+            );
+        }
     }
     for message in &core.messages {
         body = body.child(match message.role {
@@ -1451,7 +1636,10 @@ impl AgentDetail {
                     cx.notify();
                 }
             }
-            UiEvent::Frame { frame, .. } => {
+            UiEvent::Frame { frame, task_id, .. } => {
+                if self.core.session.as_deref() != Some(task_id.as_str()) {
+                    return;
+                }
                 let frame = frame.clone();
                 if apply_subagent_frame(&mut self.core.subagents, &frame) {
                     cx.notify();
@@ -1476,7 +1664,7 @@ impl AgentSteerInput for AgentDetail {
 
 impl Render for AgentDetail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let steer = window.use_keyed_state("agent-detail-steer", cx, |window, cx| {
             InputState::new(window, cx)
         });
@@ -1585,7 +1773,10 @@ impl AgentConsole {
                     cx.notify();
                 }
             }
-            UiEvent::Frame { frame, .. } => {
+            UiEvent::Frame { frame, task_id, .. } => {
+                if self.core.session.as_deref() != Some(task_id.as_str()) {
+                    return;
+                }
                 let frame = frame.clone();
                 if apply_subagent_frame(&mut self.core.subagents, &frame) {
                     cx.notify();
@@ -1617,7 +1808,7 @@ impl AgentSteerInput for AgentConsole {
 
 impl Render for AgentConsole {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let open = self.core.workbench.read(cx).agent_console_open;
         if !open {
             return MyDialog::new("agent-console-dialog", "子智能体")
@@ -1806,6 +1997,54 @@ mod tests {
         );
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, MessageRole::User);
+    }
+
+    #[test]
+    fn hud_agents_fill_missing_fields_and_seed_finished_entries() {
+        let mut list = vec![SubagentView {
+            id: "a".into(),
+            index: 0,
+            agent: "scout".into(),
+            status: SubagentStatus::Running,
+            ..Default::default()
+        }];
+        let hud = vec![
+            AgentEntry {
+                id: "a".into(),
+                name: "scout".into(),
+                state: AgentState::Running,
+                summary: "扫描布局".into(),
+                from_snapshot: false,
+                background: true,
+                started_at: Some(1_000),
+                duration_ms: None,
+                task: Some("完整任务说明".into()),
+                session_file: Some("s.jsonl".into()),
+            },
+            AgentEntry {
+                id: "b".into(),
+                name: "reviewer".into(),
+                state: AgentState::Done,
+                summary: "复核改动".into(),
+                from_snapshot: false,
+                background: false,
+                started_at: Some(2_000),
+                duration_ms: Some(3_000),
+                task: Some("复核全部改动".into()),
+                session_file: Some("t.jsonl".into()),
+            },
+        ];
+        assert!(merge_hud_agents(&mut list, &hud));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].task.as_deref(), Some("完整任务说明"));
+        assert_eq!(list[0].session_file.as_deref(), Some("s.jsonl"));
+        assert_eq!(list[0].description.as_deref(), Some("扫描布局"));
+        assert_eq!(list[0].status, SubagentStatus::Running);
+        assert_eq!(list[1].status, SubagentStatus::Completed);
+        assert_eq!(list[1].task.as_deref(), Some("复核全部改动"));
+        assert_eq!(list[1].session_file.as_deref(), Some("t.jsonl"));
+        // 二次合并无变化，不触发无意义重绘。
+        assert!(!merge_hud_agents(&mut list, &hud));
     }
 
     #[test]

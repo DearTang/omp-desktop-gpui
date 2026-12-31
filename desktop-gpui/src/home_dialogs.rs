@@ -12,7 +12,7 @@ use my_gpui_kit::component::input::InputState;
 use my_gpui_kit::prelude::FluentBuilder as _;
 use my_gpui_kit::{
     div, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement as _, Styled, Window,
+    ScrollableElement as _, StatefulInteractiveElement as _, Styled, Window,
 };
 use my_gpui_kit::{
     MyAlert, MyButton, MyCheckbox, MyDialog, MyInput, MyProgress, MyTag, MyTone, MyToggle,
@@ -21,7 +21,7 @@ use omp_core::app_update::AppRelease;
 use omp_core::catalog::SessionMeta;
 use omp_core::host::AppDirs;
 use omp_core::remote_host::{RemoteDirEntry, RemoteHost};
-use omp_core::session_run_state::{RunPhase, RunStateStore};
+use omp_core::session_run_state::RunStateStore;
 
 use crate::app::{InstallState, StatusSnapshot};
 use crate::workbench::Workbench;
@@ -65,15 +65,20 @@ fn recent_item(session: &SessionMeta) -> AbnormalItem {
     }
 }
 
-/// 普通最近会话段：排除已有异常条目，按最后活跃时间倒序补足 `limit` 个。
+/// 普通最近会话段：排除已有异常条目与归档会话，按最后活跃时间倒序补足 `limit` 个。
 pub fn recent_session_items(
     sessions: &[SessionMeta],
     exclude: &HashSet<String>,
+    archived: &HashSet<String>,
     limit: usize,
 ) -> Vec<AbnormalItem> {
     let mut recent: Vec<(u64, AbnormalItem)> = sessions
         .iter()
-        .filter(|session| !session.id.trim().is_empty() && !exclude.contains(&session.id))
+        .filter(|session| {
+            !session.id.trim().is_empty()
+                && !exclude.contains(&session.id)
+                && !archived.contains(&session.id)
+        })
         .map(|session| (session.modified.max(0.0) as u64, recent_item(session)))
         .collect();
     recent.sort_by(|left, right| right.0.cmp(&left.0));
@@ -85,33 +90,41 @@ pub fn recent_session_items(
 pub fn session_pick_items(
     dirs: &AppDirs,
     sessions: &[SessionMeta],
+    archived: &HashSet<String>,
     abnormal_limits: usize,
     recent_limit: usize,
+    now: i64,
 ) -> Vec<AbnormalItem> {
-    let mut items = abnormal_items(dirs, sessions, abnormal_limits);
+    let mut items = abnormal_items(dirs, sessions, archived, abnormal_limits, now);
     let exclude: HashSet<String> = items.iter().map(|item| item.id.clone()).collect();
-    items.extend(recent_session_items(sessions, &exclude, recent_limit));
+    items.extend(recent_session_items(
+        sessions,
+        &exclude,
+        archived,
+        recent_limit,
+    ));
     items
 }
 
-/// 从运行状态存储里挑出上次异常结束（失败/崩溃且未确认）的会话，按最近活跃排序。
+/// 从运行状态存储里挑出上次异常结束（失败/崩溃、未确认、24h 内）且未归档的会话，按最近活跃排序。
 pub fn abnormal_items(
     dirs: &AppDirs,
     sessions: &[SessionMeta],
+    archived: &HashSet<String>,
     limit: usize,
+    now: i64,
 ) -> Vec<AbnormalItem> {
     let Ok(store) = RunStateStore::load(dirs) else {
         return Vec::new();
     };
     let mut items: Vec<(u64, AbnormalItem)> = sessions
         .iter()
+        .filter(|session| !archived.contains(&session.id))
         .filter_map(|session| {
-            let record = store.records.get(&session.id)?;
-            let abnormal = matches!(record.phase, RunPhase::Failed | RunPhase::Crashed)
-                && record.seen_at.is_none_or(|seen| record.updated_at > seen);
-            if !abnormal {
+            if !store.is_abnormal(&session.id, now) {
                 return None;
             }
+            let record = store.records.get(&session.id)?;
             let project = session
                 .cwd
                 .rsplit(['/', '\\'])
@@ -142,13 +155,17 @@ pub fn abnormal_items(
     items.into_iter().map(|(_, item)| item).collect()
 }
 
-/// 启动提示默认勾选：有异常项全选；否则（手动打开场景）选最新一条。
+/// 启动提示默认勾选：有异常项全选异常；否则选第一条（对齐 Tauri）。
 pub fn default_selection(items: &[AbnormalItem]) -> HashSet<String> {
-    items
+    let abnormal: HashSet<String> = items
         .iter()
         .filter(|item| item.abnormal)
         .map(|item| item.id.clone())
-        .collect()
+        .collect();
+    if !abnormal.is_empty() {
+        return abnormal;
+    }
+    items.first().map(|item| item.id.clone()).into_iter().collect()
 }
 
 pub fn open_external(url: &str) {
@@ -163,17 +180,6 @@ pub fn open_external(url: &str) {
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
-/// 在事件回调里同步等待后台线程结果（仅用于毫秒级本地 IO 与短 RPC 命令）。
-pub(crate) fn run_blocking<T: Send + 'static>(task: impl FnOnce() -> T + Send + 'static) -> T {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(task());
-    });
-    receiver
-        .recv()
-        .unwrap_or_else(|_| panic!("后台任务未返回结果"))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum UpdateState {
     Idle,
@@ -186,7 +192,7 @@ enum UpdateState {
 pub const TELEMETRY_DISCLOSURE: &[(&str, &str)] = &[
     (
         "采集范围",
-        "仅采集应用版本、构建号、安装渠道、操作系统、架构、随机安装 ID，以及启动、心跳、更新结果、页面浏览、会话退出分类、RPC 传输状态和遥测健康指标；诊断字段使用封闭枚举、分桶与匿名聚类指纹。",
+        "仅采集应用版本、构建号、安装渠道、操作系统、架构、随机安装 ID，以及启动、心跳、更新结果、会话退出分类、RPC 传输状态和遥测健康指标；诊断字段使用封闭枚举、分桶与匿名聚类指纹，不上报页面路径或任何原始错误文本。",
     ),
     (
         "安装 ID",
@@ -210,7 +216,7 @@ pub const TELEMETRY_DISCLOSURE: &[(&str, &str)] = &[
     ),
     (
         "当前构建",
-        "当前构建未配置接收端，不会发送数据。",
+        "仅当本构建配置了接收端且你同意后才会发送；未配置接收端时只在本机记录同意状态，不发送数据。",
     ),
 ];
 
@@ -603,6 +609,8 @@ pub struct HomeDialogs {
     ignored_app_version: Option<String>,
 
     abnormal_open: bool,
+    /// 遥测同意弹窗未关闭时暂挂的启动选择器。
+    picker_pending: bool,
     abnormal: Vec<AbnormalItem>,
     abnormal_selected: HashSet<String>,
 
@@ -641,13 +649,29 @@ impl HomeDialogs {
     ) -> Self {
         let dirs = workbench.read(cx).dirs.clone();
         let telemetry = omp_core::telemetry::consent_status(&dirs);
+        let archived: HashSet<String> = omp_core::sidebar_state::ProjectsState::load(&dirs)
+            .map(|state| {
+                state
+                    .archived_sessions
+                    .into_iter()
+                    .map(|session| session.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let startup_picker = crate::settings::store::load(&dirs)
+            .map(|settings| settings.startup_picker)
+            .unwrap_or(true);
         let abnormal = session_pick_items(
             &dirs,
             &workbench.read(cx).sessions,
+            &archived,
             20,
             RECENT_SESSION_PICK_LIMIT,
+            crate::workbench::now_ms(),
         );
         let abnormal_selected = default_selection(&abnormal);
+        let show_picker = startup_picker && !abnormal.is_empty();
+        let telemetry_open = telemetry.consent_required;
         let remote_hosts = omp_core::remote_host::load()
             .map(|file| file.hosts)
             .unwrap_or_default();
@@ -689,15 +713,16 @@ impl HomeDialogs {
             omp_update_notice: None,
             omp_auto_update,
             omp_auto_update_error,
-            telemetry_open: telemetry.consent_required,
+            telemetry_open,
             telemetry_error: None,
             app_update: None,
             app_update_phase: AppUpdatePhase::Idle,
             app_update_error: None,
             app_update_dismissed: false,
             ignored_app_version,
-            // 启动时只有「异常结束」的会话才自动弹窗；普通最近会话仅在手动打开时列出。
-            abnormal_open: abnormal.iter().any(|item| item.abnormal),
+            // 遥测同意弹窗优先：它关掉之后才弹启动选择器。
+            abnormal_open: show_picker && !telemetry_open,
+            picker_pending: show_picker && telemetry_open,
             abnormal,
             abnormal_selected,
             perf_open: false,
@@ -734,6 +759,21 @@ impl HomeDialogs {
                     omp_core::app_update::latest_release(&dirs, current)
                 })
                 .await;
+            match &result {
+                Ok(_) => omp_core::telemetry::record_update(
+                    "check", "ok", "unknown", false, None,
+                ),
+                Err(error) => {
+                    let reason = omp_core::telemetry::classify_update_reason(error);
+                    omp_core::telemetry::record_update(
+                        "check",
+                        "failed",
+                        reason,
+                        matches!(reason, "network" | "http" | "tls" | "io"),
+                        omp_core::telemetry::extract_http_status(error),
+                    );
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Some(release)) => {
@@ -847,6 +887,10 @@ impl HomeDialogs {
             Ok(_) => {
                 self.telemetry_open = false;
                 self.telemetry_error = None;
+                if self.picker_pending {
+                    self.picker_pending = false;
+                    self.abnormal_open = !self.abnormal.is_empty();
+                }
             }
             Err(error) => {
                 self.telemetry_error = Some(format!("保存失败，请重试：{error}"));
@@ -908,6 +952,21 @@ impl HomeDialogs {
                     },
                 ));
             });
+            match &result {
+                Ok(_) => omp_core::telemetry::record_update(
+                    "download", "downloaded", "unknown", false, None,
+                ),
+                Err(error) => {
+                    let reason = omp_core::telemetry::classify_update_reason(error);
+                    omp_core::telemetry::record_update(
+                        "download",
+                        "failed",
+                        reason,
+                        matches!(reason, "network" | "http" | "tls" | "io"),
+                        omp_core::telemetry::extract_http_status(error),
+                    );
+                }
+            }
             let _ = sender.send(DownloadMessage::Finished(result));
         });
         cx.spawn(async move |this, cx| loop {
@@ -957,6 +1016,21 @@ impl HomeDialogs {
                 omp_core::app_update::install_update(&dirs, &path, &app_exe).map(|_| ())
             })
             .await;
+            match &result {
+                Ok(()) => omp_core::telemetry::record_update(
+                    "install", "ok", "unknown", false, None,
+                ),
+                Err(error) => {
+                    let reason = omp_core::telemetry::classify_update_reason(error);
+                    omp_core::telemetry::record_update(
+                        "install",
+                        "failed",
+                        reason,
+                        matches!(reason, "network" | "http" | "tls" | "io"),
+                        omp_core::telemetry::extract_http_status(error),
+                    );
+                }
+            }
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
                     this.app_update_phase = AppUpdatePhase::Installing;
@@ -1195,51 +1269,29 @@ impl HomeDialogs {
     }
 
     fn close_abnormal(&mut self, cx: &mut Context<Self>) {
+        // 取消不标已读（对齐 Tauri）：异常项下次启动仍会置顶。
         self.abnormal_open = false;
-        // 记录已读水位，避免下次启动重复弹出同一批失败会话。
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|value| value.as_secs() as i64)
-            .unwrap_or_default();
-        let ids: Vec<String> = self.abnormal.iter().map(|item| item.id.clone()).collect();
-        let dirs = self.dirs.clone();
-        let _ = run_blocking(move || {
-            if let Ok(mut store) = RunStateStore::load(&dirs) {
-                let mut changed = false;
-                for id in ids {
-                    if store.mark_seen(&id, now) {
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = store.save(&dirs);
-                }
-            }
-        });
         cx.notify();
     }
 
     fn confirm_abnormal(&mut self, cx: &mut Context<Self>) {
-        let selected: Vec<String> = self
+        let picks: Vec<(String, bool)> = self
             .abnormal
             .iter()
             .filter(|item| self.abnormal_selected.contains(&item.id))
-            .map(|item| item.id.clone())
+            .map(|item| (item.id.clone(), item.abnormal))
             .collect();
         self.close_abnormal(cx);
-        if !selected.is_empty() {
-            // abnormal 按修改时间降序；倒序逐个打开，让最新一条最后成为当前会话。
+        if !picks.is_empty() {
             self.workbench.update(cx, |wb, cx| {
-                for id in selected.iter().rev() {
-                    wb.open_session_by_id(id, cx);
-                }
+                wb.open_picked_sessions(&picks, cx);
             });
         }
     }
 }
 
 impl Render for HomeDialogs {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
 
         // 关于对话框（对齐 Tauri 版 AboutDialog：版本行 + 更新状态 + 更新历史）
@@ -1607,8 +1659,10 @@ impl Render for HomeDialogs {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .max_h(my_gpui_kit::px(320.0))
-                .overflow_y_scroll()
+                .max_h(my_gpui_kit::px(crate::overlay::overlay_content_height(
+                    window, 320.0,
+                )))
+                .overflow_y_scrollbar()
                 .pr_1();
             for entry in entries {
                 let mut card = div()
@@ -1808,8 +1862,10 @@ impl Render for HomeDialogs {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .max_h(my_gpui_kit::px(140.0))
-                .overflow_y_scroll()
+                .max_h(my_gpui_kit::px(crate::overlay::overlay_content_height(
+                    window, 140.0,
+                )))
+                .overflow_y_scrollbar()
                 .p_2()
                 .rounded(my_gpui_kit::px(6.0))
                 .bg(my_gpui_kit::config(cx).theme.palette.bg_surface)
@@ -2086,39 +2142,53 @@ impl Render for HomeDialogs {
             })
             .child(telemetry_body);
 
-        // 异常会话启动提示
+        // 打开哪个会话？启动选择器（对齐 Tauri AbnormalSessionsDialog）
         let abnormal_confirm = weak.clone();
         let abnormal_cancel = weak.clone();
-        let mut abnormal_body = div().flex().flex_col().gap_2();
+        let select_all_weak = weak.clone();
+        let select_none_weak = weak.clone();
+        let selected_count = self.abnormal_selected.len();
+        let all_selected = !self.abnormal.is_empty() && selected_count >= self.abnormal.len();
+        let partial = selected_count > 0 && !all_selected;
+        let mut abnormal_rows = div().flex().flex_col().gap_2();
         if self.abnormal.is_empty() {
-            abnormal_body = abnormal_body.child(div().text_sm().child("没有需要恢复的异常会话。"));
+            abnormal_rows = abnormal_rows.child(div().text_sm().child("没有可打开的会话。"));
         }
         for item in &self.abnormal {
             let id = item.id.clone();
             let selected = self.abnormal_selected.contains(&id);
-            let label = format!("{} · {}", item.title, item.project);
             let toggle_weak = weak.clone();
-            let reason = if item.code > 0 {
-                format!("{} · HTTP {}", item.reason, item.code)
+            let second_line = if item.abnormal {
+                let reason = if item.reason.is_empty() {
+                    "运行失败".to_string()
+                } else if item.reason == omp_core::session_run_state::INTERRUPTED_REASON {
+                    "上次运行被中断".to_string()
+                } else {
+                    item.reason.clone()
+                };
+                if item.code > 0 {
+                    format!("{reason} · HTTP {}", item.code)
+                } else {
+                    reason
+                }
             } else {
-                item.reason.clone()
+                crate::sidebar_view::relative_time(item.modified as f64)
             };
-            let tag_text = if item.abnormal {
-                "异常"
+            let (tag_text, tag_tone) = if item.abnormal {
+                ("异常", MyTone::Danger)
             } else {
-                "正常"
+                ("正常", MyTone::Neutral)
             };
-            let tag_tone = if item.abnormal {
-                MyTone::Danger
-            } else {
-                MyTone::Neutral
-            };
-            abnormal_body = abnormal_body.child(
+            abnormal_rows = abnormal_rows.child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap_2()
-                    .child(MyTag::new(tag_text).tone(tag_tone))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(pal.border_subtle)
                     .child(
                         MyCheckbox::new(format!("abnormal-{}", item.id))
                             .checked(selected)
@@ -2135,42 +2205,127 @@ impl Render for HomeDialogs {
                                 }
                             }),
                     )
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
                     .child(
                         div()
-                            .text_xs()
-                            .child(if reason.is_empty() { "最近会话".to_string() } else { reason }),
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(MyTag::new(tag_text).tone(tag_tone))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                                            .truncate()
+                                            .child(item.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(item.project.clone()),
+                                    ),
+                            )
+                            .child(div().text_xs().child(second_line)),
                     ),
             );
         }
-        let abnormal = MyDialog::new("abnormal-sessions", "恢复上次会话")
+        let abnormal_toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                MyCheckbox::new("abnormal-select-all")
+                    .checked(all_selected)
+                    .indeterminate(partial)
+                    .label("全选")
+                    .on_change(move |next, _, cx| {
+                        if let Some(entity) = select_all_weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                if next {
+                                    this.abnormal_selected = this
+                                        .abnormal
+                                        .iter()
+                                        .map(|item| item.id.clone())
+                                        .collect();
+                                } else {
+                                    this.abnormal_selected.clear();
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+            )
+            .child(
+                MyButton::new("abnormal-select-none")
+                    .label("全部取消")
+                    .secondary()
+                    .outline()
+                    .on_click(move |_, cx| {
+                        if let Some(entity) = select_none_weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.abnormal_selected.clear();
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+        let abnormal_footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_xs().child(format!("已选 {selected_count} 个")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        MyButton::new("abnormal-cancel")
+                            .label("取消")
+                            .secondary()
+                            .outline()
+                            .on_click(move |_, cx| {
+                                if let Some(entity) = abnormal_cancel.upgrade() {
+                                    entity.update(cx, |this, cx| this.close_abnormal(cx));
+                                }
+                            }),
+                    )
+                    .child(
+                        MyButton::new("abnormal-open")
+                            .label("打开")
+                            .primary()
+                            .disabled(selected_count == 0)
+                            .on_click(move |_, cx| {
+                                if let Some(entity) = abnormal_confirm.upgrade() {
+                                    entity.update(cx, |this, cx| this.confirm_abnormal(cx));
+                                }
+                            }),
+                    ),
+            );
+        let abnormal = MyDialog::new("abnormal-sessions", "打开哪个会话？")
             .open(self.abnormal_open)
             .size(my_gpui_kit::DialogSize::Md)
-            .confirm_text("打开所选")
-            .cancel_text("暂不打开")
             .dismissable(false)
-            .confirm_disabled(self.abnormal_selected.is_empty())
-            .on_confirm(move |_, cx| {
-                if let Some(entity) = abnormal_confirm.upgrade() {
-                    entity.update(cx, |this, cx| this.confirm_abnormal(cx));
-                }
-            })
-            .on_close(move |_, cx| {
-                if let Some(entity) = abnormal_cancel.upgrade() {
-                    entity.update(cx, |this, cx| this.close_abnormal(cx));
-                }
-            })
+            .footer(abnormal_footer)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
-                        div()
-                            .text_xs()
-                            .child("以下会话上次未正常结束，勾选后打开以继续。"),
+                        div().text_xs().child(
+                            "上次未正常结束的会话置顶（默认全选，打开后会各发一条「继续」接着跑）；其余是最近的会话，打开即可、不会发送消息。",
+                        ),
                     )
-                    .child(abnormal_body),
+                    .child(abnormal_toolbar)
+                    .child(abnormal_rows),
             );
 
         // 性能面板：与页脚悬停浮层共用 omp desktop 口径的明细面板
@@ -2178,18 +2333,21 @@ impl Render for HomeDialogs {
         let perf_body = {
             let mut body = div()
                 .id("app-perf-panel-body")
-                .max_h(my_gpui_kit::px(520.0))
-                .overflow_y_scroll();
+                .max_h(my_gpui_kit::px(crate::overlay::overlay_content_height(
+                    window, 520.0,
+                )))
+                .overflow_y_scrollbar();
             if self.perf_open {
                 let state = omp_core::sidebar_state::ProjectsState::load(&self.dirs).ok();
-                let titles = crate::perf_panel::session_titles(
+                let labels = crate::perf_panel::session_labels(
                     &self.workbench.read(cx).sessions,
                     state.as_ref(),
+                    self.workbench.read(cx).session_id_aliases(),
                 );
-                let palette = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                let palette = my_gpui_kit::palette(cx);
                 body = body.child(crate::perf_panel::render_panel(
                     self.perf.as_ref(),
-                    &titles,
+                    &labels,
                     &palette,
                 ));
             }
@@ -2447,7 +2605,7 @@ fn entry_is_dir(entries: &[RemoteDirEntry], path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omp_core::session_run_state::RunRecord;
+    use omp_core::session_run_state::{RunPhase, RunRecord};
     use std::collections::BTreeMap;
 
     fn dirs(root: &std::path::Path) -> AppDirs {
@@ -2484,16 +2642,36 @@ mod tests {
             })
             .collect();
         let exclude: HashSet<String> = ["abn".to_string()].into_iter().collect();
-        let recent = recent_session_items(&sessions, &exclude, RECENT_SESSION_PICK_LIMIT);
+        let archived: HashSet<String> = ["old".to_string()].into_iter().collect();
+        let recent = recent_session_items(&sessions, &exclude, &HashSet::new(), RECENT_SESSION_PICK_LIMIT);
         assert_eq!(recent.len(), 2);
         assert_eq!(recent[0].id, "new");
         assert_eq!(recent[1].id, "old");
         assert!(recent.iter().all(|item| !item.abnormal && item.reason.is_empty() && item.code == 0));
-        let recent_limited = recent_session_items(&sessions, &exclude, 1);
+        let recent_limited = recent_session_items(&sessions, &exclude, &HashSet::new(), 1);
         assert_eq!(recent_limited.len(), 1);
         assert_eq!(recent_limited[0].project, "proj");
-        let normal_selected = vec![recent_item(&sessions[0])];
-        assert!(default_selection(&normal_selected).is_empty(), "普通最近会话默认不勾选");
+        let recent_archived = recent_session_items(&sessions, &exclude, &archived, RECENT_SESSION_PICK_LIMIT);
+        assert_eq!(recent_archived.len(), 1);
+        assert_eq!(recent_archived[0].id, "new");
+        let normal_selected = vec![recent_item(&sessions[0]), recent_item(&sessions[1])];
+        assert_eq!(
+            default_selection(&normal_selected),
+            HashSet::from(["old".to_string()]),
+            "无异常项时默认选第一条"
+        );
+        let mixed = vec![
+            recent_item(&sessions[1]),
+            AbnormalItem {
+                abnormal: true,
+                ..recent_item(&sessions[0])
+            },
+        ];
+        assert_eq!(
+            default_selection(&mixed),
+            HashSet::from(["old".to_string()]),
+            "有异常项时只选异常的全部"
+        );
         assert_eq!("正常", if recent[0].abnormal { "异常" } else { "正常" });
     }
 
@@ -2532,13 +2710,29 @@ mod tests {
             session("d", 4.0),
             session("missing", 5.0),
         ];
-        let items = abnormal_items(&dirs, &sessions, 20);
+        let now = 100;
+        let items = abnormal_items(&dirs, &sessions, &HashSet::new(), 20, now);
         let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "a"]);
         assert_eq!(items[0].project, "demo");
         assert_eq!(items[0].reason, "崩溃");
         assert_eq!(default_selection(&items).len(), 2);
         assert!(default_selection(&[]).is_empty());
+        // 归档会话不进异常段；超过 24h TTL 的失败不再置顶。
+        let archived: HashSet<String> = ["b".to_string()].into_iter().collect();
+        let unarchived = abnormal_items(&dirs, &sessions, &archived, 20, now);
+        assert_eq!(
+            unarchived.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        let expired = abnormal_items(
+            &dirs,
+            &sessions,
+            &HashSet::new(),
+            20,
+            20 + omp_core::session_run_state::FAILURE_TTL_MS + 1,
+        );
+        assert!(expired.is_empty());
         omp_core::app_state::release_writer(&dirs);
     }
 
@@ -2745,7 +2939,7 @@ mod tests {
             "180 天",
             "HTTP 状态",
             "设置 → 基础 → 匿名使用统计",
-            "当前构建未配置接收端",
+            "配置了接收端",
         ] {
             assert!(joined.contains(phrase), "遥测披露缺少：{phrase}");
         }

@@ -1,9 +1,10 @@
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use my_gpui_kit::component::button::{Button, ButtonVariants as _};
+use my_gpui_kit::component::input::{Enter, MoveDown, MoveUp};
 use my_gpui_kit::component::{Disableable as _, Icon, IconName};
 use my_gpui_kit::speech::{
     Microphone, SpeechError, SpeechEvent, SpeechRecognizer as _, SpeechState, SystemRecognizer,
@@ -11,14 +12,62 @@ use my_gpui_kit::speech::{
 use my_gpui_kit::{
     config, div, prelude::FluentBuilder as _, px, App, AppContext as _, ClipboardEntry,
     ClipboardItem, Context, DialogSize, Entity, Global, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Role, SharedString,
     Sizable as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
     TestSupportExt as _, WeakEntity,
 };
 
-use crate::dropdown::{Dropdown, DropdownItem, DropdownPlacement};
+use my_gpui_kit::{
+    DropdownPlacement, MyDropdown as Dropdown, MyDropdownItem as DropdownItem,
+};
 use crate::welcome_state::WelcomeCompletion;
 use crate::workbench::{UiEvent, Workbench};
+
+/// 把文本按命中区间切成着色片段（左对齐菜单的高亮）。
+fn highlighted_label(
+    text: &str,
+    ranges: &[(usize, usize)],
+    hit: my_gpui_kit::Hsla,
+    base: my_gpui_kit::Hsla,
+) -> Vec<my_gpui_kit::AnyElement> {
+    let mut spans: Vec<(String, bool)> = Vec::new();
+    let mut cursor = 0usize;
+    for &(start, end) in ranges {
+        // ranges 是在小写串上算的字节偏移：大小写映射改变字节长度时（如 İ/ẞ）可能落在字符中间，
+        // 回退到最近字符边界，避免切片 panic
+        let mut start = start.min(text.len());
+        let mut end = end.min(text.len());
+        while start > cursor && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if start < cursor || end <= start {
+            continue;
+        }
+        if start > cursor {
+            spans.push((text[cursor..start].to_owned(), false));
+        }
+        spans.push((text[start..end].to_owned(), true));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        spans.push((text[cursor..].to_owned(), false));
+    }
+    if spans.is_empty() {
+        spans.push((text.to_owned(), false));
+    }
+    spans
+        .into_iter()
+        .map(|(chunk, matched)| {
+            div()
+                .text_color(if matched { hit } else { base })
+                .child(chunk)
+                .into_any_element()
+        })
+        .collect()
+}
 
 struct DictationSlot {
     speech: Entity<SpeechState>,
@@ -116,14 +165,7 @@ fn save_temp_prompt(weak: &Rc<WeakEntity<Workbench>>, cx: &mut App) {
         return;
     };
     if label.trim().is_empty() || prompt.trim().is_empty() {
-        my_gpui_kit::services::toast(
-            cx,
-            "临时提示词的名称与正文不能为空".to_string(),
-            my_gpui_kit::services::ToastOptions {
-                kind: Some(my_gpui_kit::services::FeedbackKind::Warning),
-                ..Default::default()
-            },
-        );
+        my_gpui_kit::services::toast_warning(cx, "临时提示词的名称与正文不能为空".to_string());
         return;
     }
     entity.update(cx, |wb, cx| {
@@ -704,7 +746,7 @@ impl WelcomeActionKind {
             Self::Agents => "Agent 管理",
             Self::Usage => "用量统计",
             Self::History => "历史任务",
-            Self::Schedules => "定时任务",
+            Self::Schedules => "任务",
         }
     }
 
@@ -776,7 +818,8 @@ pub(crate) fn read_image_base64(path: &std::path::Path) -> Result<(String, Strin
 pub fn render_welcome(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &my_gpui_kit::Context<Workbench>,
+    window: &mut my_gpui_kit::Window,
+    cx: &mut my_gpui_kit::Context<Workbench>,
 ) -> impl my_gpui_kit::IntoElement {
     let remote = is_remote_project(wb);
     div()
@@ -813,8 +856,8 @@ pub fn render_welcome(
                                 .child(crate::workbench::greeting()),
                         )
                         .child(quick_prompts(wb, weak, cx))
-                        .child(composer(wb, weak, cx))
-                        .child(welcome_actions_row(remote, weak, cx))
+                        .child(composer(wb, weak, window, cx))
+                        .child(welcome_actions_row(remote, wb.idle_badges, weak, cx))
                         .when(!remote, |this| {
                             this.child(
                                 div()
@@ -832,6 +875,7 @@ pub fn render_welcome(
 
 fn welcome_actions_row(
     remote: bool,
+    idle_badges: (usize, usize),
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
     cx: &Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
@@ -847,6 +891,26 @@ fn welcome_actions_row(
         .children(welcome_actions(remote).iter().map(|action| {
             let action = *action;
             let weak = weak.clone();
+            let mut badges: Vec<my_gpui_kit::AnyElement> = Vec::new();
+            if action == WelcomeActionKind::Schedules {
+                let (pending, done) = idle_badges;
+                if pending > 0 {
+                    badges.push(
+                        my_gpui_kit::MyBadge::new()
+                            .label(pending.to_string())
+                            .tone(my_gpui_kit::MyTone::Info)
+                            .into_any_element(),
+                    );
+                }
+                if done > 0 {
+                    badges.push(
+                        my_gpui_kit::MyBadge::new()
+                            .label(done.to_string())
+                            .tone(my_gpui_kit::MyTone::Success)
+                            .into_any_element(),
+                    );
+                }
+            }
             div()
                 .id(format!("welcome-action-{}", action.key()))
                 .test_support()
@@ -875,7 +939,8 @@ fn welcome_actions_row(
                                 .items_center()
                                 .gap_1()
                                 .child(my_gpui_kit::MyIcon::new(action.icon()).size(px(crate::ui_metrics::icon::INLINE)))
-                                .child(action.label()),
+                                .child(action.label())
+                                .when(!badges.is_empty(), |this| this.children(badges)),
                         ),
                 )
         }))
@@ -1085,52 +1150,56 @@ fn quick_prompts(
 fn composer(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &Context<Workbench>,
+    window: &mut my_gpui_kit::Window,
+    cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let input = wb.composer.as_ref().expect("composer initialized");
-    let card = div()
-        .id("welcome-composer")
-        .test_support()
-        .w_full()
-        .p_3()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .rounded(px(12.0))
-        .border_1()
-        .border_color(p.glass_border)
-        .bg(p.glass_bg_strong)
-        .child(completion(wb, weak, cx))
-        .child(project_row(wb, weak, cx))
-        .child(extras(wb, weak, cx))
-        .child(
-            div()
-                .id("welcome-input")
-                .test_support()
-                .flex_1()
-                .min_w_0()
-                .min_h(px(110.0))
-                .max_h(px(224.0))
-                .overflow_hidden()
-                .child(composer_textarea(input, 2, 8, "消息输入", wb.composer_disabled(), weak, cx)),
-        )
-        .when_some(dictation_preview(weak, cx), |this, preview| {
-            this.child(preview)
-        })
-        .child(
-            div()
-                .id("welcome-toolbar")
-                .test_support()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap_2()
-                .pt_2()
-                .border_t_1()
-                .border_color(p.border_subtle)
-                .child(toolbar(wb, weak, cx)),
-        );
+    let card = with_completion_keys(
+        div()
+            .id("welcome-composer")
+            .test_support()
+            .w_full()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.glass_border)
+            .bg(p.glass_bg_strong)
+            .child(completion(wb, weak, cx))
+            .child(project_row(wb, weak, cx))
+            .child(extras(wb, weak, cx))
+            .child(
+                div()
+                    .id("welcome-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(110.0))
+                    .max_h(px(224.0))
+                    .overflow_hidden()
+                    .child(composer_textarea(input, 2, 8, "消息输入", wb.composer_disabled(), weak, cx)),
+            )
+            .when_some(dictation_preview(weak, cx), |this, preview| {
+                this.child(preview)
+            })
+            .child(
+                div()
+                    .id("welcome-toolbar")
+                    .test_support()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .child(toolbar(wb, weak, window, cx)),
+            ),
+        weak,
+    );
     attachment_drop_card(card, "welcome-drop-overlay", weak, cx).into_any_element()
 }
 
@@ -1243,6 +1312,7 @@ fn project_row(
     let mut projects = Dropdown::new("welcome-project", "项目")
         .width(px(260.0))
         .placement(DropdownPlacement::TopStart)
+        .searchable("搜索项目")
         .trigger(pill("welcome-project-trigger", title, cx));
     let project_weak = weak.clone();
     projects = projects.item(
@@ -1291,11 +1361,6 @@ fn project_row(
             .unwrap_or_default();
         move |_, cx| emit(&weak, UiEvent::AiBranchName(prompt.clone()), cx)
     }));
-    let manage_weak = weak.clone();
-    branches = branches.item(
-        DropdownItem::new("管理分支")
-            .on_click(move |_, cx| emit(&manage_weak, UiEvent::OpenGit, cx)),
-    );
     for branch in &wb.git.branches {
         let weak = weak.clone();
         let value = branch.name.clone();
@@ -1313,17 +1378,11 @@ fn project_row(
                 return;
             };
             entity.update(cx, |wb, cx| {
-                // 选中非当前分支时自动打开 worktree，实现「按分支开新会话」。
-                if !current {
-                    wb.worktree = true;
-                }
                 wb.select_branch(value.clone());
                 cx.notify();
             });
         }));
     }
-    let worktree_label = weak.clone();
-    let worktree = weak.clone();
     let lean_label = weak.clone();
     let lean = weak.clone();
     let mut row = div()
@@ -1345,41 +1404,6 @@ fn project_row(
     }
     if !remote {
         row = row
-        .child(
-            div()
-                .id("welcome-worktree-toggle")
-                .test_support()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .id("welcome-worktree-label")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| emit(&worktree_label, UiEvent::ToggleWorktree, cx))
-                        .child(
-                            my_gpui_kit::MyIcon::new("CopyDocument")
-                                .size(px(crate::ui_metrics::icon::INLINE))
-                                .color(p.text_secondary),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(p.text_secondary)
-                                .child("Worktree"),
-                        ),
-                )
-                .child(
-                    my_gpui_kit::MyToggle::new("welcome-worktree")
-                        .checked(wb.worktree)
-                        .label("Worktree")
-                        .bare(true)
-                        .on_change(move |_, _, cx| emit(&worktree, UiEvent::ToggleWorktree, cx)),
-                ),
-        )
         .child(
             div()
                 .id("welcome-lean-toggle")
@@ -1649,103 +1673,291 @@ fn extras(
     extras.into_any_element()
 }
 
+/// 补全菜单打开时在捕获阶段拦截输入框的 Up/Down/Enter，避免 gpui-base 的
+/// Input key_context 绑定先把方向键消费掉。
+fn with_completion_keys<E: my_gpui_kit::InteractiveElement>(
+    card: E,
+    weak: &Rc<WeakEntity<Workbench>>,
+) -> E {
+    let up = weak.clone();
+    let down = weak.clone();
+    let enter = weak.clone();
+    card.capture_action::<MoveUp>(move |_, _, cx| {
+        if let Some(entity) = up.upgrade() {
+            if entity.update(cx, |wb, cx| wb.completion_key_move(-1, cx)) {
+                cx.stop_propagation();
+            }
+        }
+    })
+    .capture_action::<MoveDown>(move |_, _, cx| {
+        if let Some(entity) = down.upgrade() {
+            if entity.update(cx, |wb, cx| wb.completion_key_move(1, cx)) {
+                cx.stop_propagation();
+            }
+        }
+    })
+    .capture_action::<Enter>(move |action: &Enter, _, cx| {
+        if action.shift || action.secondary {
+            return;
+        }
+        if let Some(entity) = enter.upgrade() {
+            if entity.update(cx, |wb, cx| wb.completion_key_accept(cx)) {
+                cx.stop_propagation();
+            }
+        }
+    })
+}
+
 fn completion(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
     cx: &Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
-    let (kind, items, index, total) = match &wb.completion {
-        WelcomeCompletion::Slash {
-            items,
-            index,
-            total,
-        } => ("slash", items, *index, *total),
-        WelcomeCompletion::File { items, index } => ("file", items, *index, items.len()),
+    let (kind, count, total) = match &wb.completion {
+        WelcomeCompletion::Slash { items, total, .. } => ("slash", items.len(), *total),
+        WelcomeCompletion::File { items, .. } => ("file", items.len(), items.len()),
         WelcomeCompletion::None => return div().id("welcome-completion-empty").into_any_element(),
     };
     let p = config(cx).theme.palette;
-    div()
-        .id(format!("welcome-completion-{kind}"))
-        .test_support()
-        .w_full()
-        .max_h(px(180.0))
-        .overflow_y_scrollbar()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(p.border_base)
-        .bg(p.bg_overlay)
-        .p_1()
-        .children(items.iter().enumerate().map(|(item_index, item)| {
-            let weak = weak.clone();
-            let is_dir = kind == "file" && crate::welcome_state::is_directory_completion(item);
-            let label = if kind == "slash" && item == "mcp" {
-                "mcp  ›".to_string()
-            } else {
-                item.clone()
-            };
-            let icon = if kind == "file" {
-                Some(if is_dir { "Folder" } else { "Document" })
-            } else {
-                None
-            };
-            div()
-                .id(format!("welcome-completion-{kind}-{item_index}"))
-                .test_support()
-                .min_h(px(30.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .rounded(px(6.0))
-                .text_sm()
-                .when(item_index == index, |this| {
-                    this.bg(p.bg_elevated).text_color(p.accent)
-                })
-                .child(
-                    my_gpui_kit::component::button::Button::new(format!(
-                        "welcome-completion-{kind}-{item_index}-action"
-                    ))
-                    .size_full()
-                    .accessibility_label(item.clone())
-                    .on_click(move |_, _, cx| {
-                        emit(&weak, UiEvent::AcceptCompletion(item_index), cx)
-                    })
+    let rows: Vec<my_gpui_kit::AnyElement> = match &wb.completion {
+        WelcomeCompletion::Slash { items, index, .. } => items
+            .iter()
+            .enumerate()
+            .map(|(item_index, item)| {
+                let weak = weak.clone();
+                let selected = item_index == *index;
+                let base = if selected { p.accent } else { p.text_primary };
+                let source = crate::welcome_state::command_source_label(&item.source);
+                // omp 给技能的通用占位提示 "arguments" 没有信息量，不占行宽。
+                let hint = if item.hint.eq_ignore_ascii_case("arguments") {
+                    ""
+                } else {
+                    item.hint.as_str()
+                };
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_1()
+                    .pr_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .when(selected, |this| this.bg(p.accent)),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .when_some(icon, |this, icon| {
-                                this.child(my_gpui_kit::MyIcon::new(icon).size(px(crate::ui_metrics::icon::INLINE)))
-                            })
-                            .child(div().flex_1().min_w_0().truncate().child(label))
-                            .when(is_dir, |this| {
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(div().text_color(p.text_tertiary).child("/"))
+                            .children(highlighted_label(&item.name, &item.ranges, p.accent, base))
+                            .when(!hint.is_empty(), |this| {
                                 this.child(
                                     div()
                                         .text_xs()
-                                        .text_color(p.text_secondary)
-                                        .child("目录"),
+                                        .text_color(p.text_tertiary)
+                                        .child(hint.to_owned()),
                                 )
                             }),
-                    ),
-                )
-        }))
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.text_secondary)
+                            .child(item.description.clone()),
+                    )
+                    .when(!item.alias.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .child(format!("别名 {}", item.alias)),
+                        )
+                    })
+                    .when(!source.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(if selected { p.bg_overlay } else { p.accent_subtle })
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child(source),
+                        )
+                    });
+                div()
+                    .id(format!("welcome-completion-slash-{item_index}"))
+                    .test_support()
+                    .w_full()
+                    .min_h(px(38.0))
+                    .rounded(px(8.0))
+                    .text_sm()
+                    .when(selected, |this| this.bg(p.accent_subtle))
+                    .when(!selected, |this| {
+                        this.hover(move |style| style.bg(p.surface_translucent_hover))
+                    })
+                    .child(
+                        my_gpui_kit::component::button::Button::new(format!(
+                            "welcome-completion-slash-{item_index}-action"
+                        ))
+                        .size_full()
+                        .accessibility_label(format!("/{} {}", item.name, item.description))
+                        .on_click(move |_, _, cx| {
+                            emit(&weak, UiEvent::AcceptCompletion(item_index), cx)
+                        })
+                        .child(row),
+                    )
+                    .into_any_element()
+            })
+            .collect(),
+        WelcomeCompletion::File { items, index, query } => items
+            .iter()
+            .enumerate()
+            .map(|(item_index, item)| {
+                let weak = weak.clone();
+                let selected = item_index == *index;
+                let is_dir = crate::welcome_state::is_directory_completion(item);
+                let icon = if is_dir { "Folder" } else { "Document" };
+                let base = if selected { p.accent } else { p.text_primary };
+                let ranges = crate::welcome_state::highlight_ranges(query, item);
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_1()
+                    .pr_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                            .rounded(px(999.0))
+                            .when(selected, |this| this.bg(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .size(px(24.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.0))
+                            .bg(if selected { p.bg_overlay } else { p.bg_elevated })
+                            .child(
+                                my_gpui_kit::MyIcon::new(icon)
+                                    .size(px(crate::ui_metrics::icon::INLINE))
+                                    .color(if selected { p.accent } else { p.text_secondary }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .children(highlighted_label(item, &ranges, p.accent, base)),
+                    )
+                    .when(is_dir, |this| {
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(if selected { p.bg_overlay } else { p.accent_subtle })
+                                .text_xs()
+                                .text_color(p.accent)
+                                .child("目录"),
+                        )
+                    });
+                div()
+                    .id(format!("welcome-completion-file-{item_index}"))
+                    .test_support()
+                    .w_full()
+                    .min_h(px(38.0))
+                    .rounded(px(8.0))
+                    .text_sm()
+                    .when(selected, |this| this.bg(p.accent_subtle))
+                    .when(!selected, |this| {
+                        this.hover(move |style| style.bg(p.surface_translucent_hover))
+                    })
+                    .child(
+                        my_gpui_kit::component::button::Button::new(format!(
+                            "welcome-completion-file-{item_index}-action"
+                        ))
+                        .size_full()
+                        .accessibility_label(item.clone())
+                        .on_click(move |_, _, cx| {
+                            emit(&weak, UiEvent::AcceptCompletion(item_index), cx)
+                        })
+                        .child(row),
+                    )
+                    .into_any_element()
+            })
+            .collect(),
+        WelcomeCompletion::None => Vec::new(),
+    };
+    let completion = div()
+        .id(format!("welcome-completion-{kind}"))
+        .test_support()
+        .w_full()
+        .max_h(px(240.0))
+        .track_scroll(&wb.completion_scroll)
+        .overflow_y_scrollbar()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(p.border_base)
+        .bg(p.bg_overlay)
+        .p_1()
+        .children(rows)
         .child(
             div()
                 .id(format!("welcome-completion-{kind}-footer"))
                 .test_support()
-                .px_2()
-                .py_1()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .mx_1()
+                .mt_1()
+                .pt_1()
                 .border_t_1()
                 .border_color(p.border_subtle)
                 .text_xs()
-                .text_color(p.text_secondary)
-                .child(if total > items.len() {
-                    format!("显示 {} / {} 项", items.len(), total)
-                } else {
-                    format!("{total} 项")
-                }),
-        )
-        .into_any_element()
+                .text_color(p.text_tertiary)
+                .child("↑↓ 选择 · Enter 确认 · Esc 关闭")
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(p.text_secondary)
+                        .child(if total > count {
+                            format!("显示 {count} / {total} 项")
+                        } else {
+                            format!("{total} 项")
+                        }),
+                ),
+        );
+    my_gpui_kit::ext::SmoothScroll::new(
+        format!("welcome-completion-{kind}-glide"),
+        &wb.completion_scroll,
+        completion,
+    )
+    .into_any_element()
 }
 
 /// 输入区：与 Tauri 版 `.composer-textarea textarea.my-textarea` 同款（无边框、透明底、撑满卡片），
@@ -1856,7 +2068,8 @@ fn handle_composer_paste(
 fn toolbar(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &Context<Workbench>,
+    window: &mut my_gpui_kit::Window,
+    cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let compact = compact_toolbar(wb);
     // 顺序对标 Tauri：附件(+) → 语音 → 模式 → 人格 → 次要簇（优化 / 还原 / 记忆 / 目标）
@@ -1914,9 +2127,6 @@ fn toolbar(
         toolbar = toolbar.child(more_menu(wb, weak));
     }
     toolbar = toolbar
-        .when_some(run_capsule(wb, cx), |toolbar, capsule| {
-            toolbar.child(capsule)
-        })
         .child(div().flex_1().min_w_0())
         .child(model_menu(wb, weak, cx));
     if !compact && !wb.lean {
@@ -1932,49 +2142,104 @@ fn toolbar(
                 weak,
             ))
         })
-        .child(send_tool(wb, weak))
+        .when(wb.active_id.is_none(), |toolbar| {
+            toolbar.child(idle_tool(wb, weak))
+        })
+        .child(send_tool(wb, weak, window, cx))
         .into_any_element()
 }
 
-/// 运行胶囊：回合进行中或结束后 5 秒粘性窗口内显示（对齐 Tauri `.turn-running`）。
-fn run_capsule(wb: &Workbench, cx: &Context<Workbench>) -> Option<my_gpui_kit::AnyElement> {
-    if wb.is_remote_active() {
-        return None;
-    }
-    let now = crate::workbench::now_ms();
-    if !wb.live_turn_active(now) {
-        return None;
-    }
-    let elapsed = wb.live_turn_elapsed_ms(now);
-    let p = config(cx).theme.palette;
-    let mut capsule = div()
-        .id("welcome-turn-running")
-        .test_support()
-        .flex()
-        .items_center()
-        .gap_1()
-        .flex_shrink_0()
-        .text_xs()
-        .text_color(p.text_secondary)
-        .child(
-            my_gpui_kit::MyIcon::new("Loading").size(px(crate::ui_metrics::icon::TINY)),
-        )
-        .child(div().child("运行中"));
-    if elapsed >= 1_000 {
-        capsule = capsule.child(
-            div()
-                .text_color(p.text_tertiary)
-                .child(omp_core::turn_stats::format_duration_long(elapsed)),
-        );
-    }
-    Some(capsule.into_any_element())
-}
-
-/// 发送键：空草稿/优化中/发送中禁用，发送中换成转圈图标（对齐 Tauri `:disabled` + `:loading`）。
-fn send_tool(
+/// 「发起闲时」：把当前输入框草稿存为闲时任务（发送键左侧）。
+fn idle_tool(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
 ) -> my_gpui_kit::AnyElement {
+    let disabled = wb.draft_text().trim().is_empty()
+        || wb.active_cwd.is_none()
+        || wb.sending
+        || wb.optimizing.is_some();
+    let weak = weak.clone();
+    my_gpui_kit::MyIconButton::new("welcome-idle-button", "AlarmClock")
+        .accessibility_label("发起闲时")
+        .tooltip("发起闲时：把当前输入保存为闲时任务")
+        .disabled(disabled)
+        .size(px(crate::ui_metrics::icon::BUTTON))
+        .on_click(move |_, cx| emit(&weak, UiEvent::SaveIdleTask, cx))
+        .into_any_element()
+}
+
+/// 发送键：会话运行中换成红色圆形停止键（白方块图形，对齐 Tauri streaming 态 danger 停止按钮）；
+/// 否则空草稿/优化中/发送中禁用，发送中换成转圈图标。
+fn send_tool(
+    wb: &Workbench,
+    weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
+    window: &mut my_gpui_kit::Window,
+    cx: &mut Context<Workbench>,
+) -> my_gpui_kit::AnyElement {
+    if wb.active_busy() {
+        let p = config(cx).theme.palette;
+        let weak = weak.clone();
+        let stop_focus = window
+            .use_keyed_state(
+                my_gpui_kit::ElementId::Name("welcome-stop-focus".into()),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone()
+            .tab_stop(true);
+        return div()
+            .id("welcome-send")
+            .test_support()
+            .h(px(26.0))
+            .w(px(26.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("welcome-stop-button")
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label("停止")
+                    // Ø24 圆 + 8px 方块：(24-8)/2=8 的边距在 100%/125%/150%/175% 缩放下都是整数
+                    // 设备像素，GPUI 按绝对边缘取整时方块不会偏心；原 16/10 在 150% 下边距 4.5dp，方块偏 1dp。
+                    .size(px(24.0))
+                    .rounded_full()
+                    .bg(p.danger)
+                    .hover(move |style| style.bg(p.danger_text))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .track_focus(&stop_focus)
+                    .on_mouse_down(my_gpui_kit::MouseButton::Left, {
+                        let focus = stop_focus.clone();
+                        move |_, window, cx| focus.focus(window, cx)
+                    })
+                    .on_key_down({
+                        let weak = weak.clone();
+                        move |event: &my_gpui_kit::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                emit(&weak, UiEvent::Stop, cx);
+                            }
+                        }
+                    })
+                    .on_click(move |_, _, cx| emit(&weak, UiEvent::Stop, cx))
+                    .child(
+                        div()
+                            .id("welcome-stop-glyph")
+                            .test_support()
+                            .size(px(8.0))
+                            .rounded(px(1.5))
+                            .bg(p.danger_fg),
+                    ),
+            )
+            .into_any_element();
+    }
     let (disabled, loading) = wb.send_button_state();
     let weak = weak.clone();
     div()
@@ -2014,18 +2279,13 @@ fn mode_menu(
         let value = label.to_string();
         menu = menu.item(
             DropdownItem::new(label)
+                // 「完全」是高风险档位，danger 标红提醒。
+                .danger(label == "完全")
                 .on_click(move |_, cx| emit(&weak, UiEvent::SetMode(value.clone()), cx)),
         );
     }
-    let weak = weak.clone();
-    let fast = wb.active_fast_mode();
-    let fast_weak = weak.clone();
-    menu = menu.item(DropdownItem::separator()).item(
-        DropdownItem::new("快速模式")
-            .description(if fast { "已开启" } else { "已关闭" })
-            .on_click(move |_, cx| emit(&fast_weak, UiEvent::SetFastMode(!fast), cx)),
-    );
     if let Some((slow, tip)) = wb.active_slow_mode() {
+        menu = menu.item(DropdownItem::separator());
         let slow_weak = weak.clone();
         menu = menu.item(
             DropdownItem::new(format!(
@@ -2074,13 +2334,9 @@ fn thinking_label(wb: &Workbench, options: &[String]) -> String {
     }
     options
         .iter()
-        .find(|option| {
-            option.eq_ignore_ascii_case(&wb.thinking)
-                || (*option == "关闭"
-                    && matches!(wb.thinking.to_ascii_lowercase().as_str(), "off" | "none"))
-        })
+        .find(|option| option.eq_ignore_ascii_case(&wb.thinking))
         .cloned()
-        .unwrap_or_else(|| "中".into())
+        .unwrap_or_else(|| "medium".into())
 }
 
 fn thinking_menu(
@@ -2117,9 +2373,15 @@ fn model_menu(
         .as_ref()
         .expect("model search initialized")
         .clone();
-    let query = search.read(cx).value().to_ascii_lowercase();
-    let mut menu = Dropdown::new("welcome-model-menu", "模型")
-        .width(px(320.0))
+    let query = wb.model_query.trim().to_string();
+    let selected = wb.selected_model.clone();
+    let active = wb.model_picker_active.clone();
+    let weak = weak.clone();
+    let open_weak = weak.clone();
+    // 搜索态只有单列；非搜索态左供应商 + 右侧模型级联面板。
+    let width = if query.is_empty() { px(500.0) } else { px(360.0) };
+    Dropdown::new("welcome-model-menu", "模型")
+        .width(width)
         .placement(DropdownPlacement::TopEnd)
         .trigger(pill(
             "welcome-model-trigger",
@@ -2129,77 +2391,57 @@ fn model_menu(
                 &wb.selected_model
             },
             cx,
-        ));
-    let input = search.clone();
-    menu = menu.header(move || {
-        my_gpui_kit::MyInput::new(&input)
-            .id("welcome-model-search")
-            .bare(true)
-            .placeholder("搜索模型")
-            .into_any_element()
-    });
-    let weak = weak.clone();
-    let settings_weak = weak.clone();
-    menu = menu.item(
-        DropdownItem::new("管理模型")
-            .on_click(move |_, cx| emit(&settings_weak, UiEvent::ManageModels, cx)),
-    );
-    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (label, value) in &wb.models {
-        if label.to_ascii_lowercase().contains(&query)
-            || value.to_ascii_lowercase().contains(&query)
-        {
-            let provider = value
-                .split_once('/')
-                .map(|(provider, _)| provider)
-                .filter(|provider| !provider.is_empty())
-                .unwrap_or("常用");
-            groups
-                .entry(provider.to_string())
-                .or_default()
-                .push((label.clone(), value.clone()));
-        }
-    }
-    for (provider, choices) in groups {
-        menu = menu
-            .item(DropdownItem::separator())
-            .item(
-                DropdownItem::new(provider).children(choices.into_iter().map(|(label, value)| {
-                    let weak = weak.clone();
-                    DropdownItem::new(label)
-                        .value(value.clone())
-                        .description({
-                            let mut description = value.clone();
-                            description.push_str(" · ");
-                            description.push_str(&wb.model_capabilities(&value).join(" · "));
-                            description
-                        })
-                        .on_click(move |_, cx| emit(&weak, UiEvent::SetModel(value.clone()), cx))
-                })),
-            );
-    }
-    menu.into_any_element()
+        ))
+        .body(move |window, cx, close, menu_focus| {
+            let Some(entity) = weak.upgrade() else {
+                return div().into_any_element();
+            };
+            let data = crate::model_picker::ModelMenuData::from_workbench(entity.read(cx));
+            crate::model_picker::render_model_menu(
+                window,
+                cx,
+                &data,
+                &search,
+                &query,
+                &selected,
+                active.as_deref(),
+                crate::model_picker::MODEL_MENU_ID,
+                menu_focus,
+                crate::model_picker::ModelMenuHooks::for_workbench(&weak),
+                close,
+            )
+        })
+        .on_open_change(move |open, _window, cx| {
+            if open {
+                return;
+            }
+            if let Some(entity) = open_weak.upgrade() {
+                entity.update(cx, |wb, cx| {
+                    if wb.model_picker_active.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .into_any_element()
 }
 
 pub fn render_session_composer(
     wb: &Workbench,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &Context<Workbench>,
+    window: &mut my_gpui_kit::Window,
+    cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::config(cx).theme.palette;
     let input = wb.composer.as_ref().expect("composer initialized");
-    let mut root = div()
+    let root = div()
         .id("session-composer")
         .test_support()
         .flex_shrink_0()
-        .pr_4()
         .pb_2()
         .flex()
         .flex_col();
-    if let Some(pill) = wb.session_changes_pill.clone() {
-        root = root.child(pill);
-    }
-    root.child(attachment_drop_card(
+    let card = with_completion_keys(
         div()
             .w_full()
             .px_4()
@@ -2249,13 +2491,12 @@ pub fn render_session_composer(
                     .mt_2()
                     .border_t_1()
                     .border_color(p.border_subtle)
-                    .child(toolbar(wb, weak, cx)),
+                    .child(toolbar(wb, weak, window, cx)),
             ),
-        "session-drop-overlay",
         weak,
-        cx,
-    ))
-    .into_any_element()
+    );
+    root.child(attachment_drop_card(card, "session-drop-overlay", weak, cx))
+        .into_any_element()
 }
 
 fn more_menu(
@@ -2264,6 +2505,8 @@ fn more_menu(
 ) -> my_gpui_kit::AnyElement {
     let mut menu = Dropdown::new("welcome-more-menu", "更多")
         .width(px(220.0))
+        // 展开「模式」「人格」子菜单后约 16 行，放宽默认高度上限以免被裁剪。
+        .max_height(px(560.0))
         .placement(DropdownPlacement::TopEnd)
         .trigger(
             my_gpui_kit::MyIconButton::new("welcome-more-trigger", "Ellipsis")
@@ -2312,17 +2555,12 @@ fn more_menu(
         .into_iter()
         .map(|label| {
             let weak = weak.clone();
-            DropdownItem::new(label).on_click(move |_, cx| {
-                emit(&weak, UiEvent::SetMode(label.to_string()), cx)
-            })
+            DropdownItem::new(label)
+                .danger(label == "完全")
+                .on_click(move |_, cx| {
+                    emit(&weak, UiEvent::SetMode(label.to_string()), cx)
+                })
         })
-        .chain(std::iter::once({
-            let weak = weak.clone();
-            let fast = wb.active_fast_mode();
-            DropdownItem::new("快速模式")
-                .description(if fast { "已开启" } else { "已关闭" })
-                .on_click(move |_, cx| emit(&weak, UiEvent::SetFastMode(!fast), cx))
-        }))
         .chain(wb.active_slow_mode().map(|(slow, tip)| {
             let weak = weak.clone();
             DropdownItem::new(format!(
@@ -2397,6 +2635,21 @@ mod tests {
         (entity, window.into())
     }
 
+    /// 等弹出菜单的入场展开动画结束；动画中内容被裁剪不可点击。
+    fn settle_menu(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
     #[test]
     fn welcome_layout_order_width_project_row_and_toolbar() {
         assert_eq!(WELCOME_WIDTH, 680.0);
@@ -2445,7 +2698,6 @@ mod tests {
                 window.find("welcome-column").bounds().size.width <= px(WELCOME_WIDTH),
                 "welcome column must stay within its maximum width"
             );
-            assert!(window.try_find("welcome-worktree").is_some());
             assert!(window.try_find("welcome-lean").is_some());
             assert!(window.try_find("welcome-branch-trigger").is_some());
             for id in [
@@ -2487,6 +2739,36 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[test]
+    fn stop_button_glyph_stays_centered_at_fractional_scale() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.active_id = Some("s".into());
+            wb.running.insert("s".into(), true);
+            assert!(wb.active_busy());
+        });
+        cx.run_until_parked();
+        for scale in [1.25f32, 1.5, 1.75, 2.0] {
+            cx.simulate_window_scale_factor_change(window, scale);
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                let button = window.find("welcome-stop-button").bounds();
+                let glyph = window.find("welcome-stop-glyph").bounds();
+                assert_eq!(button.size, size(px(24.0), px(24.0)));
+                assert_eq!(glyph.size, size(px(8.0), px(8.0)));
+                let (left, right) = (glyph.left() - button.left(), button.right() - glyph.right());
+                let (top, bottom) = (glyph.top() - button.top(), button.bottom() - glyph.bottom());
+                assert!(
+                    (left - right).abs() < px(0.01) && (top - bottom).abs() < px(0.01),
+                    "scale={scale} button={button:?} glyph={glyph:?}"
+                );
+            })
+            .unwrap();
+        }
     }
 
     #[test]
@@ -2560,7 +2842,9 @@ mod tests {
             window.click("welcome-model-menu-trigger", cx);
             assert!(window.try_find("welcome-mode-menu-menu").is_none());
             assert!(window.try_find("welcome-model-menu-menu").is_some());
-            assert!(window.try_find("welcome-model-menu-item-0").is_some());
+            assert!(window
+                .try_find("welcome-model-menu-provider-常用")
+                .is_some());
             // 宽屏下「更多」收进次要簇，只有窄屏才出现。
             assert!(window.try_find("welcome-more-trigger").is_none());
         })
@@ -2582,6 +2866,10 @@ mod tests {
             assert!(window.try_find("welcome-mode-menu-trigger").is_none());
             assert!(window.try_find("welcome-persona-menu-trigger").is_none());
             window.click("welcome-more-trigger", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
             assert!(window.try_find("welcome-model-menu-menu").is_none());
             assert!(window.try_find("welcome-more-menu-menu").is_some());
             for id in [
@@ -2594,22 +2882,261 @@ mod tests {
             ] {
                 assert!(window.try_find(id).is_some(), "missing {id}");
             }
-            // 展开「模式」子菜单：4 个模式 + 快速模式。
+            // 展开「模式」子菜单：4 个模式，快速模式已隐藏。
             window.click("welcome-more-menu-item-5", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             for id in [
                 "welcome-more-menu-item-5-0",
                 "welcome-more-menu-item-5-1",
                 "welcome-more-menu-item-5-2",
                 "welcome-more-menu-item-5-3",
-                "welcome-more-menu-item-5-4",
             ] {
                 assert!(window.try_find(id).is_some(), "missing {id}");
             }
+            assert!(
+                window.try_find("welcome-more-menu-item-5-4").is_none(),
+                "快速模式应已隐藏"
+            );
             // 展开「人格」子菜单：至少包含默认人格项。
             window.click("welcome-more-menu-item-6", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
             assert!(
                 window.try_find("welcome-more-menu-item-6-0").is_some(),
                 "窄屏人格子菜单不得为空"
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn model_menu_prioritizes_frequent_and_auto_selects_single_provider() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.models = vec![
+                ("Pair A".into(), "pair/a".into()),
+                ("Pair B".into(), "pair/b".into()),
+                ("Solo".into(), "solo/only".into()),
+            ];
+            wb.model_choice_stats.insert("pair/a".into(), (1, 20));
+            wb.model_choice_stats.insert("pair/b".into(), (5, 30));
+            wb.model_choice_stats.insert("solo/only".into(), (2, 10));
+            wb.selected_model = "pair/a".into();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
+            for id in [
+                "welcome-model-menu-frequent-0",
+                "welcome-model-menu-frequent-1",
+                "welcome-model-menu-frequent-2",
+                "welcome-model-menu-provider-pair",
+                "welcome-model-menu-provider-solo",
+                "welcome-model-menu-model-pair-0",
+                "welcome-model-menu-model-pair-1",
+                "welcome-model-menu-manage",
+            ] {
+                assert!(window.try_find(id).is_some(), "缺失模型菜单项 {id}");
+            }
+            // 常用模型 / 供应商 / 模型 / 管理入口统一行高。
+            let heights: Vec<_> = [
+                "welcome-model-menu-frequent-0",
+                "welcome-model-menu-provider-pair",
+                "welcome-model-menu-provider-solo",
+                "welcome-model-menu-model-pair-0",
+                "welcome-model-menu-manage",
+            ]
+            .map(|id| window.find(id).bounds().size.height)
+            .to_vec();
+            assert!(
+                heights.windows(2).all(|pair| pair[0] == pair[1]),
+                "模型菜单行高必须统一: {heights:?}"
+            );
+            // 单模型供应商点击直接选中并收起菜单。
+            window.click("welcome-model-menu-provider-solo", cx);
+            assert!(window.try_find("welcome-model-menu-menu").is_none());
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
+            // 多模型供应商点击切换右侧模型面板，不关闭菜单。
+            window.click("welcome-model-menu-provider-pair", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-menu").is_some());
+            assert!(window.try_find("welcome-model-menu-model-pair-1").is_some());
+            window.click("welcome-model-menu-model-pair-1", cx);
+            assert!(window.try_find("welcome-model-menu-menu").is_none());
+        })
+        .unwrap();
+        // 搜索态：跨供应商平铺，匹配不到时给出空结果提示。
+        entity.update(&mut cx, |wb, _| wb.model_query = "solo".into());
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+            assert!(window.try_find("welcome-model-menu-search-0").is_some());
+            assert!(window.try_find("welcome-model-menu-search-1").is_none());
+            assert!(window
+                .try_find("welcome-model-menu-provider-pair")
+                .is_none());
+        })
+        .unwrap();
+        entity.update(&mut cx, |wb, _| wb.model_query = "no-such-model".into());
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-search-0").is_none());
+            assert!(window.try_find("welcome-model-menu-empty").is_some());
+            assert!(window.try_find("welcome-model-menu-manage").is_some());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn model_menu_keyboard_navigation_selects_and_closes() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.models = vec![
+                ("Pair A".into(), "pair/a".into()),
+                ("Pair B".into(), "pair/b".into()),
+            ];
+            wb.selected_model = "pair/a".into();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-menu").is_some());
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("welcome-model-menu-menu").is_none());
+        })
+        .unwrap();
+        // 搜索态：Enter 直接确认首个匹配项。
+        entity.update(&mut cx, |wb, _| wb.model_query = "Pair B".into());
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-search-0").is_some());
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("welcome-model-menu-menu").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn model_menu_search_input_arrows_select_rows() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        let (selected_tx, selected_rx) = std::sync::mpsc::channel();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&entity, move |_, event: &UiEvent, _| {
+                if let UiEvent::SetModel(value) = event {
+                    let _ = selected_tx.send(value.clone());
+                }
+            })
+        });
+        entity.update(&mut cx, |wb, _| {
+            wb.models = vec![
+                ("Pair A".into(), "pair/a".into()),
+                ("Pair B".into(), "pair/b".into()),
+            ];
+            wb.selected_model = "pair/a".into();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.click("welcome-model-menu-search", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_input(window, "Pair");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-search-0").is_some());
+            assert!(window.try_find("welcome-model-menu-search-1").is_some());
+            // 搜索框聚焦时方向键应移动到结果行，而不是被输入框吃掉。
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            selected_rx.try_recv().ok().as_deref(),
+            Some("pair/b"),
+            "搜索框聚焦时 down/down/enter 应选中第二项"
+        );
+    }
+
+    #[test]
+    fn model_menu_height_is_fixed_across_providers() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            let mut models: Vec<(String, String)> = (0..40)
+                .map(|i| (format!("mag-{i}"), format!("magpie/m{i}")))
+                .collect();
+            models.push(("One".into(), "solo/one".into()));
+            wb.models = models;
+            wb.selected_model = "solo/one".into();
+            wb.model_picker_active = None;
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-model-menu-trigger", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
+            let before = window.find("welcome-model-menu-menu").bounds().size.height;
+            window.click("welcome-model-menu-provider-magpie", cx);
+            window.render_frame(cx);
+            assert!(window
+                .try_find("welcome-model-menu-model-magpie-0")
+                .is_some());
+            let after = window.find("welcome-model-menu-menu").bounds().size.height;
+            assert_eq!(
+                before, after,
+                "切换供应商不得改变菜单高度，否则顶部锚定会抖动/闪烁"
             );
         })
         .unwrap();
@@ -2639,7 +3166,7 @@ mod tests {
         let labels: Vec<_> = welcome_actions(false).iter().map(|a| a.label()).collect();
         assert_eq!(
             labels,
-            vec!["终端", "Agent 管理", "用量统计", "历史任务", "定时任务"]
+            vec!["终端", "Agent 管理", "用量统计", "历史任务", "任务"]
         );
         let icons: Vec<_> = welcome_actions(false).iter().map(|a| a.icon()).collect();
         assert_eq!(
@@ -2775,6 +3302,70 @@ mod tests {
     }
 
     #[test]
+    fn slash_completion_keyboard_moves_selection_and_accepts() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.active_cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("welcome-input", cx);
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.input("/", cx);
+        })
+        .unwrap();
+        let (len, index, value) = entity.read_with(&cx, |wb, cx| {
+            (
+                wb.completion.len(),
+                wb.completion.index(),
+                wb.composer
+                    .as_ref()
+                    .map(|input| input.read(cx).value().to_string()),
+            )
+        });
+        assert!(len > 1, "输入 / 应展示多个命令，实际 {len}，value={value:?}");
+        assert_eq!(index, 0);
+        cx.update_window(window, |_, window, cx| window.press("down", cx))
+            .unwrap();
+        assert_eq!(
+            entity.read_with(&cx, |wb, _| wb.completion.index()),
+            1,
+            "下方向键应移动补全选中项"
+        );
+        cx.update_window(window, |_, window, cx| window.press("up", cx))
+            .unwrap();
+        assert_eq!(
+            entity.read_with(&cx, |wb, _| wb.completion.index()),
+            0,
+            "上方向键应回到第一项"
+        );
+        let expected = entity.read_with(&cx, |wb, _| {
+            wb.completion.values().get(1).cloned().unwrap_or_default()
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let (value, open) = entity.read_with(&cx, |wb, cx| {
+            (
+                wb.composer
+                    .as_ref()
+                    .map(|input| input.read(cx).value().to_string()),
+                !wb.completion.is_none(),
+            )
+        });
+        assert!(!open, "Enter 接受后应关闭补全菜单");
+        assert!(
+            value.unwrap_or_default().starts_with(&expected),
+            "输入框应替换为选中的命令"
+        );
+    }
+
+    #[test]
     fn temp_prompts_render_add_and_remove_in_welcome() {
         let mut cx = TestAppContext::single();
         let (entity, window) = open(&mut cx);
@@ -2897,7 +3488,6 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("welcome-remote-history").is_some());
             assert!(window.try_find("welcome-branch-trigger").is_none());
-            assert!(window.try_find("welcome-worktree").is_none());
             assert!(window.try_find("welcome-lean").is_none());
         })
         .unwrap();
@@ -2909,7 +3499,6 @@ mod tests {
         let (entity, window) = open(&mut cx);
         entity.update(&mut cx, |wb, _| {
             wb.active_cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
-            wb.worktree = false;
             wb.git = crate::project_ops::GitInspection {
                 is_repo: true,
                 branches: vec![
@@ -2929,13 +3518,47 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click("welcome-branch-trigger", cx);
-            window.click("welcome-branch-item-4", cx);
+        })
+        .unwrap();
+        settle_menu(&mut cx, window);
+        cx.update_window(window, |_, window, cx| {
+            window.click("welcome-branch-item-3", cx);
         })
         .unwrap();
         cx.run_until_parked();
         entity.update(&mut cx, |wb, _| {
             assert_eq!(wb.selected_branch.as_deref(), Some("feat/x"));
-            assert!(wb.worktree, "选中非当前分支应自动开启 worktree");
+            assert_eq!(
+                wb.selected_branch_mode,
+                crate::project_ops::WorktreeMode::Existing,
+                "选中非当前分支应按 worktree 模式开会话"
+            );
         });
+    }
+
+    #[test]
+    fn welcome_task_entry_shows_idle_badges_and_idle_button() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.idle_badges = (3, 2);
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-action-schedules").is_some());
+            assert!(window.try_find("welcome-idle-button").is_some());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn highlighted_label_survives_case_mapping_length_change() {
+        let hit = my_gpui_kit::hsla(0.0, 0.0, 1.0, 1.0);
+        let base = my_gpui_kit::hsla(0.0, 0.0, 0.5, 1.0);
+        // ranges 来自小写串 "i̇stanbul"（İ 小写后 3 字节）；原串 "İstanbul" 的 İ 只有 2 字节，
+        // 直接按区间切片会落在字符中间 panic；修复后回退到字符边界
+        let spans = highlighted_label("İstanbul", &[(0, 3)], hit, base);
+        assert!(!spans.is_empty());
     }
 }

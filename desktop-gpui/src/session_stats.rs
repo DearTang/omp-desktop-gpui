@@ -71,7 +71,7 @@ impl SessionStats {
 
 impl Render for SessionStats {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let workbench = self.workbench.read(cx);
         let open = workbench.stats_open;
         // 右键「会话统计」指定的项目优先，否则统计当前项目；副标只写项目名（Tauri projectName）。
@@ -136,7 +136,6 @@ impl Render for SessionStats {
         my_gpui_kit::MyDialog::new("session-stats-dialog", "项目会话统计")
             .size(my_gpui_kit::DialogSize::Sm)
             .open(open)
-            .body_max_height(520.0)
             .on_close({
                 let close = close.clone();
                 move |_, cx| {

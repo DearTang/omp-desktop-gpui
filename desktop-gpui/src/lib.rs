@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod agent_panels;
 pub mod app;
 pub mod app_control_dialog;
@@ -8,10 +10,10 @@ pub mod capslock_banner;
 pub mod capslock_hint;
 pub mod command_palette;
 pub mod compact_menu;
+pub mod control;
 pub mod completion_notice;
 pub mod connection_banner;
 pub mod dialogs;
-pub mod dropdown;
 pub mod events;
 pub mod extension_widgets;
 pub mod file_tree_panel;
@@ -23,14 +25,21 @@ pub mod git_panel;
 pub mod goal_dialog;
 pub mod home_dialogs;
 pub mod live_sessions;
+pub mod logging;
 pub mod management;
 pub mod mcp_pending;
 pub mod memories_panel;
+pub mod model_picker;
+pub mod model_preset_dialog;
+pub mod jobs_panel;
 pub mod oneshot;
+pub mod overlay;
 pub mod perf_panel;
+pub mod process_display;
 pub mod project_ops;
 pub mod queue_consolidation;
 pub mod queue_panel;
+pub mod quota_store;
 pub mod question_history;
 pub mod session_panels;
 pub mod reliability;
@@ -46,6 +55,7 @@ pub mod session_stats;
 pub mod svg_chart;
 pub mod settings;
 pub mod terminal_run;
+pub mod telemetry_sink;
 pub mod ui_request;
 pub mod sidebar_actions;
 pub mod sidebar_model;
@@ -83,18 +93,41 @@ pub fn install_runtime(dirs: AppDirs) {
         return;
     }
     omp_core::app_state::initialize(&dirs);
+    if let Err(error) = omp_core::desktop_transfer::sync_from_webview(&dirs) {
+        log::info!("跳过 omp desktop 共享数据同步：{error}");
+    }
+    if let Err(error) = crate::settings::store::sync_settings_from_webview(&dirs) {
+        log::info!("跳过 omp desktop 设置同步：{error}");
+    }
+    if let Err(error) = omp_core::control::install_skill(&dirs) {
+        log::warn!("安装应用控制技能说明失败：{error}");
+    }
     if omp_core::host::install(
-        RuntimeHost::new(dirs.clone(), crate::events::sink())
-            .with_attachments(std::sync::Arc::new(DesktopAttachments)),
+        telemetry_sink::install(
+            &dirs,
+            RuntimeHost::new(dirs.clone(), crate::events::sink())
+                .with_attachments(std::sync::Arc::new(DesktopAttachments)),
+        ),
     )
     .is_err()
     {
         return;
     }
     crate::settings::store::install_proxy(&dirs);
+    static CROSS_SESSION_BRIDGE: std::sync::OnceLock<
+        omp_core::cross_session_bridge::CrossSessionBridgeGuard,
+    > = std::sync::OnceLock::new();
+    if CROSS_SESSION_BRIDGE.get().is_none() {
+        match omp_core::cross_session_bridge::initialize(omp_core::agent::shared_registry()) {
+            Ok(guard) => {
+                let _ = CROSS_SESSION_BRIDGE.set(guard);
+            }
+            Err(error) => log::warn!("启动跨项目协作桥失败：{error}"),
+        }
+    }
 }
 
-/// 会话启动附件：app-control 与跨会话协作扩展，经 env 把配置传给扩展。
+/// 会话启动附件：跨会话协作扩展，经 env 把配置传给扩展。
 struct DesktopAttachments;
 
 impl omp_core::host::SessionAttachments for DesktopAttachments {
@@ -103,46 +136,29 @@ impl omp_core::host::SessionAttachments for DesktopAttachments {
         _tab_id: &str,
         cwd: &str,
         cross_session_depth: u32,
-        disable_app_control: bool,
+        _disable_app_control: bool,
     ) -> Vec<(String, Vec<(String, String)>)> {
         let Some(host) = omp_core::host::try_host() else {
             return Vec::new();
         };
         let dirs = host.dirs();
         let mut result = Vec::new();
-        if !disable_app_control {
-            let settings = omp_core::app_control::settings_get(dirs).unwrap_or_default();
-            if settings.enabled {
-                if let Err(error) = omp_core::app_control::ensure_extension() {
-                    log::warn!("安装主窗动作扩展失败 tab={_tab_id}: {error}");
-                } else if let Ok(path) = omp_core::app_control::extension_path() {
-                    let env = omp_core::app_control::attachment_env(&settings, cwd);
-                    result.push((path.to_string_lossy().into_owned(), env));
-                }
-            }
-        }
+
         if cross_session_depth == 0 {
             let values = crate::settings::store::load(dirs).unwrap_or_default();
-            if values.cross_session {
-                let projects = crate::app_ui_actions::local_project_candidates(
-                    dirs,
-                    Some(cwd),
-                    &[],
-                );
-                let config = omp_core::cross_session::CrossSessionSyncConfig {
-                    enabled: true,
-                    default_mode: values.cross_session_mode.clone(),
-                    output_language: values.output_language.clone(),
-                    projects: omp_core::cross_session::collect_local_projects(
-                        &projects,
-                        Some(cwd),
-                        &[],
-                    ),
-                };
+            let config =
+                crate::app_ui_actions::cross_session_config(dirs, &values, Some(cwd));
+            if let Err(error) = omp_core::cross_session_bridge::sync_config(&config) {
+                log::warn!("同步跨会话配置失败 tab={_tab_id}: {error}");
+            } else if values.cross_session {
                 if let Err(error) = omp_core::cross_session::ensure_extension() {
                     log::warn!("安装跨会话扩展失败 tab={_tab_id}: {error}");
                 } else if let Ok(path) = omp_core::cross_session::extension_path() {
-                    let env = omp_core::cross_session::attachment_env(&config);
+                    let env = omp_core::cross_session_bridge::attachment_env(
+                        _tab_id,
+                        cwd,
+                        cross_session_depth,
+                    );
                     result.push((path.to_string_lossy().into_owned(), env));
                 }
             }

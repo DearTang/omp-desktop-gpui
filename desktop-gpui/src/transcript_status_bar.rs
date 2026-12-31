@@ -1,76 +1,24 @@
-//! 转录区顶部状态条：对齐 Tauri `TranscriptPane` 的状态点、模型/思考/上下文读数、
-//! 三态折叠、历史芯片、用量限制、取消重试、导出 HTML，以及上下文 / 能力 Popover。
+//! 转录区顶部状态条：会话状态呼吸点、用时/速度/本会话用量读数、
+//! 极速模式、历史芯片、用量限制、取消重试，以及上下文 / 能力 Popover。
+
+use std::time::Duration;
 
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, App, Entity, InteractiveElement as _,
-    IntoElement as _,
-    MyButton, MyPopover, MyTooltip, ParentElement as _, PopoverPlacement, Styled as _,
-    TestSupportExt as _, Window,
+    div, prelude::FluentBuilder as _, px, tabular_digits, Animation, AnimationExt as _, AnyElement,
+    App, Entity, InteractiveElement as _, IntoElement as _, MyButton, MyPopover, MyTooltip,
+    ParentElement as _, PopoverPlacement, Styled as _, TestSupportExt as _, Window,
 };
 use omp_core::session_transcript::Transcript;
-use omp_core::turn_stats::{format_duration_long, format_token_count};
+use omp_core::turn_stats::{
+    average_tokens_per_second, format_duration_long, format_token_count,
+    format_tokens_per_second,
+};
+use omp_core::usage::SessionLedger;
 
-use crate::session_panels;
 use crate::session_actor::Command;
+use crate::session_panels;
 use crate::transcript_view::TranscriptView;
-use crate::workbench::{UiEvent, Workbench};
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-/// 状态条状态机：状态点文案与颜色、重试倒计时、恢复阶段、顾问追赶。
-pub(crate) fn status_info(
-    starting: bool,
-    transcript: &Transcript,
-    now: i64,
-) -> (String, bool, bool) {
-    if starting {
-        return ("启动中".into(), false, false);
-    }
-    if transcript.compacting {
-        return (
-            transcript
-                .compaction_label
-                .clone()
-                .unwrap_or_else(|| "正在压缩上下文".into()),
-            false,
-            false,
-        );
-    }
-    let retry_active = transcript.retrying
-        || transcript.retry_in_flight
-        || transcript.retry_deadline.is_some_and(|deadline| deadline > now);
-    if retry_active {
-        let label = if transcript.retry_in_flight {
-            "重试中…".to_string()
-        } else if let Some(deadline) = transcript.retry_deadline.filter(|deadline| *deadline > now) {
-            format!("{} 秒后重试", ((deadline - now + 999) / 1000).max(1))
-        } else {
-            match (transcript.retry_attempt, transcript.retry_max) {
-                (Some(attempt), Some(max)) => format!("重试中 {attempt}/{max}"),
-                (Some(attempt), None) => format!("重试中（第 {attempt} 次）"),
-                _ => "重试中".to_string(),
-            }
-        };
-        return (label, true, false);
-    }
-    match transcript.recovery_phase.as_deref() {
-        Some("recovering") => return ("恢复中".into(), false, false),
-        Some("failed") => return ("恢复失败".into(), true, false),
-        _ => {}
-    }
-    if transcript.advisor_catchup {
-        return ("顾问追赶中".into(), false, false);
-    }
-    if transcript.busy || transcript.awaiting_response {
-        return ("运行中".into(), false, false);
-    }
-    ("空闲".into(), false, false)
-}
+use crate::workbench::Workbench;
 
 /// 上下文占用色阶：≥70 warning、≥85 alert、≥90 danger（对齐 Tauri）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,7 +66,7 @@ pub(crate) fn status_hide_level(width: f32, previous: u8) -> u8 {
     level
 }
 
-/// 历史芯片三态：错误（重试）/ 加载中 / 截断（查看完整会话）。
+/// 历史芯片三态：错误 / 加载中 / 截断。
 pub(crate) enum HistoryChip {
     Error(String),
     Loading { loaded: u32, total: u32 },
@@ -144,6 +92,146 @@ pub(crate) fn history_chip(transcript: &Transcript) -> Option<HistoryChip> {
     }
 }
 
+/// 会话状态条三态：运行中 / 已完成 / 异常。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionStatus {
+    Running,
+    Done,
+    Failed,
+}
+
+impl SessionStatus {
+    pub(crate) fn from_state(running: bool, abnormal: bool) -> Self {
+        if running {
+            Self::Running
+        } else if abnormal {
+            Self::Failed
+        } else {
+            Self::Done
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Running => "运行中",
+            Self::Done => "已完成",
+            Self::Failed => "异常",
+        }
+    }
+
+    pub(crate) fn color(self, p: &my_gpui_kit::theme::Palette) -> my_gpui_kit::Hsla {
+        match self {
+            Self::Running => p.success_text,
+            Self::Done => p.warning_text,
+            Self::Failed => p.danger_text,
+        }
+    }
+
+    pub(crate) fn pulses(self) -> bool {
+        matches!(self, Self::Running)
+    }
+}
+
+fn session_status_dot(
+    session: &str,
+    status: SessionStatus,
+    color: my_gpui_kit::Hsla,
+    cx: &App,
+) -> AnyElement {
+    let dot = div()
+        .id("transcript-status-dot")
+        .test_support()
+        .flex_none()
+        .w(px(10.0))
+        .h(px(10.0))
+        .flex()
+        .items_center()
+        .justify_center();
+    if status.pulses() && my_gpui_kit::motion_enabled(cx) {
+        dot.with_animation(
+            format!("transcript-status-pulse-{session}"),
+            Animation::new(Duration::from_millis(1600))
+                .repeat()
+                .with_easing(gpui::ease_in_out),
+            move |this, delta| {
+                let wave = 1.0 - (2.0 * delta - 1.0).abs();
+                this.opacity(0.3 + 0.7 * wave).child(
+                    div()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded(px(999.0))
+                        .bg(color),
+                )
+            },
+        )
+        .into_any_element()
+    } else {
+        dot.child(
+            div()
+                .w(px(7.0))
+                .h(px(7.0))
+                .rounded(px(999.0))
+                .bg(color),
+        )
+        .into_any_element()
+    }
+}
+
+/// 状态条左侧读数：top/bottom 同一 usage 口径；平均速度按实际生成耗时计算。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StatusReadouts {
+    pub elapsed_ms: i64,
+    pub total_tokens: i64,
+    pub avg_speed: Option<String>,
+    pub current_speed: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn session_readouts(
+    ledger: Option<&SessionLedger>,
+    stats_output: u64,
+    fallback_duration: i64,
+    fallback_tokens: i64,
+    fallback_output_tokens: i64,
+    fallback_output_ms: i64,
+    turn_duration_ms: Option<i64>,
+    live_speed: Option<f64>,
+    running: bool,
+) -> StatusReadouts {
+    let ledger_elapsed = ledger.map(|ledger| ledger.elapsed_ms).unwrap_or(0);
+    let elapsed_ms = turn_duration_ms.unwrap_or_else(|| ledger_elapsed.max(fallback_duration));
+    let ledger_total = ledger.map(|ledger| ledger.tokens.total as i64).unwrap_or(0);
+    let total_tokens = ledger_total.max(fallback_tokens);
+    let ledger_output = ledger.map(|ledger| ledger.tokens.output as i64).unwrap_or(0);
+    let output_tokens = if fallback_output_tokens > 0 {
+        fallback_output_tokens
+    } else if ledger_output > 0 {
+        ledger_output
+    } else {
+        stats_output as i64
+    };
+    let speed_ms = if fallback_output_ms > 0 {
+        fallback_output_ms
+    } else {
+        elapsed_ms
+    };
+    let avg_speed = (speed_ms > 0 && output_tokens > 0).then(|| {
+        format_tokens_per_second(average_tokens_per_second(output_tokens, speed_ms))
+    });
+    let live_speed = live_speed.filter(|speed| speed.is_finite() && *speed >= 0.0);
+    let current_speed = match live_speed {
+        Some(speed) if running || speed > 0.0 => Some(format_tokens_per_second(speed)),
+        None if running => Some("0".to_string()),
+        _ => None,
+    };
+    StatusReadouts {
+        elapsed_ms,
+        total_tokens,
+        avg_speed,
+        current_speed,
+    }
+}
+
 pub fn render_status_bar(
     workbench: Entity<Workbench>,
     view: Entity<TranscriptView>,
@@ -151,70 +239,45 @@ pub fn render_status_bar(
     now: i64,
     total_duration: i64,
     total_tokens: i64,
-    exporting_html: bool,
+    total_output_tokens: i64,
+    total_output_duration_ms: i64,
     hide_level: u8,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
 
     let (
-        message_count,
-        total_tokens_display,
-        status_label,
-        status_warning,
-        model,
-        thinking,
-        context,
+        context_used,
+        context_window,
         context_percent,
         usage_limit,
         history,
-        speed,
-        prose_only,
-        force_expanded,
+        history_busy,
         retry_active,
         context_open,
         capability_open,
         fast,
+        plan_mode,
+        compaction,
+        readouts,
+        status,
+        running,
     ) = {
         let wb = workbench.read(cx);
         let Some(transcript) = wb.transcripts.get(&session) else {
             return div().into_any_element();
         };
-        let starting = wb.is_session_starting(&session)
-            && transcript.messages.is_empty()
-            && !transcript.busy
-            && !transcript.awaiting_response
-            && !transcript.compacting
-            && !transcript.retrying
-            && transcript.last_error.is_none();
-        let (status_label, status_warning, _) = status_info(starting, transcript, now);
-        let model = transcript
-            .model
-            .clone()
-            .or_else(|| Some(wb.selected_model.clone()))
-            .filter(|model| !model.is_empty());
-        let thinking = transcript
-            .thinking_level
-            .clone()
-            .or_else(|| Some(wb.thinking.clone()))
-            .filter(|level| !level.is_empty());
+        let context_used = transcript.context_tokens;
+        let context_window = transcript.context_window;
         let context_percent = transcript.context_percent.or_else(|| {
-            match (transcript.context_tokens, transcript.context_window) {
+            match (context_used, context_window) {
                 (Some(tokens), Some(window)) if window > 0 => {
                     Some(tokens as f64 / window as f64 * 100.0)
                 }
                 _ => None,
             }
         });
-        let context = context_percent
-            .map(|percent| format!("上下文 {:.1}%", percent))
-            .or_else(|| match (transcript.context_tokens, transcript.context_window) {
-                (Some(tokens), None) => {
-                    Some(format!("上下文 {} tok", format_token_count(tokens as i64)))
-                }
-                _ => None,
-            });
         let usage_limit = transcript.usage_limit.as_ref().map(|limit| {
             let label = match limit.stage.as_str() {
                 "wrap_up" => "收尾宽限".to_string(),
@@ -234,92 +297,234 @@ pub fn render_status_bar(
             }
             (label, detail)
         });
+        let plan_mode = transcript.plan_mode_enabled;
+        let compaction = transcript.compaction_boundaries;
         let history = history_chip(transcript);
-        let speed = transcript
-            .tokens_per_second
-            .filter(|speed| speed.is_finite() && *speed > 0.0)
-            .map(|speed| omp_core::turn_stats::format_tokens_per_second(speed));
-        let ui = wb.session_ui.peek(&session);
-        let prose_only = ui.is_some_and(|state| state.prose_only);
-        let force_expanded = ui.and_then(|state| state.force_expanded);
+        let history_busy = transcript.history_loading;
         let retry_active = (transcript.retrying
             || transcript.retry_in_flight
             || transcript.retry_deadline.is_some_and(|deadline| deadline > now))
             && !wb.running.get(&session).copied().unwrap_or(false);
-        (
-            transcript.messages.len(),
+        let running = wb.running.get(&session).copied().unwrap_or(false)
+            || wb.is_session_starting(&session)
+            || transcript.busy
+            || transcript.awaiting_response
+            || transcript.compacting
+            || transcript.advisor_catchup
+            || transcript.recovery_phase.as_deref() == Some("recovering")
+            || retry_active;
+        let abnormal = wb.is_abnormal_session(&session)
+            || wb.connection_lost.contains(&session)
+            || transcript.recovery_phase.as_deref() == Some("failed");
+        let status = SessionStatus::from_state(running, abnormal);
+        let streaming = transcript
+            .messages
+            .iter()
+            .any(|message| message.role == "assistant" && message.streaming);
+        let engine_speed = transcript
+            .tokens_per_second
+            .filter(|speed| speed.is_finite() && *speed > 0.0);
+        let rolling_speed = wb.token_speed_now(now);
+        let live_speed = if streaming {
+            engine_speed.or(rolling_speed)
+        } else if running {
+            rolling_speed.filter(|speed| *speed > 0.0)
+        } else {
+            engine_speed
+        };
+        // 只在本轮确实进行时算“当前回合用时”：压缩、顾问追赶、启动中不算回合。
+        let turn_active = transcript.busy
+            || transcript.awaiting_response
+            || transcript.retrying
+            || transcript.retry_in_flight
+            || transcript.retry_deadline.is_some_and(|deadline| deadline > now)
+            || (wb.running.get(&session).copied().unwrap_or(false)
+                && !transcript.compacting
+                && !transcript.advisor_catchup
+                && transcript.recovery_phase.is_none());
+        let turn_duration_ms = if turn_active {
+            transcript
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .filter(|message| message.created_at > 0)
+                .map(|message| (now - message.created_at).max(0))
+        } else {
+            None
+        };
+        let readouts = session_readouts(
+            wb.session_ledger.as_ref(),
+            wb.session_stats.as_ref().map(|stats| stats.output).unwrap_or(0),
+            total_duration,
             total_tokens,
-            status_label,
-            status_warning,
-            model,
-            thinking,
-            context,
+            total_output_tokens,
+            total_output_duration_ms,
+            turn_duration_ms,
+            live_speed,
+            running,
+        );
+        (
+            context_used,
+            context_window,
             context_percent,
             usage_limit,
             history,
-            speed,
-            prose_only,
-            force_expanded,
+            history_busy,
             retry_active,
             wb.context_open,
             wb.capability_open,
             wb.active_fast_mode(),
+            plan_mode,
+            compaction,
+            readouts,
+            status,
+            running,
         )
     };
-    let _ = message_count;
-    let avg_speed = (total_duration > 0 && total_tokens > 0).then(|| {
-        omp_core::turn_stats::format_tokens_per_second(
-            omp_core::turn_stats::average_tokens_per_second(total_tokens, total_duration),
-        )
-    });
-    let speed_label = match (&avg_speed, &speed) {
-        (Some(avg), Some(now)) => Some(format!("均 {avg} ｜ 现 {now}")),
-        (None, Some(now)) => Some(format!("现 {now}")),
-        (Some(avg), None) => Some(format!("均 {avg}")),
-        (None, None) => None,
-    };
-    let speed_tip = format!(
-        "平均速度 = 本会话累计 tokens / 累计运行时长；当前速度取引擎最近一次上报。均 {} ｜ 现 {}",
-        avg_speed.as_deref().unwrap_or("—"),
-        speed.as_deref().unwrap_or("—")
-    );
-    let status_color = if status_label == "恢复失败" {
-        p.danger_text
-    } else if status_warning {
-        p.warning
-    } else if status_label == "空闲" {
-        p.text_tertiary
-    } else {
-        p.accent
-    };
+
     let context_color = match context_percent.map(context_tone) {
         Some(ContextTone::Danger) => p.danger_text,
         Some(ContextTone::Alert) => p.warning_text,
         Some(ContextTone::Warning) => p.warning_text,
-        _ => p.text_tertiary,
+        _ => p.accent,
     };
     let context_alert = context_percent.is_some_and(|percent| percent >= 85.0);
-    let context_tooltip = context_percent.map(|percent| {
-        let used = workbench
-            .read(cx)
-            .transcripts
-            .get(&session)
-            .and_then(|transcript| transcript.context_tokens);
-        let window_tokens = workbench
-            .read(cx)
-            .transcripts
-            .get(&session)
-            .and_then(|transcript| transcript.context_window);
-        match (used, window_tokens) {
-            (Some(used), Some(window)) => format!(
-                "上下文占用 {:.1}%（{} / {} tok）",
-                percent,
-                format_token_count(used as i64),
-                format_token_count(window as i64)
-            ),
-            _ => format!("上下文占用 {:.1}%", percent),
+    let context_label = match (context_used, context_window) {
+        (Some(used), Some(window)) if used > 0 && window > 0 => format!(
+            "{}/{}",
+            format_token_count(used as i64),
+            format_token_count(window as i64)
+        ),
+        _ => context_percent
+            .map(|percent| format!("{percent:.1}%"))
+            .unwrap_or_else(|| "—".into()),
+    };
+    let context_tooltip = match (context_used, context_window, context_percent) {
+        (Some(used), Some(window), Some(percent)) => format!(
+            "上下文容量 {:.1}%（{} / {} tok）",
+            percent,
+            format_token_count(used as i64),
+            format_token_count(window as i64)
+        ),
+        (_, _, Some(percent)) => format!("上下文容量 {:.1}%", percent),
+        _ => "上下文容量".into(),
+    };
+    let context_fill = context_percent
+        .map(|percent| ((percent / 100.0).clamp(0.0, 1.0) * 44.0) as f32)
+        .unwrap_or(0.0);
+
+    let history_kind = history.as_ref();
+    let history_action = if history_busy {
+        None
+    } else {
+        match history_kind {
+            Some(HistoryChip::Error(_)) => Some((false, "重试")),
+            Some(HistoryChip::Truncated { .. }) => Some((true, "查看完整会话")),
+            _ => None,
         }
-    });
+    };
+
+    let status_color = status.color(&p);
+    let mut readouts_group = div()
+        .id("transcript-readouts")
+        .test_support()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_3()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .id("transcript-session-status")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(status_color)
+                .child(session_status_dot(&session, status, status_color, cx))
+                .child(
+                    div()
+                        .id("transcript-status-label")
+                        .test_support()
+                        .child(status.label()),
+                )
+                .when(
+                    readouts.elapsed_ms > 0 && hide_level < 3,
+                    |this| {
+                        this.child(
+                            MyTooltip::new(
+                                "transcript-duration-tip",
+                                if running {
+                                    "当前回合用时（从本轮提问起算）"
+                                } else {
+                                    "本会话累计用时（各问题耗时之和，不含提问间空闲）"
+                                },
+                            )
+                            .child(
+                                div()
+                                    .id("transcript-duration")
+                                    .font_features(tabular_digits())
+                                    .child(format_duration_long(readouts.elapsed_ms)),
+                            ),
+                        )
+                    },
+                ),
+        );
+    if (readouts.avg_speed.is_some() || readouts.current_speed.is_some()) && hide_level < 2 {
+        readouts_group = readouts_group.child(
+            div()
+                .id("transcript-speed")
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .font_features(tabular_digits())
+                .when_some(readouts.avg_speed.clone(), |this, avg| {
+                    this.child(
+                        MyTooltip::new(
+                            "transcript-speed-avg-tip",
+                            "平均速度：输出 token ÷ 模型实际生成耗时（不含工具执行与等待；无生成耗时数据时退回累计用时）",
+                        )
+                        .child(div().child(format!("均 {avg} tok/s"))),
+                    )
+                })
+                .when(
+                    readouts.avg_speed.is_some() && readouts.current_speed.is_some(),
+                    |this| this.child(div().child("|")),
+                )
+                .when_some(readouts.current_speed.clone(), |this, now| {
+                    this.child(
+                        MyTooltip::new(
+                            "transcript-speed-now-tip",
+                            "实时速度：引擎上报的当前吐字速度或最近 3 秒输出增量；思考/工具阶段为 0",
+                        )
+                        .child(div().child(format!("现 {now} tok/s"))),
+                    )
+                }),
+        );
+    }
+    if readouts.total_tokens > 0 && hide_level < 6 {
+        readouts_group = readouts_group.child(
+            MyTooltip::new(
+                "transcript-tokens-tip",
+                "本会话累计用量（含输入、输出与缓存读写；与底部同口径）",
+            )
+            .child(
+                div()
+                    .id("transcript-tokens")
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .font_features(tabular_digits())
+                    .child(format!(
+                        "本会话 {} tokens",
+                        format_token_count(readouts.total_tokens)
+                    )),
+            ),
+        );
+    }
 
     let mut bar = div()
         .id("transcript-status-bar")
@@ -333,61 +538,8 @@ pub fn render_status_bar(
         .border_b_1()
         .border_color(p.border_subtle)
         .bg(p.bg_surface)
-        .child(
-            div()
-                .id("transcript-status-dot")
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(div().w(px(7.0)).h(px(7.0)).rounded(px(999.0)).bg(status_color))
-                .child(div().text_xs().text_color(p.text_secondary).child(status_label)),
-        )
-        .when_some(model, |this, model| {
-            this.child(
-                div()
-                    .id("transcript-model")
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child(model),
-            )
-        })
-        .when(hide_level < 1, |this| {
-            this.when_some(thinking, |this, thinking| {
-                this.child(
-                    div()
-                        .id("transcript-thinking")
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child(format!("思考 {thinking}")),
-                )
-            })
-        })
-        .when_some(context, |this, context| {
-            let item = div()
-                .id("transcript-context")
-                .text_xs()
-                .text_color(context_color)
-                .child(context);
-            match context_tooltip {
-                Some(tip) => this.child(MyTooltip::new("transcript-context-tip", tip).child(item)),
-                None => this.child(item),
-            }
-        })
-        .when(hide_level < 3, |this| {
-            this.when_some(speed_label.clone(), |this, speed| {
-                this.child(
-                    MyTooltip::new("transcript-speed-tip", speed_tip.clone())
-                        .child(
-                            div()
-                                .id("transcript-speed")
-                                .text_xs()
-                                .text_color(p.text_tertiary)
-                                .child(speed),
-                        ),
-                )
-            })
-        })
-        .when(fast && hide_level < 4, |this| {
+        .child(readouts_group)
+        .when(fast, |this| {
             this.child(
                 div()
                     .id("transcript-fast-mode")
@@ -396,75 +548,24 @@ pub fn render_status_bar(
                     .bg(p.accent_subtle)
                     .text_xs()
                     .text_color(p.accent)
-                    .child("快速模式"),
+                    .child("极速模式"),
             )
         })
-        .when(hide_level < 5, |this| {
-            this.when_some(usage_limit, |this, (label, detail)| {
-                this.child(
-                    MyTooltip::new("transcript-usage-limit-tip", detail).child(
-                        div()
-                            .id("transcript-usage-limit")
-                            .text_xs()
-                            .text_color(p.warning_text)
-                            .child(label),
-                    ),
-                )
-            })
-        })
-        .when_some(history, |this, chip| {
+        .when(hide_level < 4 || plan_mode, |this| {
             let workbench = workbench.clone();
-            match chip {
-                HistoryChip::Error(error) => this.child(
-                    MyTooltip::new("transcript-history-tip", error).child(
-                        MyButton::new("transcript-history-chip")
-                            .label("重试")
-                            .small()
-                            .on_click(move |_, cx| {
-                                let task_id = workbench.read(cx).active_id.clone().unwrap_or_default();
-                                workbench.update(cx, |wb, cx| {
-                                    let _ = wb.actor.send(Command::ReloadHistory {
-                                        task_id,
-                                        full: false,
-                                    });
-                                    cx.notify();
-                                });
-                            }),
-                    ),
-                ),
-                HistoryChip::Loading { loaded, total } => this.child(
-                    div()
-                        .id("transcript-history-chip")
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child(format!("正在加载历史 {loaded}/{total}")),
-                ),
-                HistoryChip::Truncated { retained, total } => {
-                    let workbench = workbench.clone();
-                    this.child(
-                        MyTooltip::new(
-                            "transcript-history-tip",
-                            format!("历史已截断，当前保留 {retained}/{total} 条"),
-                        )
-                        .child(
-                            MyButton::new("transcript-history-chip")
-                                .label("查看完整会话")
-                                .small()
-                                .on_click(move |_, cx| {
-                                    let task_id =
-                                        workbench.read(cx).active_id.clone().unwrap_or_default();
-                                    workbench.update(cx, |wb, cx| {
-                                        let _ = wb.actor.send(Command::ReloadHistory {
-                                            task_id,
-                                            full: true,
-                                        });
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                    )
-                }
-            }
+            this.child(
+                MyButton::new("transcript-plan-mode")
+                    .label(if plan_mode { "计划模式 开" } else { "计划模式" })
+                    .small()
+                    .tooltip(if plan_mode {
+                        "计划模式已开启（omp /plan）；点击发送 /plan off 关闭"
+                    } else {
+                        "点击发送 /plan on 开启 omp 计划模式"
+                    })
+                    .on_click(move |_, cx| {
+                        workbench.update(cx, |wb, cx| wb.toggle_plan_mode(cx));
+                    }),
+            )
         })
         .when(retry_active, |this| {
             let workbench = workbench.clone();
@@ -487,7 +588,71 @@ pub fn render_status_bar(
                     }),
             )
         })
-        .when(context_alert && hide_level < 5, |this| {
+        .when_some(usage_limit, |this, (label, detail)| {
+            this.child(
+                MyTooltip::new("transcript-usage-limit-tip", detail).child(
+                    div()
+                        .id("transcript-usage-limit")
+                        .text_xs()
+                        .text_color(p.warning_text)
+                        .child(label),
+                ),
+            )
+        })
+        .when(hide_level < 5, |this| {
+            this.when_some(history.as_ref(), |this, chip| match chip {
+                HistoryChip::Error(error) => this.child(
+                    MyTooltip::new(
+                        "transcript-history-tip",
+                        format!("历史未完整加载，对话可能不连续：{error}"),
+                    )
+                    .child(
+                        div()
+                            .id("transcript-history-chip")
+                            .text_xs()
+                            .text_color(p.warning_text)
+                            .child("历史未完整加载"),
+                    ),
+                ),
+                HistoryChip::Loading { loaded, total } => this.child(
+                    div()
+                        .id("transcript-history-chip")
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("加载历史 {loaded}/{total}")),
+                ),
+                HistoryChip::Truncated { retained, total } => this.child(
+                    MyTooltip::new(
+                        "transcript-history-tip",
+                        format!("已加载最近 {retained} 条，更早的 {total} 条未载入内存"),
+                    )
+                    .child(
+                        div()
+                            .id("transcript-history-chip")
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(format!("已加载 {retained}/{total}")),
+                    ),
+                ),
+            })
+        })
+        .when_some(history_action.filter(|_| hide_level < 5), |this, (full, label)| {
+            let workbench = workbench.clone();
+            this.child(
+                MyButton::new("transcript-history-action")
+                    .label(label)
+                    .small()
+                    .on_click(move |_, cx| {
+                        let task_id = workbench.read(cx).active_id.clone().unwrap_or_default();
+                        workbench.update(cx, |wb, cx| {
+                            let _ = wb.actor.send(Command::ReloadHistory { task_id, full });
+                            cx.notify();
+                        });
+                    }),
+            )
+        })
+        .child(div().flex_1())
+        .when(context_alert, |this| {
             let workbench = workbench.clone();
             this.child(
                 MyButton::new("transcript-compact-alert")
@@ -498,146 +663,78 @@ pub fn render_status_bar(
                         workbench.update(cx, |wb, cx| wb.run_slash_command("/compact", cx));
                     }),
             )
-        })
-        .when(total_duration > 0 && hide_level < 4, |this| {
-            this.child(
-                MyTooltip::new(
-                    "transcript-duration-tip",
-                    format!(
-                        "本会话累计运行 {}（仅统计回合耗时，不含等待输入）",
-                        format_duration_long(total_duration)
-                    ),
-                )
-                .child(
-                    div()
-                        .id("transcript-duration")
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child(format!("本会话 {}", format_duration_long(total_duration))),
-                ),
-            )
-        })
-        .when(total_tokens_display > 0 && hide_level < 2, |this| {
-            this.child(
-                MyTooltip::new(
-                    "transcript-tokens-tip",
-                    "本会话累计 token 用量（输入与输出合计，来自引擎用量上报）",
-                )
-                .child(
-                    div()
-                        .id("transcript-tokens")
-                        .text_xs()
-                        .text_color(p.text_tertiary)
-                        .child(format!(
-                            "{} tok",
-                            format_token_count(total_tokens_display as i64)
-                        )),
-                ),
-            )
-        })
-        .child(div().flex_1())
-        .child(MyButton::new("transcript-export-html").label("导出 HTML").small().on_click({
-            let view = view.clone();
-            let workbench = workbench.downgrade();
-            let session = session.clone();
-            move |window, cx| {
-                view.update(cx, |view, cx| view.set_exporting_html(true, cx));
-                let output_session = session.clone();
-                let workbench = workbench.clone();
-                my_gpui_kit::ext::file_dialog::save_file(
-                    window,
-                    cx,
-                    my_gpui_kit::ext::SaveFileOptions::new()
-                        .suggested_name(format!("{session}.html"))
-                        .prompt("导出会话为 HTML"),
-                    move |outcome, _, cx| {
-                        let Some(workbench) = workbench.upgrade() else {
-                            return;
-                        };
-                        if let my_gpui_kit::ext::FileDialogOutcome::Picked(path) = outcome {
-                            let output = path.to_string_lossy().to_string();
-                            workbench.update(cx, |wb, cx| {
-                                let _ = wb.actor.send(Command::Rpc {
-                                    task_id: output_session.clone(),
-                                    command: "export_html".into(),
-                                    params: serde_json::json!({ "outputPath": output }),
-                                    tag: "app-ui-export-html".into(),
-                                });
-                                cx.notify();
-                            });
-                        }
-                    },
-                );
-            }
-        }))
-        .when(exporting_html, |this| {
-            this.child(
-                div()
-                    .id("transcript-exporting")
-                    .text_xs()
-                    .text_color(p.text_tertiary)
-                    .child("正在导出…"),
-            )
-        })
-        .child({
-            let workbench = workbench.clone();
-            MyButton::new("transcript-prose-only")
-                .label(if prose_only { "显示工具卡" } else { "只看对话" })
-                .small()
-                .on_click(move |_, cx| {
-                    let workbench = workbench.clone();
-                    workbench.update(cx, |wb, cx| wb.toggle_prose_only(cx));
-                })
-        })
-        .child({
-            let workbench = workbench.clone();
-            MyButton::new("transcript-expand-all")
-                .label(match force_expanded {
-                    None => "自动",
-                    Some(true) => "展开全部",
-                    Some(false) => "折叠全部",
-                })
-                .small()
-                .on_click({
-                    let workbench = workbench.clone();
-                    let view = view.clone();
-                    let session = session.clone();
-                    move |_, cx| {
-                        let next = match force_expanded {
-                            None => Some(true),
-                            Some(true) => Some(false),
-                            Some(false) => None,
-                        };
-                        workbench.update(cx, |wb, cx| {
-                            wb.session_ui.mutate(&session, |state| {
-                                state.force_expanded = next;
-                            });
-                            cx.notify();
-                        });
-                        view.update(cx, |view, cx| {
-                            view.sync_force_expanded(cx);
-                            cx.notify();
-                        });
-                    }
-                })
         });
 
     // 上下文 / 能力 Popover：保留触发按钮 id，受控开合写回 workbench 字段。
     let wb_weak = workbench.downgrade();
     let view_weak = view.downgrade();
-    let context_trigger_label = match context_percent {
-        Some(percent) => format!(
-            "上下文 {:.1}% {}",
-            percent,
-            if context_open { "▴" } else { "▾" }
-        ),
-        None => format!("上下文 {}", if context_open { "▴" } else { "▾" }),
-    };
     let trigger = MyButton::new("transcript-context-panel")
-        .label(context_trigger_label)
-        .small();
+        .tooltip(context_tooltip)
+        .small()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(44.0))
+                        .h(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(p.bg_elevated)
+                        .overflow_hidden()
+                        .child(div().h_full().w(px(context_fill)).bg(context_color))
+                        .when_some(compaction, |this, bounds| {
+                            let marker_left = |percent: f64| {
+                                ((percent / 100.0).clamp(0.0, 1.0) * 44.0) as f32
+                            };
+                            this.when(bounds.threshold_percent.is_finite(), |this| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(marker_left(bounds.threshold_percent)))
+                                        .top(px(0.0))
+                                        .w(px(1.5))
+                                        .h(px(6.0))
+                                        .bg(p.warning_text),
+                                )
+                            })
+                            .when_some(
+                                bounds
+                                    .speculation_percent
+                                    .filter(|percent| percent.is_finite()),
+                                |this, percent| {
+                                    this.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(marker_left(percent)))
+                                            .top(px(0.0))
+                                            .w(px(1.0))
+                                            .h(px(6.0))
+                                            .bg(p.text_tertiary),
+                                    )
+                                },
+                            )
+                        }),
+                )
+                .child(div().child(context_label))
+                .child(div().child(if context_open { "▴" } else { "▾" })),
+        );
+    let context_scroll: my_gpui_kit::ScrollHandle = window
+        .use_keyed_state("context-panel-popover-scroll", cx, |_, _| {
+            my_gpui_kit::ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
     let content = if context_open {
-        session_panels::context_popover_content(wb_weak.clone(), window, cx)
+        crate::overlay::scroll_area(
+            "context-panel-popover-content",
+            crate::overlay::overlay_content_height(window, 420.0),
+            &context_scroll,
+            session_panels::context_popover_content(wb_weak.clone(), window, cx),
+            cx,
+        )
     } else {
         div().into_any_element()
     };
@@ -669,8 +766,20 @@ pub fn render_status_bar(
     let trigger = MyButton::new("transcript-capability-panel")
         .label("能力")
         .small();
+    let capability_scroll: my_gpui_kit::ScrollHandle = window
+        .use_keyed_state("capability-panel-popover-scroll", cx, |_, _| {
+            my_gpui_kit::ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
     let content = if capability_open {
-        session_panels::capability_popover_content(wb_weak.clone(), window, cx)
+        crate::overlay::scroll_area(
+            "capability-panel-popover-content",
+            crate::overlay::overlay_content_height(window, 420.0),
+            &capability_scroll,
+            session_panels::capability_popover_content(wb_weak.clone(), window, cx),
+            cx,
+        )
     } else {
         div().into_any_element()
     };
@@ -704,38 +813,39 @@ pub fn render_status_bar(
 mod tests {
     use super::*;
     use omp_core::session_transcript::Transcript;
+    use omp_core::usage::{SessionLedger, UsageTokens};
 
     #[test]
-    fn 状态信息覆盖启动压缩重试恢复顾问与空闲() {
-        let mut transcript = Transcript::default();
-        assert_eq!(status_info(true, &transcript, 1000).0, "启动中");
-        transcript.compacting = true;
-        transcript.compaction_label = Some("正在压缩上下文".into());
-        assert_eq!(status_info(false, &transcript, 1000).0, "正在压缩上下文");
-        transcript.compacting = false;
-        transcript.retry_in_flight = true;
-        assert_eq!(status_info(false, &transcript, 1000).0, "重试中…");
-        transcript.retry_in_flight = false;
-        transcript.retry_deadline = Some(3500);
-        assert_eq!(status_info(false, &transcript, 1000).0, "3 秒后重试");
-        transcript.retry_deadline = None;
-        transcript.retrying = true;
-        transcript.retry_attempt = Some(2);
-        transcript.retry_max = Some(5);
-        assert_eq!(status_info(false, &transcript, 1000).0, "重试中 2/5");
-        transcript.retrying = false;
-        transcript.recovery_phase = Some("recovering".into());
-        assert_eq!(status_info(false, &transcript, 1000).0, "恢复中");
-        transcript.recovery_phase = Some("failed".into());
-        assert_eq!(status_info(false, &transcript, 1000).0, "恢复失败");
-        transcript.recovery_phase = None;
-        transcript.advisor_catchup = true;
-        assert_eq!(status_info(false, &transcript, 1000).0, "顾问追赶中");
-        transcript.advisor_catchup = false;
-        transcript.busy = true;
-        assert_eq!(status_info(false, &transcript, 1000).0, "运行中");
-        transcript.busy = false;
-        assert_eq!(status_info(false, &transcript, 1000).0, "空闲");
+    fn 会话状态三态运行优先且仅运行中呼吸() {
+        assert_eq!(SessionStatus::from_state(true, true), SessionStatus::Running);
+        assert_eq!(SessionStatus::from_state(false, true), SessionStatus::Failed);
+        assert_eq!(SessionStatus::from_state(false, false), SessionStatus::Done);
+        assert_eq!(SessionStatus::Running.label(), "运行中");
+        assert_eq!(SessionStatus::Done.label(), "已完成");
+        assert_eq!(SessionStatus::Failed.label(), "异常");
+        assert!(SessionStatus::Running.pulses());
+        assert!(!SessionStatus::Done.pulses());
+        assert!(!SessionStatus::Failed.pulses());
+    }
+
+    #[test]
+    fn 会话状态颜色使用主题语义色() {
+        fn assert_color_eq(actual: my_gpui_kit::Hsla, expected: my_gpui_kit::Hsla) {
+            assert_eq!(
+                (actual.h, actual.s, actual.l, actual.a),
+                (expected.h, expected.s, expected.l, expected.a)
+            );
+        }
+
+        let dark = my_gpui_kit::theme::Palette::dark(180.0);
+        assert_color_eq(SessionStatus::Running.color(&dark), dark.success_text);
+        assert_color_eq(SessionStatus::Done.color(&dark), dark.warning_text);
+        assert_color_eq(SessionStatus::Failed.color(&dark), dark.danger_text);
+
+        let light = my_gpui_kit::theme::Palette::light(270.0);
+        assert_color_eq(SessionStatus::Running.color(&light), light.success_text);
+        assert_color_eq(SessionStatus::Done.color(&light), light.warning_text);
+        assert_color_eq(SessionStatus::Failed.color(&light), light.danger_text);
     }
 
     #[test]
@@ -784,5 +894,67 @@ mod tests {
         assert_eq!(status_hide_level(1265.0, 1), 1);
         assert_eq!(status_hide_level(1300.0, 1), 1);
         assert_eq!(status_hide_level(1320.0, 1), 0);
+    }
+
+    #[test]
+    fn 状态读数优先账本且平均速度只算输出() {
+        let ledger = SessionLedger {
+            tokens: UsageTokens {
+                input: 1_000,
+                output: 1_000,
+                total: 2_000,
+                ..Default::default()
+            },
+            elapsed_ms: 4_000,
+            by_model: Vec::new(),
+        };
+        let readouts = session_readouts(
+            Some(&ledger),
+            500,
+            9_000,
+            1_500,
+            800,
+            2_000,
+            Some(5_000),
+            Some(12.4),
+            true,
+        );
+        assert_eq!(readouts.elapsed_ms, 5_000, "运行中显示当前回合用时");
+        assert_eq!(readouts.total_tokens, 2_000, "总用量取账本与实时较大值");
+        assert_eq!(readouts.avg_speed.as_deref(), Some("400"), "平均速度按生成耗时");
+        assert_eq!(readouts.current_speed.as_deref(), Some("12"));
+
+        let idle = session_readouts(
+            Some(&ledger),
+            500,
+            9_000,
+            1_500,
+            800,
+            2_000,
+            None,
+            Some(12.4),
+            false,
+        );
+        assert_eq!(idle.elapsed_ms, 9_000, "空闲显示账本与回合耗时较大值");
+
+        let live = session_readouts(
+            Some(&ledger),
+            0,
+            1_000,
+            3_000,
+            800,
+            2_000,
+            Some(1_000),
+            None,
+            true,
+        );
+        assert_eq!(live.total_tokens, 3_000, "账本落后时顶部与底部实时值一致");
+        assert_eq!(live.current_speed.as_deref(), Some("0"), "运行中无速度读数显示 0");
+
+        let fallback = session_readouts(None, 800, 2_000, 5_000, 0, 0, None, None, false);
+        assert_eq!(fallback.elapsed_ms, 2_000);
+        assert_eq!(fallback.total_tokens, 5_000);
+        assert_eq!(fallback.avg_speed.as_deref(), Some("400"));
+        assert!(fallback.current_speed.is_none());
     }
 }

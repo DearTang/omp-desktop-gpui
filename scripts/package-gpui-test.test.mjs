@@ -23,6 +23,30 @@ test('非法版本号不会产生测试包路径', () => {
   assert.throws(() => packagePaths(tmpdir(), '../../release'), /X\.Y\.Z/)
 })
 
+test('正式渠道便携包路径使用正式目录且不带测试后缀', () => {
+  const root = join(tmpdir(), 'gpui-package-root')
+  const paths = packagePaths(root, '2.15.3', 'release')
+  assert.equal(paths.version, '2.15.3')
+  assert.equal(paths.directoryName, 'OMP-Desktop-GPUI-2.15.3')
+  assert.equal(paths.outputDir, join(root, 'artifacts', 'gpui'))
+  assert.equal(paths.zipPath, join(paths.outputDir, 'OMP-Desktop-GPUI-2.15.3-windows-x64.zip'))
+})
+
+test('正式渠道便携包说明指向正式数据目录', async () => {
+  const stagingDir = await mkdtemp(join(tmpdir(), 'gpui-package-release-'))
+  try {
+    await writeFile(join(stagingDir, 'desktop-gpui.exe'), 'fixture executable')
+    await writePackageMetadata(stagingDir, '2.15.3', 'release')
+    const readme = await readFile(join(stagingDir, 'README.md'), 'utf8')
+    assert.match(readme, /OMP Desktop GPUI 2\.15\.3/)
+    assert.match(readme, /com\.argustang\.ompdesktop/)
+    assert.doesNotMatch(readme, /ompdesktop\.test/)
+    assert.match(readme, /不包含 omp/)
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true })
+  }
+})
+
 test('外部哈希清单使用可在产物目录直接校验的相对文件名', async () => {
   const paths = packagePaths(tmpdir(), '2.15.3')
   assert.equal(

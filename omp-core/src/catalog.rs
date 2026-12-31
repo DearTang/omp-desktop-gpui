@@ -13,6 +13,8 @@ use crate::host::AppDirs;
 
 const HEAD_BYTES: u64 = 64 * 1024;
 const TAIL_BYTES: u64 = 64 * 1024;
+/// 尾部找不到真实活动事件时（最后一条消息单行超过尾窗口）向前扩读的上限。
+const TAIL_SCAN_LIMIT: u64 = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -173,6 +175,53 @@ struct ModelChange {
     kind: String,
     #[serde(default)]
     model: String,
+}
+
+/// 打开/关闭历史会话时 omp 会追加这两类生命周期事件并刷新文件 mtime；
+/// 它们不是真实会话活动，不能把会话时间顶到最新。
+const LIFECYCLE_CUSTOM_TYPES: [&str; 2] = ["session_activation", "session_exit"];
+
+#[derive(Deserialize)]
+struct TimestampedEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(rename = "customType", default)]
+    custom_type: String,
+    #[serde(default)]
+    timestamp: String,
+}
+
+fn rfc3339_secs(text: &str) -> Option<f64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp_millis() as f64 / 1000.0)
+}
+
+/// 尾部最后一条真实活动事件的时间；跳过打开/退出产生的生命周期事件。
+/// `truncated_head` 表示窗口不从文件头开始：窗口首行可能被截断，不能采信。
+fn event_activity_secs(tail: &str, truncated_head: bool) -> Option<f64> {
+    let lines: Vec<&str> = tail.lines().collect();
+    for index in (0..lines.len()).rev() {
+        let line = lines[index];
+        if !line.contains("\"timestamp\"") {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<TimestampedEvent>(line) else {
+            continue;
+        };
+        if event.kind == "custom"
+            && LIFECYCLE_CUSTOM_TYPES.contains(&event.custom_type.as_str())
+        {
+            continue;
+        }
+        if let Some(secs) = rfc3339_secs(&event.timestamp) {
+            if index == 0 && truncated_head {
+                return None;
+            }
+            return Some(secs);
+        }
+    }
+    None
 }
 
 pub fn sessions_index_path(dirs: &AppDirs) -> Result<PathBuf, String> {
@@ -360,8 +409,10 @@ fn scan_sessions(dirs: &AppDirs, cap: usize) -> Result<Vec<SessionMeta>, String>
             .total_cmp(&a.modified)
             .then_with(|| a.path.cmp(&b.path))
     });
+    // 按 mtime 预截断会漏掉真正最近的会话：打开旧会话只刷新 mtime，活动时间可能很早。
+    // 先读全部 meta 再按活动时间排序截断，候选规模受目录内会话文件数量约束。
     let mut sessions = Vec::with_capacity(files.len().min(cap));
-    for file in files.into_iter().take(cap) {
+    for file in files {
         if let Some(session) = read_session_meta(&file) {
             sessions.push(session);
         }
@@ -423,18 +474,26 @@ fn read_session_meta(file: &SessionFile) -> Option<SessionMeta> {
     for line in head.lines() {
         collect_model(line, &mut model);
     }
-    let tail_len = TAIL_BYTES.min(file.size);
-    let tail = read_window(&mut handle, file.size - tail_len, tail_len)?;
+    let mut tail_len = TAIL_BYTES.min(file.size);
+    let (tail, activity) = loop {
+        let tail = read_window(&mut handle, file.size - tail_len, tail_len)?;
+        let activity = event_activity_secs(&tail, tail_len < file.size);
+        if activity.is_some() || tail_len >= file.size || tail_len >= TAIL_SCAN_LIMIT {
+            break (tail, activity);
+        }
+        tail_len = (tail_len * 2).min(file.size).min(TAIL_SCAN_LIMIT);
+    };
     for line in tail.lines() {
         collect_model(line, &mut model);
     }
+    let modified = activity.unwrap_or(file.modified);
     Some(SessionMeta {
         id: header.id,
         title,
         cwd: header.cwd,
         file: file.path.to_string_lossy().into_owned(),
         timestamp,
-        modified: file.modified,
+        modified,
         size: file.size,
         model,
         owned: false,
@@ -468,8 +527,11 @@ mod tests {
         let bucket = root.join(bucket);
         fs::create_dir_all(&bucket).unwrap();
         let path = bucket.join(name);
+        let stamp = chrono::DateTime::from_timestamp(modified as i64, 0)
+            .map(|time| time.to_rfc3339())
+            .unwrap_or_default();
         let head = format!(
-            "{{\"type\":\"title\",\"title\":{title:?}}}\n{{\"type\":\"session\",\"id\":{id:?},\"timestamp\":\"2026-12-19T00:00:00Z\",\"cwd\":\"F:/demo\"}}\n{{\"type\":\"model_change\",\"model\":\"first/model\"}}\n"
+            "{{\"type\":\"title\",\"title\":{title:?}}}\n{{\"type\":\"session\",\"id\":{id:?},\"timestamp\":{stamp:?},\"cwd\":\"F:/demo\"}}\n{{\"type\":\"model_change\",\"model\":\"first/model\"}}\n"
         );
         fs::write(&path, format!("{head}{tail}")).unwrap();
         fs::File::options()
@@ -545,6 +607,122 @@ mod tests {
         fs::create_dir_all(index.parent().unwrap()).unwrap();
         fs::write(&index, "broken").unwrap();
         assert_eq!(list_sessions(&dirs, 10, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn resume_lifecycle_events_keep_last_activity_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        write_session(
+            &root,
+            "bucket",
+            "a.jsonl",
+            "a",
+            "历史会话",
+            1_800_000_000,
+            concat!(
+                "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-21T03:12:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"早先的问题\"}}\n",
+                "{\"type\":\"custom\",\"customType\":\"session_activation\",\"timestamp\":\"2027-01-15T08:00:00.000Z\"}\n",
+                "{\"type\":\"custom\",\"customType\":\"session_exit\",\"timestamp\":\"2027-01-15T08:01:00.000Z\"}\n",
+            ),
+        );
+        let sessions = list_sessions(&dirs, 10, true).unwrap();
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-12-21T03:12:00.000Z")
+            .unwrap()
+            .timestamp_millis() as f64
+            / 1000.0;
+        assert_eq!(sessions[0].modified, expected);
+    }
+
+    #[test]
+    fn recent_activity_wins_over_newer_file_mtime_when_truncating() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        // a：刚被打开过（mtime 最新）但最后一条消息很旧；b/c：mtime 较旧但活动时间更新。
+        write_session(
+            &root,
+            "bucket",
+            "a.jsonl",
+            "a",
+            "旧会话",
+            1_800_000_000,
+            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2020-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"旧\"}}\n",
+        );
+        write_session(
+            &root,
+            "bucket",
+            "b.jsonl",
+            "b",
+            "最新会话",
+            1_700_000_000,
+            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2028-01-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"新\"}}\n",
+        );
+        write_session(
+            &root,
+            "bucket",
+            "c.jsonl",
+            "c",
+            "次新会话",
+            1_600_000_000,
+            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2027-06-01T00:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"中\"}}\n",
+        );
+        let sessions = list_sessions(&dirs, 2, true).unwrap();
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c"],
+            "应保留活动时间最新的两条，而不是被刚打开过的旧会话挤掉一条"
+        );
+    }
+
+    #[test]
+    fn large_last_activity_line_survives_tail_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        let big = format!(
+            "{{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-21T03:12:00.000Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}}}}\n",
+            "x".repeat(100 * 1024)
+        );
+        let tail = format!(
+            "{big}{{\"type\":\"custom\",\"customType\":\"session_activation\",\"timestamp\":\"2027-01-15T08:00:00.000Z\"}}\n{{\"type\":\"custom\",\"customType\":\"session_exit\",\"timestamp\":\"2027-01-15T08:01:00.000Z\"}}\n"
+        );
+        write_session(&root, "bucket", "big.jsonl", "big", "大消息会话", 1_800_000_000, &tail);
+        let sessions = list_sessions(&dirs, 10, true).unwrap();
+        let expected = chrono::DateTime::parse_from_rfc3339("2026-12-21T03:12:00.000Z")
+            .unwrap()
+            .timestamp_millis() as f64
+            / 1000.0;
+        assert_eq!(sessions[0].modified, expected);
+    }
+
+    #[test]
+    fn empty_session_with_only_lifecycle_keeps_header_time() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        let path = write_session(&root, "bucket", "empty.jsonl", "empty", "空会话", 1_700_000_000, "");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{{\"type\":\"custom\",\"customType\":\"session_activation\",\"timestamp\":\"2026-12-30T15:00:00.000Z\"}}"
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{{\"type\":\"custom\",\"customType\":\"session_exit\",\"timestamp\":\"2026-12-30T15:01:00.000Z\"}}"
+        )
+        .unwrap();
+        // 打开/退出把 mtime 刷新到现在，但 modified 仍应取 header 创建时间。
+        file.set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000)),
+        )
+        .unwrap();
+        drop(file);
+        let sessions = list_sessions(&dirs, 10, true).unwrap();
+        assert_eq!(sessions[0].modified, 1_700_000_000.0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 右侧会话侧栏：Git / 文件 / 文件预览 / 浏览器预览 / 智能体 / 终端 / 会话变更。
+//! 右侧会话侧栏：Git / 文件 / 文件预览 / 浏览器预览 / 子智能体 / 终端 / 会话变更。
 //!
 //! 标签由 `Workbench.side_panel` 决定；宽度由 `Workbench.side_window_split`
 //! 按会话区百分比分配（20–60，默认 30），分隔条支持拖拽、键盘和双击复位。
@@ -58,7 +58,7 @@ impl SessionSidePanel {
 
 impl Render for SessionSidePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         // 旧调用方直接写 `side_panel` 时，已打开集合在这里补齐。
         self.workbench.update(cx, |wb, _| wb.sync_side_panel_tabs());
         let Some(tab) = self.workbench.read(cx).effective_side_panel() else {
@@ -143,36 +143,45 @@ impl Render for SessionSidePanel {
                         });
                     })
                     .child(
-                        my_gpui_kit::MyIconButton::new(
-                            SharedString::from(format!(
-                                "side-panel-tab-close-{}",
+                        // 阻止关闭按钮的点击冒泡到标签本身，否则会立刻重新打开该标签
+                        div()
+                            .id(SharedString::from(format!(
+                                "side-panel-tab-close-wrap-{}",
                                 other.label()
-                            )),
-                            "Close",
-                        )
-                        .size(px(crate::ui_metrics::icon::BUTTON))
-                        .accessibility_label(format!("关闭{}", other.label()))
-                        .tooltip(format!("关闭{}", other.label()))
-                        .on_click(move |_, cx| {
-                            close_entity.update(cx, |this, cx| {
-                                this.workbench.update(cx, |wb, cx| {
-                                    wb.close_side_panel_tab(other);
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            });
-                        }),
+                            )))
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                my_gpui_kit::MyIconButton::new(
+                                    SharedString::from(format!(
+                                        "side-panel-tab-close-{}",
+                                        other.label()
+                                    )),
+                                    "Close",
+                                )
+                                .size(px(crate::ui_metrics::icon::BUTTON))
+                                .accessibility_label(format!("关闭{}", other.label()))
+                                .tooltip(format!("关闭{}", other.label()))
+                                .on_click(move |_, cx| {
+                                    close_entity.update(cx, |this, cx| {
+                                        this.workbench.update(cx, |wb, cx| {
+                                            wb.close_side_panel_tab(other);
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
                     ),
             );
         }
         header = header.child(div().flex_1());
         if !overflow_tabs.is_empty() {
-            let mut menu = crate::dropdown::Dropdown::new(
+            let mut menu = my_gpui_kit::MyDropdown::new(
                 "side-panel-overflow-menu",
                 format!("还有 {} 个标签", overflow_tabs.len()),
             )
             .width(px(160.0))
-            .placement(crate::dropdown::DropdownPlacement::BottomEnd)
+            .placement(my_gpui_kit::DropdownPlacement::BottomEnd)
             .trigger(
                 my_gpui_kit::MyIconButton::new("side-panel-overflow", "More")
                     .size(px(crate::ui_metrics::icon::BUTTON))
@@ -183,7 +192,7 @@ impl Render for SessionSidePanel {
                 let panel = *panel;
                 let entity = view.clone();
                 menu = menu.item(
-                    crate::dropdown::DropdownItem::new(panel.label())
+                    my_gpui_kit::MyDropdownItem::new(panel.label())
                         .value(panel.label())
                         .icon(panel.icon())
                         .on_click(move |_, cx| {
@@ -200,9 +209,9 @@ impl Render for SessionSidePanel {
             header = header.child(menu);
         }
         if !closed_tabs.is_empty() {
-            let mut menu = crate::dropdown::Dropdown::new("side-panel-add-menu", "打开标签")
+            let mut menu = my_gpui_kit::MyDropdown::new("side-panel-add-menu", "打开标签")
                 .width(px(160.0))
-                .placement(crate::dropdown::DropdownPlacement::BottomEnd)
+                .placement(my_gpui_kit::DropdownPlacement::BottomEnd)
                 .trigger(
                     my_gpui_kit::MyIconButton::new("side-panel-add", "Plus")
                         .size(px(crate::ui_metrics::icon::BUTTON))
@@ -213,7 +222,7 @@ impl Render for SessionSidePanel {
                 let panel = *panel;
                 let entity = view.clone();
                 menu = menu.item(
-                    crate::dropdown::DropdownItem::new(panel.label())
+                    my_gpui_kit::MyDropdownItem::new(panel.label())
                         .value(panel.label())
                         .icon(panel.icon())
                         .on_click(move |_, cx| {
@@ -435,7 +444,7 @@ impl Render for SessionSidePanel {
 
 impl SessionSidePanel {
     fn browser(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let url = self.browser_url.clone();
         let port = self
             .workbench
@@ -523,7 +532,7 @@ pub fn changes_list(
     view: &Entity<SessionSidePanel>,
     cx: &mut App,
 ) -> impl IntoElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let mut list = div().flex().flex_col().gap_1().p_2().w_full().min_w_0();
     if rows.is_empty() {
         list = list.child(

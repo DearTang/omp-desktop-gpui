@@ -132,6 +132,11 @@ pub fn compose_session_prompt(
 ) -> Result<SessionPrompt, String> {
     let root = data_root(dirs);
     let mut personas = load_personas(&root)?;
+    let output_language = crate::settings::store::load(dirs)
+        .map(|values| values.output_language)
+        .unwrap_or_default();
+    let language_text =
+        crate::management::language_injection_segment(&output_language).to_owned();
     let memories = prompt_data::load_memories(&root)?;
     if session == prompt_data::PENDING_SESSION_ID {
         claim_pending_bindings(dirs, session, project)?;
@@ -152,7 +157,30 @@ pub fn compose_session_prompt(
     );
     let guardrails = prompt_data::guardrails_of(&memories, session, project);
     let guardrail_text = prompt_data::synthesize_guardrail_prompt(&guardrails, "文件写入路径护栏");
-    let append_system_prompt = [persona_text, memory_text, guardrail_text]
+    let control_text = if omp_core::app_control::settings_get(dirs)
+        .map(|settings| settings.enabled)
+        .unwrap_or(false)
+    {
+        let executable = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "desktop-gpui".into());
+        let skill = dirs
+            .omp_dir()
+            .map(|path| path.join("skills").join("omp-desktop-control").join("SKILL.md").display().to_string())
+            .unwrap_or_else(|_| "~/.omp/agent/skills/omp-desktop-control/SKILL.md".into());
+        format!(
+            "应用控制：需要切换模型、配置供应商/外观/提示词、管理定时任务或流程库时，先阅读 {skill}（接口契约见 docs/25-app-control-contract.md），再调用 `\"{executable}\" control --action <动作> [--args '<JSON>']`。动作目录可用 `control --action control.capabilities` 查询；异步动作返回 jobId，可用 `control jobs get <jobId>` 查询；高风险操作会弹出确认。密钥用 `--stdin-secret provider.apiKey` 从标准输入传入，不要写进命令行。"
+        )
+    } else {
+        String::new()
+    };
+    let append_system_prompt = [
+        language_text,
+        persona_text,
+        memory_text,
+        guardrail_text,
+        control_text,
+    ]
         .into_iter()
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
@@ -410,6 +438,24 @@ mod tests {
     }
 
     #[test]
+    fn session_prompt_injects_output_language() {
+        let (_temp, dirs) = dirs();
+        assert!(omp_core::app_state::initialize(&dirs));
+        let mut values = crate::settings::store::SettingsValues::default();
+        values.output_language = "zh".into();
+        crate::settings::store::save(&dirs, &values).unwrap();
+        let prompt = compose_session_prompt(&dirs, "new-zh", "F:/demo", false).unwrap();
+        let text = prompt.append_system_prompt.as_deref().unwrap();
+        assert!(text.contains("简体中文") && text.contains("待办条目"), "{text}");
+
+        values.output_language = "auto".into();
+        crate::settings::store::save(&dirs, &values).unwrap();
+        let prompt = compose_session_prompt(&dirs, "new-auto", "F:/demo", false).unwrap();
+        let text = prompt.append_system_prompt.as_deref().unwrap();
+        assert!(text.contains("与用户输入相同的语言"), "{text}");
+    }
+
+    #[test]
     fn corrupted_persona_data_blocks_launch() {
         let (_temp, dirs) = dirs();
         let root = data_root(&dirs);
@@ -436,7 +482,13 @@ mod tests {
         .unwrap();
         prompt_data::set_active_persona(&root, "p1").unwrap();
         let prompt = compose_session_prompt(&dirs, "manual-new", "F:/demo", false).unwrap();
-        assert!(prompt.append_system_prompt.is_none());
+        assert!(
+            prompt
+                .append_system_prompt
+                .as_deref()
+                .is_none_or(|text| !text.contains("全局人格正文")),
+            "手动新会话不应继承全局人格（应用控制提示可存在）"
+        );
         let prompt = compose_session_prompt(&dirs, "scheduled", "F:/demo", true).unwrap();
         assert!(prompt
             .append_system_prompt
@@ -492,7 +544,12 @@ mod tests {
         let state = prompt_data::load_personas(&root).unwrap();
         assert!(state["personaBySession"].get(PENDING_SESSION_ID).is_none());
         let next = compose_session_prompt(&dirs, PENDING_SESSION_ID, "F:/demo", false).unwrap();
-        assert!(next.append_system_prompt.is_none());
+        assert!(
+            next.append_system_prompt
+                .as_deref()
+                .is_none_or(|text| !text.contains("只用于这次新建")),
+            "预选人格只能使用一次"
+        );
     }
 
     #[test]

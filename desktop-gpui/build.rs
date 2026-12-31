@@ -42,7 +42,7 @@ fn main() {
     if table["version"] != 1
         || table["domains"].as_array().map(Vec::len) != Some(6)
         || table["pages"].as_array().map(Vec::len) != Some(35)
-        || table["fields"].as_array().map(Vec::len) != Some(149)
+        || table["fields"].as_array().map(Vec::len) != Some(151)
     {
         panic!("settings-fields.json schema/count mismatch");
     }
@@ -75,4 +75,13 @@ fn main() {
     println!("cargo:rustc-env=OMP_APP_VERSION={app_version}");
     println!("cargo:rustc-env=OMP_APP_IDENTIFIER={app_identifier}");
     println!("cargo:rustc-env=OMP_APP_TITLE={app_title}");
+    // Windows 窗口/任务栏/资源管理器图标：把 icon.ico 作为资源 1 嵌入 exe（gpui 平台按资源 id 1 加载）。
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icons_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("icons");
+        println!("cargo:rerun-if-changed={}", icons_dir.join("app.rc").display());
+        println!("cargo:rerun-if-changed={}", icons_dir.join("icon.ico").display());
+        embed_resource::compile("icons/app.rc", embed_resource::NONE)
+            .manifest_optional()
+            .expect("嵌入应用图标资源失败");
+    }
 }

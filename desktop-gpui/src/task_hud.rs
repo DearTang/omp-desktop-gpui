@@ -1,12 +1,15 @@
-//! 右上任务 HUD：进程 / 终端 / 我的终端 / 智能体计数芯片，展开后分块展示。
+//! 右上任务 HUD：任务 / 终端 / 我的终端 / 子智能体计数芯片，展开后分块展示。
 //!
 //! 数据来自三处：转录里已经发生的工具调用（todo 与 shell 统计）、终端坞同步的
 //! 「我的终端」快照，以及子智能体 RPC。
 
+use std::time::Duration;
+
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window,
+    div, prelude::FluentBuilder as _, px, Animation, AnimationExt as _, Context, Entity,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window,
 };
 use omp_core::session_transcript::TranscriptMessage;
 use serde_json::Value;
@@ -42,7 +45,7 @@ impl AgentState {
 
     pub fn parse(text: &str) -> Self {
         match text {
-            "running" | "active" | "working" => Self::Running,
+            "running" | "active" | "working" | "started" => Self::Running,
             "queued" | "pending" => Self::Queued,
             "done" | "completed" | "complete" | "success" => Self::Done,
             "failed" | "error" => Self::Failed,
@@ -76,6 +79,10 @@ pub struct AgentEntry {
     // 起始 / 已结束耗时（毫秒）：只有帧来源的条目才有，快照条目留空（与 Tauri 快照兜底同口径）。
     pub started_at: Option<i64>,
     pub duration_ms: Option<i64>,
+    /// 委派给子智能体的完整任务说明（prompt）：`task` 优先，其次 `assignment` / `description`。
+    pub task: Option<String>,
+    /// 子智能体转录文件；详情面板据此拉取转录。
+    pub session_file: Option<String>,
 }
 
 /// 一条待办。
@@ -166,8 +173,11 @@ enum HudSection {
 
 pub struct TaskHud {
     workbench: Entity<Workbench>,
-    agents: Vec<AgentEntry>,
-    requested: bool,
+    /// 按会话累积的子智能体条目：并发会话各自维护，切换会话不丢状态。
+    agents: std::collections::HashMap<String, Vec<AgentEntry>>,
+    /// 当前 HUD 对应的会话与已发出快照请求的会话；切换会话时重置。
+    session: Option<String>,
+    requested_for: Option<String>,
     error: Option<String>,
     _sub: Subscription,
     ticking: bool,
@@ -175,27 +185,64 @@ pub struct TaskHud {
     /// 之后新出现的待办重新显示；回调里不回读 Workbench，先排队到渲染时再取长度。
     todos_cleared: std::collections::HashMap<String, usize>,
     todo_clear_queue: Vec<String>,
+    scroll: ScrollHandle,
+}
+
+/// 运行中呼吸 / 闪烁：对齐 Tauri `motion-pulse`（1.6s）与 `hud-count-blink`（1.2s）。
+fn pulse(
+    id: SharedString,
+    busy: bool,
+    period_ms: u64,
+    min_opacity: f32,
+    child: impl Fn() -> my_gpui_kit::AnyElement + 'static,
+) -> my_gpui_kit::AnyElement {
+    if !busy {
+        return child();
+    }
+    div()
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(period_ms))
+                .repeat()
+                .with_easing(gpui::ease_in_out),
+            move |this, delta| {
+                let wave = 1.0 - (2.0 * delta - 1.0).abs();
+                this.opacity(1.0 - (1.0 - min_opacity) * wave).child(child())
+            },
+        )
+        .into_any_element()
 }
 
 impl TaskHud {
     pub fn new(workbench: Entity<Workbench>, cx: &mut Context<Self>) -> Self {
         let sub = cx.subscribe(&workbench, |this, _, event: &UiEvent, cx| match event {
             UiEvent::RpcResult {
-                command, result, ..
-            } if command == "get_subagents" => match result {
-                Ok(payload) => {
-                    this.agents = parse_subagents(payload);
-                    this.requested = true;
-                    this.error = None;
-                    cx.notify();
-                    this.ensure_tick(cx);
+                task_id,
+                tag,
+                result,
+                ..
+            } if tag == "hud-subagents" => {
+                if this.requested_for.as_deref() != Some(task_id.as_str()) {
+                    return;
                 }
-                Err(error) => {
-                    this.error = Some(format!("读取子智能体失败：{error}"));
-                    this.requested = true;
-                    cx.notify();
+                match result {
+                    Ok(payload) => {
+                        let agents = this.agents.entry(task_id.clone()).or_default();
+                        merge_agent_snapshot(agents, parse_subagents(payload));
+                        if this.session.as_deref() == Some(task_id.as_str()) {
+                            this.error = None;
+                            cx.notify();
+                            this.ensure_tick(cx);
+                        }
+                    }
+                    Err(error) => {
+                        if this.session.as_deref() == Some(task_id.as_str()) {
+                            this.error = Some(format!("读取子智能体失败：{error}"));
+                            cx.notify();
+                        }
+                    }
                 }
-            },
+            }
             UiEvent::RpcResult {
                 command, result, ..
             } if command == "abort_bash" => {
@@ -208,28 +255,44 @@ impl TaskHud {
                 // omp 判定计划作废并清空待办（无字段帧）：面板同步清掉，不留残影。
                 if frame.get("type").and_then(Value::as_str) == Some("todo_auto_clear") {
                     this.todo_clear_queue.push(task_id.clone());
-                } else if merge_agent_frame(&mut this.agents, frame) {
-                    this.ensure_tick(cx);
+                    cx.notify();
+                    return;
                 }
-                cx.notify();
+                if !matches!(
+                    frame.get("type").and_then(Value::as_str),
+                    Some("subagent_lifecycle" | "subagent_progress")
+                ) {
+                    return;
+                }
+                // 并发会话的帧都归并到各自会话名下；只有活动会话的更新才触发重绘。
+                let changed = {
+                    let agents = this.agents.entry(task_id.clone()).or_default();
+                    merge_agent_frame(agents, frame)
+                };
+                if this.session.as_deref() == Some(task_id.as_str()) && changed {
+                    this.ensure_tick(cx);
+                    cx.notify();
+                }
             }
             _ => {}
         });
         Self {
             workbench,
-            agents: Vec::new(),
-            requested: false,
+            agents: Default::default(),
+            session: None,
+            requested_for: None,
             error: None,
             _sub: sub,
             ticking: false,
             todos_cleared: Default::default(),
             todo_clear_queue: Vec::new(),
+            scroll: ScrollHandle::new(),
         }
     }
 
-    /// 有运行中子智能体时每秒重绘，驱动「已运行 x 分 x 秒」；没有就停表。
+    /// 有运行中的子智能体、shell 命令或后台任务时每秒重绘，驱动耗时计时；都停了就停表。
     fn ensure_tick(&mut self, cx: &mut Context<Self>) {
-        if self.ticking || !self.agents.iter().any(|agent| agent.state == AgentState::Running) {
+        if self.ticking || !self.needs_tick(cx) {
             return;
         }
         self.ticking = true;
@@ -239,7 +302,7 @@ impl TaskHud {
                 .await;
             let Some(view) = this.upgrade() else { break };
             let keep = view.update(cx, |this, cx| {
-                let running = this.agents.iter().any(|agent| agent.state == AgentState::Running);
+                let running = this.needs_tick(cx);
                 this.ticking = running;
                 if running {
                     cx.notify();
@@ -253,14 +316,80 @@ impl TaskHud {
         .detach();
     }
 
+    fn needs_tick(&self, cx: &Context<Self>) -> bool {
+        let workbench = self.workbench.read(cx);
+        let Some(id) = workbench.active_id.as_ref() else {
+            return false;
+        };
+        if self.agents.get(id.as_str()).is_some_and(|agents| {
+            agents.iter().any(|agent| agent.state == AgentState::Running)
+        }) {
+            return true;
+        }
+        // 进程已不在的会话不会再有新帧：遗留的 running 工具不能驱动 1 秒 tick 常驻。
+        if !workbench.alive.contains(id) {
+            return false;
+        }
+        let Some(transcript) = workbench.transcripts.get(id) else {
+            return false;
+        };
+        // 与 summarize 的运行判定同口径，但不在每次 render 热路径跑全量摘要。
+        transcript.messages.iter().any(|message| {
+            let Some(name) = message.tool_name.as_deref() else {
+                return false;
+            };
+            let lower = name.to_lowercase();
+            if !(lower.contains("bash") || lower.contains("shell") || lower.contains("powershell")) {
+                return false;
+            }
+            let background_running = message.background_job
+                && !message.interrupted
+                && !message.is_error
+                && message.tool_status.as_deref() != Some("error");
+            !message.interrupted
+                && !message.is_error
+                && message.tool_status.as_deref() != Some("error")
+                && (background_running
+                    || (message.tool_status.as_deref() != Some("success")
+                        && message.completed_at.is_none()))
+        })
+    }
+
+    /// 指定会话已累积的子智能体条目。
+    pub fn agents_for(&self, task_id: &str) -> &[AgentEntry] {
+        self.agents
+            .get(task_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     fn request_agents(&mut self, cx: &mut Context<Self>) {
-        if self.requested {
+        let (active, alive) = {
+            let workbench = self.workbench.read(cx);
+            let alive = workbench
+                .active_id
+                .as_ref()
+                .is_some_and(|id| workbench.alive.contains(id));
+            (workbench.active_id.clone(), alive)
+        };
+        if active != self.session {
+            self.session = active;
+            self.error = None;
+            self.requested_for = None;
+        }
+        // 会话进程尚未注册时发 RPC 会报「没有运行中的会话」；等 SessionAlive 后再拉快照。
+        if !alive {
+            self.requested_for = None;
+            self.error = None;
             return;
         }
-        let Some(task_id) = self.workbench.read(cx).active_id.clone() else {
+        let Some(task_id) = self.session.clone() else {
             return;
         };
-        self.requested = true;
+        if self.requested_for.as_deref() == Some(task_id.as_str()) {
+            return;
+        }
+        self.requested_for = Some(task_id.clone());
         self.workbench
             .read(cx)
             .actor
@@ -328,7 +457,7 @@ impl Render for TaskHud {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.request_agents(cx);
         self.ensure_tick(cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let collapsed = self
             .workbench
             .read(cx)
@@ -341,6 +470,16 @@ impl Render for TaskHud {
             return div().into_any_element();
         }
         let workbench = self.workbench.read(cx);
+        // 长期运行的 HUD 按会话累积子智能体条目：已不在会话表/存活表里的键及时回收。
+        let aliases = workbench.session_id_aliases();
+        self.agents.retain(|id, _| {
+            workbench.active_id.as_deref() == Some(id.as_str())
+                || workbench.alive.contains(id)
+                || workbench.sessions.iter().any(|session| session.id == *id)
+                || workbench.transcripts.contains_key(id)
+                || aliases.contains_key(id)
+                || aliases.values().any(|real| real == id)
+        });
         for task_id in self.todo_clear_queue.drain(..) {
             if let Some(transcript) = workbench.transcripts.get(&task_id) {
                 self.todos_cleared
@@ -365,7 +504,11 @@ impl Render for TaskHud {
                 }
             }
         }
-        summary.agents = self.agents.clone();
+        summary.agents = active_id
+            .as_ref()
+            .and_then(|id| self.agents.get(id.as_str()))
+            .cloned()
+            .unwrap_or_default();
         let my_terminals = self.workbench.read(cx).my_terminal_tabs.clone();
         let focused_run = self.workbench.read(cx).focused_hud_run.clone();
         let focused_agent = self.workbench.read(cx).focused_hud_agent.clone();
@@ -396,44 +539,94 @@ impl Render for TaskHud {
             .and_then(|id| self.workbench.read(cx).running.get(id))
             .copied()
             .unwrap_or(false);
+        let motion = my_gpui_kit::motion_enabled(cx);
+        let todo_busy = session_running
+            && summary
+                .todos
+                .iter()
+                .any(|todo| matches!(todo.status.as_str(), "in_progress" | "running"));
+        let terminal_busy = run_running > 0;
+        let my_terminal_busy = my_running > 0;
+        let agents_busy =
+            session_running && summary.agents.iter().any(|agent| agent.state == AgentState::Running);
 
         let chip = |id: &'static str,
                     icon: &'static str,
                     label: &'static str,
                     value: String,
                     active: bool,
+                    busy: bool,
+                    animate: bool,
                     section: HudSection| {
             let view = view.clone();
-            div()
+            let color = if active || busy { p.accent } else { p.text_tertiary };
+            let icon_color = color;
+            let icon_el = pulse(
+                SharedString::from(format!("{id}-pulse")),
+                busy && animate && motion,
+                1600,
+                0.35,
+                move || {
+                    my_gpui_kit::MyIcon::new(icon)
+                        .size(px(crate::ui_metrics::icon::TINY))
+                        .color(icon_color)
+                        .into_any_element()
+                },
+            );
+            let value_for_anim = value.clone();
+            let value_el = pulse(
+                SharedString::from(format!("{id}-blink")),
+                busy && animate && motion,
+                1200,
+                0.4,
+                move || {
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value_for_anim.clone())
+                        .into_any_element()
+                },
+            );
+            let chip = div()
                 .id(id)
                 .test_support()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap(px(3.0))
+                .h(px(20.0))
                 .px_1()
-                .py_1()
-                .rounded(px(6.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if active {
+                    my_gpui_kit::with_alpha(p.accent, 0.45)
+                } else {
+                    p.border_base
+                })
+                .when(active, |this| this.bg(p.accent_subtle))
+                .hover(|this| this.bg(p.bg_elevated))
                 .cursor_pointer()
                 .text_xs()
-                .bg(if active { p.accent_subtle } else { p.bg_elevated })
-                .child(
-                    my_gpui_kit::MyIcon::new(icon)
-                        .size(px(crate::ui_metrics::icon::TINY))
-                        .color(p.text_secondary),
-                )
-                .child(div().text_color(p.text_tertiary).child(label))
-                .child(div().text_color(p.text_primary).child(value))
+                .text_color(color)
+                .child(icon_el)
+                .child(value_el)
                 .on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| this.toggle_section(section, cx));
-                })
+                });
+            my_gpui_kit::MyTooltip::new(
+                SharedString::from(format!("{id}-tip")),
+                format!("{label}：{value}"),
+            )
+            .child(chip)
         };
 
         // 外框只负责宽高上限与外观；滚动放在内层：overflow_y_scrollbar 的包装层
         // 带 size_full，会把卡片撑满右侧悬浮栏的全部高度（内容少时底部一大片空白）。
+        // 收起时宽度随内容收缩（对齐 Tauri `.todo-panel.collapsed { width: auto }`）。
         let shell = div()
             .id("task-hud")
-            .w(px(320.0))
-            .max_h(px(480.0))
+            .test_support()
+            .when(!collapsed, |this| this.w(px(320.0)).max_h(px(480.0)))
             // 在右侧悬浮栏里允许被压缩到可用高度，内部滚动（min-height auto 会顶住不缩）。
             .min_h(px(0.0))
             .rounded(px(10.0))
@@ -443,28 +636,33 @@ impl Render for TaskHud {
             .bg(p.bg_elevated)
             .flex()
             .flex_col()
-            .overflow_hidden();
-        let mut card = div()
-            .id("task-hud-body")
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .overflow_y_scroll();
-        card = card.child(
-            div()
+            .overflow_hidden()
+            // 面板浮在消息流上：挡住下层会话的滚轮与点击，操作面板时不再连带滚动会话。
+            .occlude();
+        let header = div()
                 .flex()
-                .flex_wrap()
+                .flex_shrink_0()
                 .items_center()
                 .gap_1()
                 .px_2()
                 .py_1()
+                    .child(
+                        div()
+                            .mr_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("任务面板"),
+                    )
                     .children((todo_total > 0).then(|| {
                         chip(
                             "task-hud-chip-proc",
                             "List",
-                            "进程",
+                            "任务",
                             format!("{todo_done}/{todo_total}"),
                             self.proc_open(cx),
+                            todo_busy,
+                            true,
                             HudSection::Todos,
                         )
                     }))
@@ -475,6 +673,8 @@ impl Render for TaskHud {
                             "终端",
                             format!("{run_done}/{}", runs.len()),
                             self.bash_open(cx),
+                            terminal_busy,
+                            true,
                             HudSection::Bash,
                         )
                     }))
@@ -485,6 +685,10 @@ impl Render for TaskHud {
                             "我的终端",
                             format!("{my_running}/{my_total}"),
                             self.my_terminal_open(cx),
+                            my_terminal_busy,
+                            // 终端存活 ≠ 有命令在跑：空闲时只高亮不呼吸，
+                            // 否则 repeat 动画会让 HUD 永久 60fps 重绘。
+                            session_running || terminal_busy,
                             HudSection::Terminals,
                         )
                     }))
@@ -492,9 +696,11 @@ impl Render for TaskHud {
                         chip(
                             "task-hud-chip-agents",
                             "Robot",
-                            "智能体",
+                            "子智能体",
                             format!("{agent_done}/{agent_total}"),
                             self.agents_open(cx),
+                            agents_busy,
+                            true,
                             HudSection::Agents,
                         )
                     }))
@@ -502,7 +708,7 @@ impl Render for TaskHud {
                     .child(
                         my_gpui_kit::MyIconButton::new(
                             "task-hud-toggle",
-                            if collapsed { "ArrowDown" } else { "ArrowUp" },
+                            if collapsed { "ChevronUp" } else { "ChevronDown" },
                         )
                         .size(px(crate::ui_metrics::icon::BUTTON))
                         .accessibility_label(if collapsed {
@@ -524,14 +730,22 @@ impl Render for TaskHud {
                                 });
                             }
                         }),
-                    ),
-            );
+                    );
         if collapsed {
-            return shell.child(card).into_any_element();
+            return shell.child(header).into_any_element();
         }
+        let mut card = div()
+            .id("task-hud-body")
+            .test_support()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll();
         if let Some(error) = error {
             card = card.child(
                 div()
+                    .id("task-hud-error")
+                    .test_support()
                     .px_2()
                     .pb_1()
                     .text_xs()
@@ -557,13 +771,32 @@ impl Render for TaskHud {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(if terminals_open { "▾ 我的终端" } else { "▸ 我的终端" })
+                            .hover(|this| this.bg(p.bg_elevated))
+                            .child(
+                                my_gpui_kit::MyIcon::new(if terminals_open {
+                                    "ChevronDown"
+                                } else {
+                                    "ChevronRight"
+                                })
+                                .size(px(crate::ui_metrics::icon::CHEVRON))
+                                .color(p.text_disabled),
+                            )
                             .child(
                                 div()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_secondary)
+                                    .child("我的终端"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_disabled)
                                     .child(format!("{my_running}/{my_total}")),
                             )
                             .when(my_running > 0, |this| {
@@ -652,7 +885,7 @@ impl Render for TaskHud {
             );
         }
 
-        // 进程（待办，按 phase 分组）
+        // 任务（待办，按 phase 分组）
         let todos_open = self.proc_open(cx);
         let phases = summary.phases.clone();
         // 三个区块与芯片同一门控：没有对应条目时整块不渲染（Tauri v-if count > 0）。
@@ -670,13 +903,34 @@ impl Render for TaskHud {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(if todos_open { "▾ 进程" } else { "▸ 进程" })
-                            .child(div().text_color(p.text_secondary).child(format!(
-                                "{todo_done}/{todo_total}"
-                            )))
+                            .hover(|this| this.bg(p.bg_elevated))
+                            .child(
+                                my_gpui_kit::MyIcon::new(if todos_open {
+                                    "ChevronDown"
+                                } else {
+                                    "ChevronRight"
+                                })
+                                .size(px(crate::ui_metrics::icon::CHEVRON))
+                                .color(p.text_disabled),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child("任务"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_disabled)
+                                    .child(format!("{todo_done}/{todo_total}")),
+                            )
                             .on_click({
                                 let view = view.clone();
                                 move |_, _, cx| {
@@ -688,12 +942,9 @@ impl Render for TaskHud {
                             .cursor_pointer(),
                     )
                     .when(todos_open, |this| {
-                        let mut remaining = 8usize;
                         let mut groups = Vec::new();
+                        let mut todo_index = 0usize;
                         for phase in &phases {
-                            if remaining == 0 {
-                                break;
-                            }
                             let phase_done = phase
                                 .tasks
                                 .iter()
@@ -709,13 +960,31 @@ impl Render for TaskHud {
                                     .child(phase.name.clone())
                                     .child(format!("{phase_done}/{}", phase.tasks.len())),
                             );
-                            for todo in phase.tasks.iter().take(remaining) {
-                                remaining -= 1;
+                            for todo in &phase.tasks {
                                 // 会话已空闲仍停在 in_progress 的待办：展示为「已中断」（Tauri isPaused）。
-                                let paused =
-                                    todo.status == "in_progress" && !session_running;
+                                let paused = matches!(
+                                    todo.status.as_str(),
+                                    "in_progress" | "running"
+                                ) && !session_running;
+                                let (status_icon, status_color, status_spin) =
+                                    match todo.status.as_str() {
+                                        "completed" => ("CircleCheck", p.success_text, false),
+                                        "in_progress" | "running" if paused => {
+                                            ("VideoPause", p.warning_text, false)
+                                        }
+                                        "in_progress" | "running" => {
+                                            ("RefreshRight", p.accent, true)
+                                        }
+                                        "blocked" => ("Warning", p.warning_text, false),
+                                        "abandoned" => ("CircleClose", p.text_tertiary, false),
+                                        _ => ("Clock", p.text_tertiary, false),
+                                    };
                                 group = group.child(
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "task-hud-todo-{todo_index}"
+                                        )))
+                                        .test_support()
                                         .flex()
                                         .items_center()
                                         .gap_1()
@@ -725,12 +994,12 @@ impl Render for TaskHud {
                                         } else {
                                             p.text_primary
                                         })
-                                        .child(match todo.status.as_str() {
-                                            "completed" => "✓",
-                                            "in_progress" | "running" if paused => "⏸",
-                                            "in_progress" | "running" => "◐",
-                                            _ => "○",
-                                        })
+                                        .child(
+                                            my_gpui_kit::MyIcon::new(status_icon)
+                                                .size(px(crate::ui_metrics::icon::TINY))
+                                                .color(status_color)
+                                                .spin(status_spin),
+                                        )
                                         .child(div().min_w_0().truncate().child(todo.text.clone()))
                                         .when(todo.blocker.is_some(), |this| {
                                             this.child(
@@ -743,9 +1012,7 @@ impl Render for TaskHud {
                                             )
                                         }),
                                 );
-                                if remaining == 0 {
-                                    break;
-                                }
+                                todo_index += 1;
                             }
                             groups.push(group);
                         }
@@ -775,14 +1042,43 @@ impl Render for TaskHud {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .px_1()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .child(if bash_open { "▾ 终端" } else { "▸ 终端" })
-                                    .child(div().text_color(p.text_secondary).child(format!(
-                                        "完成 {run_done}/{} · 运行中 {run_running}",
-                                        runs.len()
-                                    )))
+                                    .hover(|this| this.bg(p.bg_elevated))
+                                    .child(
+                                        my_gpui_kit::MyIcon::new(if bash_open {
+                                            "ChevronDown"
+                                        } else {
+                                            "ChevronRight"
+                                        })
+                                        .size(px(crate::ui_metrics::icon::CHEVRON))
+                                        .color(p.text_disabled),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_secondary)
+                                            .child("终端"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Consolas")
+                                            .text_size(px(10.0))
+                                            .text_color(p.text_disabled)
+                                            .child(format!("{run_done}/{}", runs.len())),
+                                    )
+                                    .when(run_running > 0, |this| {
+                                        this.child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(10.0))
+                                                .text_color(p.text_disabled)
+                                                .child(format!("运行中 {run_running}")),
+                                        )
+                                    })
                                     .on_click({
                                         let view = view.clone();
                                         move |_, _, cx| {
@@ -825,7 +1121,7 @@ impl Render for TaskHud {
                                     .child("本会话还没有终端运行"),
                             )
                         })
-                        .children(runs.iter().rev().take(6).map(|run| {
+                        .children(runs.iter().rev().map(|run| {
                             let id = run.id.clone();
                             let select_id = id.clone();
                             let selected = focused_run.as_deref() == Some(id.as_str());
@@ -840,23 +1136,45 @@ impl Render for TaskHud {
                                 .cursor_pointer()
                                 .text_xs()
                                 .when(selected, |this| this.bg(p.accent_subtle))
-                                .child(
+                                .child({
+                                    let (status_icon, status_color, status_spin, status_bg) =
+                                        match run.status.as_str() {
+                                            "running" => {
+                                                ("RefreshRight", p.accent, true, p.accent_subtle)
+                                            }
+                                            "failed" => {
+                                                ("CircleClose", p.danger_text, false, p.danger_subtle)
+                                            }
+                                            "success" => (
+                                                "CircleCheck",
+                                                p.success_text,
+                                                false,
+                                                p.success_subtle,
+                                            ),
+                                            "cancelled" => (
+                                                "VideoPause",
+                                                p.warning_text,
+                                                false,
+                                                p.warning_subtle,
+                                            ),
+                                            _ => ("Clock", p.text_tertiary, false, p.bg_elevated),
+                                        };
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
                                         .px_1()
                                         .rounded(px(4.0))
-                                        .bg(match run.status.as_str() {
-                                            "running" => p.accent_subtle,
-                                            "failed" => p.danger_subtle,
-                                            "success" => p.success_subtle,
-                                            _ => p.bg_elevated,
-                                        })
-                                        .text_color(if run.is_running() {
-                                            p.accent
-                                        } else {
-                                            p.text_secondary
-                                        })
-                                        .child(run.status_label()),
-                                )
+                                        .bg(status_bg)
+                                        .text_color(status_color)
+                                        .child(
+                                            my_gpui_kit::MyIcon::new(status_icon)
+                                                .size(px(crate::ui_metrics::icon::TINY))
+                                                .color(status_color)
+                                                .spin(status_spin),
+                                        )
+                                        .child(run.status_label())
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
@@ -905,17 +1223,32 @@ impl Render for TaskHud {
                             .flex()
                             .items_center()
                             .gap_1()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(px(4.0))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(if agents_open {
-                                "▾ 智能体"
-                            } else {
-                                "▸ 智能体"
-                            })
+                            .hover(|this| this.bg(p.bg_elevated))
+                            .child(
+                                my_gpui_kit::MyIcon::new(if agents_open {
+                                    "ChevronDown"
+                                } else {
+                                    "ChevronRight"
+                                })
+                                .size(px(crate::ui_metrics::icon::CHEVRON))
+                                .color(p.text_disabled),
+                            )
                             .child(
                                 div()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_secondary)
+                                    .child("子智能体"),
+                            )
+                            .child(
+                                div()
+                                    .font_family("Consolas")
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_disabled)
                                     .child(format!("{agent_done}/{agent_total}")),
                             )
                             .on_click({
@@ -929,7 +1262,7 @@ impl Render for TaskHud {
                             .cursor_pointer(),
                     )
                     .when(agents_open, |this| {
-                        this.children(summary.agents.iter().take(6).map(|agent| {
+                        this.children(summary.agents.iter().map(|agent| {
                             let cancel_id = agent.id.clone();
                             let select_id = agent.id.clone();
                             let workbench = workbench.clone();
@@ -953,29 +1286,89 @@ impl Render for TaskHud {
                                 .cursor_pointer()
                                 .text_xs()
                                 .when(selected, |this| this.bg(p.accent_subtle))
-                                .child(
+                                .child({
+                                    let (status_icon, status_color, status_spin, status_bg) =
+                                        match state {
+                                            AgentState::Running => (
+                                                "RefreshRight",
+                                                p.accent,
+                                                true,
+                                                p.accent_subtle,
+                                            ),
+                                            AgentState::Failed => (
+                                                "CircleClose",
+                                                p.danger_text,
+                                                false,
+                                                p.danger_subtle,
+                                            ),
+                                            AgentState::Done => (
+                                                "CircleCheck",
+                                                p.success_text,
+                                                false,
+                                                p.success_subtle,
+                                            ),
+                                            AgentState::Cancelled => (
+                                                "VideoPause",
+                                                p.warning_text,
+                                                false,
+                                                p.warning_subtle,
+                                            ),
+                                            AgentState::Interrupted => (
+                                                "Warning",
+                                                p.warning_text,
+                                                false,
+                                                p.warning_subtle,
+                                            ),
+                                            AgentState::Queued | AgentState::Unknown => (
+                                                "Clock",
+                                                p.text_tertiary,
+                                                false,
+                                                p.bg_elevated,
+                                            ),
+                                        };
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
                                         .px_1()
                                         .rounded(px(4.0))
-                                        .bg(match state {
-                                            AgentState::Running => p.accent_subtle,
-                                            AgentState::Failed => p.danger_subtle,
-                                            AgentState::Done => p.success_subtle,
-                                            _ => p.bg_elevated,
-                                        })
-                                        .child(state.label()),
-                                )
+                                        .bg(status_bg)
+                                        .text_color(status_color)
+                                        .child(
+                                            my_gpui_kit::MyIcon::new(status_icon)
+                                                .size(px(crate::ui_metrics::icon::TINY))
+                                                .color(status_color)
+                                                .spin(status_spin),
+                                        )
+                                        .child(state.label())
+                                })
                                 .child(
                                     div()
                                         .min_w_0()
                                         .flex_1()
-                                        .truncate()
-                                        .text_color(p.text_primary)
-                                        .child(if agent.name.is_empty() {
-                                            agent.summary.clone()
-                                        } else {
-                                            agent.name.clone()
-                                        }),
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_color(p.text_primary)
+                                                .child(if agent.name.is_empty() {
+                                                    agent.summary.clone()
+                                                } else {
+                                                    agent.name.clone()
+                                                }),
+                                        )
+                                        .when(
+                                            !agent.name.is_empty() && !agent.summary.is_empty(),
+                                            |this| {
+                                                this.child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_color(p.text_tertiary)
+                                                        .child(agent.summary.clone()),
+                                                )
+                                            },
+                                        ),
                                 )
                                 .when_some(elapsed, |this, elapsed| {
                                     this.child(
@@ -1040,7 +1433,29 @@ impl Render for TaskHud {
                 }),
             );
             }
-        shell.child(card).into_any_element()
+        shell
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(my_gpui_kit::ext::SmoothScroll::new(
+                        "task-hud-glide",
+                        &self.scroll,
+                        card.flex_1().min_h_0().track_scroll(&self.scroll),
+                    ))
+                    .child(
+                        div().absolute().inset_0().child(
+                            my_gpui_kit::ext::thin_scrollbar(&self.scroll)
+                                .id("task-hud-scrollbar")
+                                .viewport_from_layout(),
+                        ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -1093,24 +1508,34 @@ pub fn parse_todo_args(args: &Value) -> Vec<TodoItem> {
                 .filter_map(|todo| parse_todo_item(todo, &default_phase, default_status)),
         );
     } else if let Some(phases) = args.get("phases").and_then(Value::as_array) {
-        for phase in phases {
-            let name = phase
-                .get("name")
-                .or_else(|| phase.get("phase"))
-                .and_then(Value::as_str)
-                .unwrap_or(&default_phase)
-                .to_owned();
-            if let Some(tasks) = phase
-                .get("tasks")
-                .or_else(|| phase.get("todos"))
-                .and_then(Value::as_array)
-            {
-                items.extend(
-                    tasks
-                        .iter()
-                        .filter_map(|task| parse_todo_item(task, &name, default_status)),
-                );
-            }
+        items.extend(parse_todo_phases(phases, &default_phase, default_status));
+    }
+    items
+}
+
+/// 解析 `phases[{name,tasks}]` 快照：omp 的 todo 工具把权威进度放在 toolResult.details.phases。
+pub fn parse_todo_phases(
+    phases: &[Value],
+    default_phase: &str,
+    default_status: &str,
+) -> Vec<TodoItem> {
+    let mut items = Vec::new();
+    for phase in phases {
+        let name = phase
+            .get("name")
+            .or_else(|| phase.get("phase"))
+            .and_then(Value::as_str)
+            .unwrap_or(default_phase);
+        if let Some(tasks) = phase
+            .get("tasks")
+            .or_else(|| phase.get("todos"))
+            .and_then(Value::as_array)
+        {
+            items.extend(
+                tasks
+                    .iter()
+                    .filter_map(|task| parse_todo_item(task, name, default_status)),
+            );
         }
     }
     items
@@ -1169,7 +1594,11 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
         };
         let lower = name.to_lowercase();
         if lower.contains("todo") {
-            if let Some(args) = message.tool_args.as_ref() {
+            // omp 的 todo 工具参数只有 {op, items}，权威阶段快照在 toolResult.details.phases。
+            if let Some(phases) = message.todo_phases.as_ref().and_then(Value::as_array) {
+                summary.todos = parse_todo_phases(phases, "", "pending");
+                summary.todo_message_index = Some(index);
+            } else if let Some(args) = message.tool_args.as_ref() {
                 let todos = parse_todo_args(args);
                 if !todos.is_empty() {
                     summary.todos = todos;
@@ -1200,16 +1629,35 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
                 })
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            // omp 自动转后台的命令先记 tool_status=success/completed_at，结果到达才清 background_job；
+            // 未清前按运行中算，否则 HUD 会显示「已完成」且耗时冻结在转后台那一刻。
+            let background_running = message.background_job
+                && !message.interrupted
+                && !message.is_error
+                && message.tool_status.as_deref() != Some("error");
             let status = if message.interrupted {
                 "cancelled"
             } else if message.is_error || message.tool_status.as_deref() == Some("error") {
                 "failed"
-            } else if message.tool_status.as_deref() == Some("success")
-                || message.completed_at.is_some()
+            } else if background_running
+                || (message.tool_status.as_deref() != Some("success")
+                    && message.completed_at.is_none())
             {
-                "success"
-            } else {
                 "running"
+            } else {
+                "success"
+            };
+            let (completed_at, duration_ms) = if background_running {
+                (None, None)
+            } else {
+                (
+                    message.completed_at.or_else(|| {
+                        message
+                            .duration_ms
+                            .map(|duration| message.created_at + duration)
+                    }),
+                    message.duration_ms,
+                )
             };
             summary.runs.push(TerminalRun {
                 id: message.id.clone(),
@@ -1218,12 +1666,8 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
                     .unwrap_or_else(|| "命令".to_string()),
                 status: status.to_string(),
                 started_at: message.created_at,
-                completed_at: message.completed_at.or_else(|| {
-                    message
-                        .duration_ms
-                        .map(|duration| message.created_at + duration)
-                }),
-                duration_ms: message.duration_ms,
+                completed_at,
+                duration_ms,
                 background,
             });
         }
@@ -1233,8 +1677,76 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
     summary
 }
 
+/// 子智能体 payload 字段读取：真实字段（agent/description/task/detached/status）优先，
+/// 兼容旧服务端 / 旧测试的 name/title/summary/background/state。
+fn agent_name_of(raw: &Value) -> Option<&str> {
+    raw.get("agent")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("name").and_then(Value::as_str))
+        .or_else(|| raw.get("title").and_then(Value::as_str))
+}
+
+fn agent_state_of(raw: &Value) -> Option<AgentState> {
+    let progress = raw.get("progress");
+    let status = raw
+        .get("status")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("state").and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("status")).and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("state")).and_then(Value::as_str));
+    status.map(AgentState::parse)
+}
+
+fn agent_summary_of(raw: &Value) -> Option<&str> {
+    let progress = raw.get("progress");
+    raw.get("description")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("task").and_then(Value::as_str))
+        .or_else(|| raw.get("summary").and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("description")).and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("task")).and_then(Value::as_str))
+}
+
+/// 完整任务说明：`task` / `assignment` / `description`（含 progress 嵌套）。
+fn agent_task_of(raw: &Value) -> Option<&str> {
+    let progress = raw.get("progress");
+    raw.get("task")
+        .and_then(Value::as_str)
+        .or_else(|| raw.get("assignment").and_then(Value::as_str))
+        .or_else(|| raw.get("description").and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("task")).and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("assignment")).and_then(Value::as_str))
+        .or_else(|| progress.and_then(|p| p.get("description")).and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+}
+
+fn agent_session_file_of(raw: &Value) -> Option<&str> {
+    raw.get("sessionFile")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            raw.get("progress")
+                .and_then(|p| p.get("sessionFile"))
+                .and_then(Value::as_str)
+        })
+        .filter(|text| !text.is_empty())
+}
+
+fn agent_background_of(raw: &Value) -> Option<bool> {
+    raw.get("detached")
+        .and_then(Value::as_bool)
+        .or_else(|| raw.get("background").and_then(Value::as_bool))
+}
+
+/// 引擎实测时长（`progress.durationMs`）。
+fn agent_duration_of(raw: &Value) -> Option<i64> {
+    raw.get("progress")
+        .and_then(|p| p.get("durationMs"))
+        .and_then(Value::as_i64)
+}
+
 /// `get_subagents` 的 payload → 条目。
 pub fn parse_subagents(payload: &Value) -> Vec<AgentEntry> {
+    let now = now_ms();
     payload
         .get("subagents")
         .or_else(|| payload.get("agents"))
@@ -1243,36 +1755,56 @@ pub fn parse_subagents(payload: &Value) -> Vec<AgentEntry> {
         .flatten()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.to_owned();
+            let state = agent_state_of(item).unwrap_or_default();
+            let duration = agent_duration_of(item);
             Some(AgentEntry {
                 id,
-                name: item
-                    .get("name")
-                    .or_else(|| item.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                state: AgentState::parse(
-                    item.get("state")
-                        .or_else(|| item.get("status"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                ),
-                summary: item
-                    .get("task")
-                    .or_else(|| item.get("summary"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                name: agent_name_of(item).unwrap_or_default().to_owned(),
+                state,
+                summary: agent_summary_of(item).unwrap_or_default().to_owned(),
                 from_snapshot: true,
-                background: item
-                    .get("background")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                started_at: None,
-                duration_ms: None,
+                background: agent_background_of(item).unwrap_or(false),
+                // 运行中的快照条目用引擎已耗时倒推起始时刻，让「已运行 x」继续走表。
+                started_at: (state == AgentState::Running)
+                    .then(|| duration.map(|ms| now - ms.max(0)))
+                    .flatten(),
+                duration_ms: (state != AgentState::Running)
+                    .then_some(duration)
+                    .flatten(),
+                task: agent_task_of(item).map(str::to_owned),
+                session_file: agent_session_file_of(item).map(str::to_owned),
             })
         })
         .collect()
+}
+
+/// `get_subagents` 快照按 id 合并：快照在终态帧之后到达时不能把已完成的再翻回运行中；
+/// 本地已记的计时保留，快照里没有的条目（快照只列运行中）原样留在列表里。
+pub fn merge_agent_snapshot(agents: &mut Vec<AgentEntry>, snapshot: Vec<AgentEntry>) {
+    for item in snapshot {
+        match agents.iter_mut().find(|agent| agent.id == item.id) {
+            Some(existing) => {
+                let prev_state = existing.state;
+                let started_at = existing.started_at.or(item.started_at);
+                let duration_ms = existing.duration_ms.or(item.duration_ms);
+                let task = item.task.clone().or_else(|| existing.task.clone());
+                let session_file = item
+                    .session_file
+                    .clone()
+                    .or_else(|| existing.session_file.clone());
+                *existing = item;
+                existing.from_snapshot = true;
+                existing.started_at = started_at;
+                existing.duration_ms = duration_ms;
+                existing.task = task;
+                existing.session_file = session_file;
+                if prev_state != AgentState::Running && existing.state == AgentState::Running {
+                    existing.state = prev_state;
+                }
+            }
+            None => agents.push(item),
+        }
+    }
 }
 
 /// 子智能体已运行 / 已耗时（ms）：有耗时直接用，否则只在运行中按起始时刻现算。
@@ -1318,17 +1850,13 @@ pub fn merge_agent_frame(agents: &mut Vec<AgentEntry>, frame: &Value) -> bool {
                 .and_then(Value::as_str)
         })
         .map(str::to_owned);
-    let state = payload
-        .get("state")
-        .or_else(|| payload.get("status"))
-        .or_else(|| {
-            payload
-                .get("progress")
-                .and_then(|progress| progress.get("state"))
-        })
-        .and_then(Value::as_str)
-        .map(AgentState::parse);
-    let background = payload.get("background").and_then(Value::as_bool);
+    let state = agent_state_of(payload);
+    let background = agent_background_of(payload);
+    let name = agent_name_of(payload);
+    let summary = agent_summary_of(payload);
+    let task = agent_task_of(payload);
+    let session_file = agent_session_file_of(payload);
+    let duration = agent_duration_of(payload);
     match id {
         Some(id) => {
             let now = now_ms();
@@ -1339,10 +1867,23 @@ pub fn merge_agent_frame(agents: &mut Vec<AgentEntry>, frame: &Value) -> bool {
                         entry.transition(state, now);
                         changed = true;
                     }
+                    if state != AgentState::Running
+                        && duration.is_some()
+                        && entry.duration_ms != duration
+                    {
+                        entry.duration_ms = duration;
+                        changed = true;
+                    }
                 }
-                if let Some(name) = payload.get("name").and_then(Value::as_str) {
+                if let Some(name) = name.filter(|name| !name.is_empty()) {
                     if entry.name != name {
                         entry.name = name.to_owned();
+                        changed = true;
+                    }
+                }
+                if let Some(summary) = summary {
+                    if entry.summary != summary {
+                        entry.summary = summary.to_owned();
                         changed = true;
                     }
                 }
@@ -1352,26 +1893,34 @@ pub fn merge_agent_frame(agents: &mut Vec<AgentEntry>, frame: &Value) -> bool {
                         changed = true;
                     }
                 }
+                if let Some(task) = task {
+                    if entry.task.as_deref() != Some(task) {
+                        entry.task = Some(task.to_owned());
+                        changed = true;
+                    }
+                }
+                if let Some(session_file) = session_file {
+                    if entry.session_file.as_deref() != Some(session_file) {
+                        entry.session_file = Some(session_file.to_owned());
+                        changed = true;
+                    }
+                }
                 return changed;
             }
             let Some(state) = state else { return false };
             agents.push(AgentEntry {
                 id,
-                name: payload
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                name: name.unwrap_or_default().to_owned(),
                 state,
-                summary: payload
-                    .get("task")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
+                summary: summary.unwrap_or_default().to_owned(),
                 from_snapshot: false,
                 background: background.unwrap_or(false),
                 started_at: (state == AgentState::Running).then_some(now_ms()),
-                duration_ms: None,
+                duration_ms: (state != AgentState::Running)
+                    .then_some(duration)
+                    .flatten(),
+                task: task.map(str::to_owned),
+                session_file: session_file.map(str::to_owned),
             });
             true
         }
@@ -1389,12 +1938,24 @@ pub fn merge_agent_frame(agents: &mut Vec<AgentEntry>, frame: &Value) -> bool {
             let Some(entry) = agents.get_mut(index as usize) else {
                 return false;
             };
+            let mut changed = false;
             if let Some(state) = state {
-                let changed = entry.state != state;
+                changed = entry.state != state;
                 entry.transition(state, now_ms());
-                return changed;
             }
-            false
+            if let Some(task) = task {
+                if entry.task.as_deref() != Some(task) {
+                    entry.task = Some(task.to_owned());
+                    changed = true;
+                }
+            }
+            if let Some(session_file) = session_file {
+                if entry.session_file.as_deref() != Some(session_file) {
+                    entry.session_file = Some(session_file.to_owned());
+                    changed = true;
+                }
+            }
+            changed
         }
     }
 }
@@ -1439,6 +2000,27 @@ mod tests {
         assert_eq!(summary.bash_ok, 1);
         assert_eq!(summary.bash_failed, 1);
         assert_eq!(summary.recent_commands, vec!["cargo test", "cargo build"]);
+    }
+
+    #[test]
+    fn summarize_counts_backgrounded_bash_as_running_until_delivered() {
+        let mut backgrounded = tool("Bash", json!({"command":"cargo test"}), "success", false);
+        backgrounded.id = "bg-1".into();
+        backgrounded.created_at = 1_000;
+        backgrounded.completed_at = Some(61_000);
+        backgrounded.duration_ms = Some(60_000);
+        backgrounded.background_job = true;
+
+        let live = summarize(&[backgrounded.clone()]);
+        let run = &live.runs[0];
+        assert_eq!(run.status, "running");
+        assert!(!run.background);
+        assert_eq!(run_elapsed_ms(run, 70_000), 69_000);
+
+        backgrounded.background_job = false;
+        let done = summarize(&[backgrounded]);
+        assert_eq!(done.runs[0].status, "success");
+        assert_eq!(run_elapsed_ms(&done.runs[0], 70_000), 60_000);
     }
 
     #[test]
@@ -1655,11 +2237,293 @@ mod tests {
             background: false,
             started_at: None,
             duration_ms: None,
+            task: None,
+            session_file: None,
         }];
         assert!(merge_agent_frame(
             &mut agents,
             &json!({"type":"subagent_progress","payload":{"index":0,"progress":{"state":"failed"}}})
         ));
         assert_eq!(agents[0].state, AgentState::Failed);
+    }
+
+    #[test]
+    fn 真实todo工具结果_从details_phases解析待办与状态() {
+        let mut todo = tool("todo", json!({"op":"init","items":["a","b"]}), "success", false);
+        todo.todo_phases = Some(json!([{
+            "name": "Tasks",
+            "tasks": [
+                {"content": "发起子智能体测试任务", "status": "completed"},
+                {"content": "汇总执行结果", "status": "in_progress"}
+            ]
+        }]));
+        let summary = summarize(&[todo]);
+        assert_eq!(summary.todo_message_index, Some(0));
+        assert_eq!(summary.todos.len(), 2);
+        assert_eq!(summary.todos[0].status, "completed");
+        assert_eq!(summary.todos[1].status, "in_progress");
+        assert_eq!(summary.phases.len(), 1);
+        assert_eq!(summary.phases[0].name, "Tasks");
+    }
+
+    #[test]
+    fn 真实子智能体快照与帧_按agent和progress字段解析() {
+        let agents = parse_subagents(&json!({"subagents":[{
+            "id": "s1", "agent": "scout", "description": "读 package.json",
+            "status": "running", "detached": true,
+            "progress": {"durationMs": 4000}
+        }]}));
+        assert_eq!(agents[0].name, "scout");
+        assert_eq!(agents[0].summary, "读 package.json");
+        assert_eq!(agents[0].state, AgentState::Running);
+        assert!(agents[0].background);
+        let started = agents[0].started_at.expect("由已耗时倒推起始时刻");
+        assert_eq!(agent_elapsed_ms(&agents[0], started + 500), Some(500));
+
+        let mut agents = Vec::new();
+        assert!(merge_agent_frame(
+            &mut agents,
+            &json!({"type":"subagent_lifecycle","payload":{"id":"s2","agent":"scout",
+                "description":"扫描","status":"started","index":1,"detached":true}})
+        ));
+        assert_eq!(agents[0].state, AgentState::Running);
+        assert_eq!(agents[0].name, "scout");
+        assert!(agents[0].background);
+        assert!(merge_agent_frame(
+            &mut agents,
+            &json!({"type":"subagent_progress","payload":{"index":1,"agent":"scout","task":"扫描",
+                "progress":{"id":"s2","status":"completed","durationMs":2300}}})
+        ));
+        assert_eq!(agents[0].state, AgentState::Done);
+        assert_eq!(agents[0].duration_ms, Some(2300));
+    }
+
+    #[test]
+    fn 快照回包不覆盖已终态条目() {
+        let mut agents = Vec::new();
+        assert!(merge_agent_frame(
+            &mut agents,
+            &json!({"type":"subagent_lifecycle","payload":{"id":"s1","agent":"scout","status":"completed"}})
+        ));
+        merge_agent_snapshot(
+            &mut agents,
+            parse_subagents(&json!({"subagents":[{"id":"s1","agent":"scout","status":"running"}]})),
+        );
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].state, AgentState::Done);
+    }
+
+    #[test]
+    fn 子智能体快照与帧保留任务说明和转录文件() {
+        let agents = parse_subagents(&json!({"subagents":[{
+            "id": "s1", "agent": "scout", "task": "完整任务", "sessionFile": "a.jsonl", "status": "running"
+        }]}));
+        assert_eq!(agents[0].task.as_deref(), Some("完整任务"));
+        assert_eq!(agents[0].session_file.as_deref(), Some("a.jsonl"));
+        let mut agents = Vec::new();
+        assert!(merge_agent_frame(
+            &mut agents,
+            &json!({"type":"subagent_lifecycle","payload":{"id":"s2","agent":"scout",
+                "status":"running","task":"帧任务","sessionFile":"b.jsonl"}})
+        ));
+        assert_eq!(agents[0].task.as_deref(), Some("帧任务"));
+        assert_eq!(agents[0].session_file.as_deref(), Some("b.jsonl"));
+        // 终态帧缺这些字段时保留旧值。
+        assert!(merge_agent_frame(
+            &mut agents,
+            &json!({"type":"subagent_lifecycle","payload":{"id":"s2","status":"completed"}})
+        ));
+        assert_eq!(agents[0].task.as_deref(), Some("帧任务"));
+        assert_eq!(agents[0].session_file.as_deref(), Some("b.jsonl"));
+        assert_eq!(agents[0].state, AgentState::Done);
+    }
+
+    #[my_gpui_kit::test]
+    fn 任务面板展示全部待办且滚轮只滚动面板内容(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{point, size, AnyWindowHandle, AppContext as _, ScrollDelta};
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-task-hud-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(860.0)), |window, cx| {
+                let wb = cx.new(|_| {
+                    crate::workbench::Workbench::new(dirs_for_window, status)
+                });
+                *workbench_build.borrow_mut() = Some(wb.clone());
+                my_gpui_kit::component::Root::new(wb, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+
+        let base = 1_700_000_000_000i64;
+        let mut messages = Vec::new();
+        for i in 0..60 {
+            messages.push(TranscriptMessage {
+                id: format!("u{i}"),
+                role: "user".into(),
+                text: format!("长会话消息 {i}：{}", "内容".repeat(10)),
+                created_at: base + i * 200,
+                ..Default::default()
+            });
+        }
+        let todos = (0..20)
+            .map(|i| json!({"content": format!("待办事项 {i}"), "status": "pending"}))
+            .collect::<Vec<_>>();
+        messages.push(TranscriptMessage {
+            id: "todo-1".into(),
+            role: "assistant".into(),
+            tool_name: Some("TodoWrite".into()),
+            tool_status: Some("success".into()),
+            tool_args: Some(json!({"todos": todos})),
+            created_at: base + 10_000,
+            ..Default::default()
+        });
+        let mut transcript = Transcript::default();
+        transcript.session_id = "s1".into();
+        transcript.model = Some("test-model".into());
+        transcript.messages = messages;
+
+        workbench.update(cx, |wb, cx| {
+            wb.sessions.push(SessionMeta {
+                id: "s1".into(),
+                title: "任务面板滚动".into(),
+                cwd: workspace.clone(),
+                modified: base as f64 / 1000.0,
+                model: "test-model".into(),
+                ..Default::default()
+            });
+            wb.active_id = Some("s1".into());
+            wb.active_cwd = Some(workspace.clone());
+            wb.transcripts.insert("s1".into(), transcript);
+            wb.session_ui.get_or_insert("s1").hud_proc_open = true;
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+
+        let delta = ScrollDelta::Pixels(point(px(0.0), px(-240.0)));
+        let (hud_before, body_before, todo_before, session_before) = cx
+            .update_window(window, |_, window, _| {
+                let hud = window.find("task-hud").bounds();
+                assert!(
+                    hud.size.height <= px(480.0),
+                    "任务面板高度必须受 480 上限约束: {:?}",
+                    hud.size.height
+                );
+                for i in 0..20 {
+                    assert!(
+                        window.try_find(format!("task-hud-todo-{i}")).is_some(),
+                        "第 {i} 条待办应渲染（不再截断为 8 条）"
+                    );
+                }
+                (
+                    hud,
+                    window.find("task-hud-body").bounds(),
+                    window.find("task-hud-todo-0").bounds(),
+                    window.find("msg-u59").bounds(),
+                )
+            })
+            .unwrap();
+
+        cx.update_window(window, |_, window, cx| {
+            window.scroll("task-hud-body", delta, cx);
+        })
+        .unwrap();
+        // SmoothScroll 的滚轮 glide 需要逐帧推进（16ms 一帧），直到落地。
+        for _ in 0..30 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+
+        cx.update_window(window, |_, window, _| {
+            let hud_after = window.find("task-hud").bounds();
+            let body_after = window.find("task-hud-body").bounds();
+            assert_eq!(hud_after, hud_before, "面板外框不应随内部滚动移动");
+            assert_eq!(body_after, body_before, "滚动容器位置不应变化");
+            let todo_after = window.find("task-hud-todo-0").bounds();
+            assert!(
+                todo_after.origin.y < todo_before.origin.y,
+                "滚轮落在任务面板上应滚动面板内容: {:?} -> {:?}",
+                todo_before.origin.y,
+                todo_after.origin.y
+            );
+            let session_after = window.find("msg-u59").bounds();
+            assert_eq!(
+                session_after.origin.y, session_before.origin.y,
+                "滚轮落在任务面板上不应连带滚动会话"
+            );
+        })
+        .unwrap();
+
+        // 反向验证：滚轮落在会话消息上时，滚动的仍是会话，面板内容不动。
+        let up_delta = ScrollDelta::Pixels(point(px(0.0), px(240.0)));
+        let todo_before_session_scroll = cx
+            .update_window(window, |_, window, _| window.find("task-hud-todo-0").bounds())
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.scroll("msg-u59", up_delta, cx);
+        })
+        .unwrap();
+        for _ in 0..10 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(32));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        cx.update_window(window, |_, window, _| {
+            let session_after = window
+                .try_find("msg-u59")
+                .map(|snapshot| snapshot.bounds().origin.y);
+            assert!(
+                session_after.is_none_or(|y| y > session_before.origin.y),
+                "会话区域滚轮应滚动会话: {session_after:?} vs {:?}",
+                session_before.origin.y
+            );
+            assert_eq!(
+                window.find("task-hud-todo-0").bounds().origin.y,
+                todo_before_session_scroll.origin.y,
+                "会话滚动时任务面板内容不应跟着动"
+            );
+        })
+        .unwrap();
     }
 }

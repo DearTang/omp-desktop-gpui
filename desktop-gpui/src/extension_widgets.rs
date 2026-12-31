@@ -4,7 +4,7 @@
 //! 上界裁剪（对齐 Tauri `services/omp/transcript.ts` 的 EXT_WIDGET_* 常量）。
 
 use gpui::SharedString;
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::TestSupportExt as _;
 use my_gpui_kit::{
     div, px, AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
@@ -218,7 +218,7 @@ pub fn render_extension_cards(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let viewport = window.viewport_size().height;
     // 观测 id 放在外层普通 div 上：Scrollable 包裹的元素本身不进测试注册表。
     let body = div()

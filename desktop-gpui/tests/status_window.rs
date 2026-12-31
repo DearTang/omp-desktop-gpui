@@ -74,25 +74,41 @@ fn host() -> &'static tempfile::TempDir {
 fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.update(|app| my_gpui_kit::init(app));
     cx.run_until_parked();
-    cx.update_window(window, |_, window, cx| window.render_frame(cx))
-        .unwrap();
+    // v0.13 Root 插件（WindowState/Overlay）经 defer 观察：多渲染一帧让插件与视图同步。
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
 }
 
 fn dismiss_startup_dialogs(cx: &mut TestAppContext, window: AnyWindowHandle) {
-    cx.update_window(window, |_, window, cx| {
-        for id in [
-            "dialog-cancel-omp-install-guide",
-            "dialog-cancel-telemetry-consent",
-            "dialog-cancel-abnormal-sessions",
-        ] {
-            if window.try_find(id).is_some() {
-                window.click(id, cx);
-            }
+    // v0.13 启动对话框可能异步出现、关闭带 167ms 退出动画：多轮点击 + 推进时钟，
+    // 直到没有残留对话框，避免其遮罩拦截后续点击。
+    for _ in 0..3 {
+        let clicked = cx
+            .update_window(window, |_, window, cx| {
+                let mut clicked = false;
+                for id in [
+                    "dialog-cancel-omp-install-guide",
+                    "dialog-cancel-telemetry-consent",
+                    "dialog-cancel-abnormal-sessions",
+                ] {
+                    if window.try_find(id).is_some() {
+                        window.click(id, cx);
+                        clicked = true;
+                    }
+                }
+                clicked
+            })
+            .unwrap();
+        render(cx, window);
+        if !clicked {
+            break;
         }
-    })
-    .unwrap();
-    cx.executor().advance_clock(std::time::Duration::from_millis(200));
-    render(cx, window);
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        render(cx, window);
+    }
 }
 
 fn open_window(
@@ -104,7 +120,9 @@ fn open_window(
     cx.update(|app| my_gpui_kit::init(app));
     let window: AnyWindowHandle = cx
         .open_window(size(px(1280.0), px(800.0)), |window, cx| {
-            OmpDesktopApp::new(window, cx, status)
+            // v0.13 组件读取 gpui_component 的 WindowState：窗口根必须包 Root（与生产 open_window 一致）。
+            let app = cx.new(|cx| OmpDesktopApp::new(window, cx, status));
+            my_gpui_kit::component::Root::new(app, window, cx)
         })
         .into();
     render(cx, window);
@@ -416,6 +434,18 @@ fn settings_controls_have_width_and_extension_rows_stay_inside_panel(
     let saved = desktop_gpui::settings::store::load(&dirs).unwrap();
     assert_eq!(saved.background_url, "https://example.com/bg.png");
 
+    // 本地图片模式：不再显示 URL 输入框，改为文件选择按钮。
+    settings.update(cx, |settings, cx| {
+        settings.values.background_mode = "image".into();
+        cx.notify();
+    });
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        let pick = window.find("setting-background-url-pick");
+        assert!(pick.bounds().size.width > px(0.0), "本地图片模式缺少选择按钮");
+    })
+    .unwrap();
+
     settings.update(cx, |settings, cx| {
         settings.domain = "extensions".into();
         settings.page = "extensions.mcp".into();
@@ -481,8 +511,14 @@ fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext)
         .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert!(window.try_find("sidebar-settings-dialog").is_some());
+        assert!(window.try_find("settings-page").is_some());
         assert!(window.try_find("sidebar-panel").is_none());
+        let page = window.find("settings-page").bounds();
+        let viewport = window.viewport_size();
+        assert_eq!(page.origin.x, px(0.0));
+        assert_eq!(page.origin.y, px(0.0));
+        assert_eq!(page.size.width, viewport.width);
+        assert_eq!(page.size.height, viewport.height);
         assert!(window.try_find("settings-domain-general").is_some());
         assert!(window.try_find("setting-appearance.theme.mode").is_some());
         assert!(window
@@ -503,7 +539,7 @@ fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext)
     .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, cx| {
-        assert!(window.try_find("sidebar-settings-dialog").is_some());
+        assert!(window.try_find("settings-page").is_some());
         assert!(window.try_find("setting-general.network.port").is_some());
         assert!(window.try_find("setting-proxy-save").is_some());
         window.click("setting-proxy-test", cx);
@@ -512,6 +548,172 @@ fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext)
     render(cx, window);
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("setting-proxy-test-status").is_some());
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| window.click("settings-page-close", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-page").is_none());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn settings_body_scrolls_without_moving_page_header(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-settings-scroll.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("settings-domain-model", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-page-model.reliability", cx)
+    })
+    .unwrap();
+    render(cx, window);
+    let (header_y, field_y) = cx
+        .update_window(window, |_, window, _| {
+            (
+                window.find("settings-breadcrumb").bounds().origin.y,
+                window
+                    .find("setting-model.reliability.retryEnabled")
+                    .bounds()
+                    .origin
+                    .y,
+            )
+        })
+        .unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "setting-model.reliability.retryEnabled",
+            my_gpui_kit::ScrollDelta::Pixels(my_gpui_kit::point(px(0.0), px(-240.0))),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    cx.update_window(window, |_, window, _| {
+        let header_after = window.find("settings-breadcrumb").bounds().origin.y;
+        let field_after = window
+            .find("setting-model.reliability.retryEnabled")
+            .bounds()
+            .origin
+            .y;
+        assert_eq!(header_after, header_y, "页面头不应随正文滚动");
+        assert!(
+            field_after < field_y,
+            "正文应已滚动：{field_y:?} -> {field_after:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn welcome_manage_models_jumps_to_settings_providers_page(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = host();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-manage-models.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("welcome-model-menu-trigger", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    // 菜单入场动画结束后内部项才可点击。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    render(cx, window);
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("welcome-model-menu-manage").is_some());
+        window.click("welcome-model-menu-manage", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-page").is_some());
+        assert!(window.try_find("settings-models-panel").is_some());
+        assert!(window.try_find("dialog-models").is_none());
+    })
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
+fn settings_page_fills_window_and_closes_with_button_and_escape(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    host();
+    cx.update(|app| my_gpui_kit::init(app));
+    let window: AnyWindowHandle = cx
+        .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            let app = cx.new(|cx| {
+                OmpDesktopApp::new(
+                    window,
+                    cx,
+                    status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+                )
+            });
+            Root::new(app, window, cx)
+        })
+        .into();
+    render(cx, window);
+    dismiss_startup_dialogs(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        let page = window.find("settings-page").bounds();
+        let viewport = window.viewport_size();
+        assert_eq!(page.origin.x, px(0.0));
+        assert_eq!(page.origin.y, px(0.0));
+        assert_eq!(page.size.width, viewport.width);
+        assert_eq!(page.size.height, viewport.height);
+        let back = window.find("settings-page-close").bounds();
+        assert!(back.origin.x < px(224.0), "返回首页应位于左侧栏内");
+        assert!(
+            back.origin.y < window.find("settings-search-input").bounds().origin.y,
+            "返回首页应排布在左侧栏顶部"
+        );
+        window.click("settings-page-close", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-page").is_none());
+    })
+    .unwrap();
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+    .unwrap();
+    render(cx, window);
+    cx.simulate_keystrokes(window, "escape");
+    cx.run_until_parked();
+    render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("settings-page").is_none());
     })
     .unwrap();
 }
@@ -938,7 +1140,7 @@ fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppCon
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("welcome-composer").is_some());
         assert!(window.try_find("today-usage").is_none());
-        assert!(window.try_find("sidebar-settings-dialog").is_none());
+        assert!(window.try_find("settings-page").is_none());
     })
     .unwrap();
     cx.update_window(window, |_, window, cx| window.click("footer-usage", cx))
@@ -1523,3 +1725,5 @@ fn btw_dialog_renders_editable_composer_with_attach_and_inject_actions(
     })
     .unwrap();
 }
+
+

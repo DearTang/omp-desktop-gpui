@@ -44,21 +44,28 @@ impl WelcomeDrafts {
     }
 }
 
-pub fn thinking_level(model: &omp_core::model_catalog::ModelInfo) -> Vec<String> {
-    model
-        .thinking
-        .as_ref()
-        .map(|spec| spec.efforts.clone())
-        .unwrap_or_default()
+/// omp 斜杠命令（对齐 Tauri `OmpSlashCommand`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashCommand {
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub description: String,
+    pub hint: String,
+    pub subcommands: Vec<String>,
+    pub source: String,
 }
 
-pub fn normalize_thinking(_model: &str, requested: &str, levels: &[String]) -> String {
-    levels
-        .iter()
-        .find(|level| level.eq_ignore_ascii_case(requested))
-        .cloned()
-        .or_else(|| levels.first().cloned())
-        .unwrap_or_else(|| "中".into())
+/// 斜杠补全候选项：`value` 写入草稿，其余字段供菜单展示。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlashItem {
+    pub value: String,
+    pub name: String,
+    pub hint: String,
+    pub description: String,
+    pub alias: String,
+    pub source: String,
+    /// 名称里命中查询的字节区间（半开），用于高亮。
+    pub ranges: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,13 +73,14 @@ pub enum WelcomeCompletion {
     #[default]
     None,
     Slash {
-        items: Vec<String>,
+        items: Vec<SlashItem>,
         index: usize,
         total: usize,
     },
     File {
         items: Vec<String>,
         index: usize,
+        query: String,
     },
 }
 
@@ -80,10 +88,27 @@ impl WelcomeCompletion {
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
-    pub fn items(&self) -> &[String] {
+    /// 第 index 个候选项接受后写入草稿的文本（免去整表克隆）。
+    pub fn value_at(&self, index: usize) -> Option<&str> {
         match self {
-            Self::Slash { items, .. } | Self::File { items, .. } => items,
-            Self::None => &[],
+            Self::Slash { items, .. } => items.get(index).map(|item| item.value.as_str()),
+            Self::File { items, .. } => items.get(index).map(String::as_str),
+            Self::None => None,
+        }
+    }
+    /// 候选项接受后写入草稿的文本。
+    pub fn values(&self) -> Vec<String> {
+        match self {
+            Self::Slash { items, .. } => items.iter().map(|item| item.value.clone()).collect(),
+            Self::File { items, .. } => items.clone(),
+            Self::None => Vec::new(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Slash { items, .. } => items.len(),
+            Self::File { items, .. } => items.len(),
+            Self::None => 0,
         }
     }
     pub fn index(&self) -> usize {
@@ -95,7 +120,7 @@ impl WelcomeCompletion {
     /// 未截断的命中总数（Tauri 菜单底部计数）。
     pub fn total(&self) -> usize {
         match self {
-            Self::Slash { items, total, .. } => *total,
+            Self::Slash { total, .. } => *total,
             Self::File { items, .. } => items.len(),
             Self::None => 0,
         }
@@ -111,8 +136,13 @@ impl WelcomeCompletion {
 pub const SLASH_MAX_ITEMS: usize = 120;
 pub const FILE_MENTION_MAX_ITEMS: usize = 50;
 pub const FILE_MENTION_DEBOUNCE_MS: u64 = 150;
-const COMMANDS: &[&str] = &[
-    "mcp", "memory", "session", "fast", "compact", "remote", "shake", "goal", "help",
+const COMMAND_SOURCE_ORDER: &[&str] = &[
+    "builtin",
+    "skill",
+    "mcp_prompt",
+    "extension",
+    "custom",
+    "file",
 ];
 const MCP_SUBCOMMANDS: &[&str] = &[
     "add",
@@ -134,16 +164,370 @@ const MCP_SUBCOMMANDS: &[&str] = &[
     "help",
 ];
 
-fn fuzzy_match(query: &str, candidate: &str) -> bool {
-    let query = query.to_lowercase();
-    let candidate = candidate.to_lowercase();
-    if candidate.contains(&query) {
-        return true;
+/// 兜底内置命令：(名称, 别名, 描述, 参数提示)。欢迎态还没会话时撑起 `/` 补全，
+/// 会话建立后以 omp 上报的 `available_commands_update` 为准。
+const BUILTIN_COMMANDS: &[(&str, &[&str], &str, &str)] = &[
+    ("model", &["models"], "Show current model selection", ""),
+    ("switch", &[], "Switch model for this session only", ""),
+    (
+        "fast",
+        &[],
+        "Toggle priority serving for the current model family",
+        "<on|off|status>",
+    ),
+    (
+        "session",
+        &[],
+        "Show or configure the current session",
+        "<info|delete|pin>",
+    ),
+    ("usage", &[], "Show token usage statistics", ""),
+    ("context", &[], "Show context window usage", ""),
+    (
+        "compact",
+        &[],
+        "Compact the conversation",
+        "[remote|snapcompact|handoff|spotlight|shake|smolscan|soft] [focus]",
+    ),
+    (
+        "shake",
+        &[],
+        "Shake heavy content out of the conversation context",
+        "[elide|images|thinking]",
+    ),
+    (
+        "handoff",
+        &[],
+        "Compact with a handoff summary, or export a model-free continuation brief with --local",
+        "[--local | focus instructions]",
+    ),
+    (
+        "fresh",
+        &[],
+        "Reset provider stream state without changing the local transcript",
+        "",
+    ),
+    ("retry", &[], "Retry the last failed agent turn", ""),
+    ("todo", &[], "Show phased todo list", ""),
+    ("tools", &[], "List tools available to this session", ""),
+    ("agents", &[], "List subagents", ""),
+    ("memory", &[], "Inspect agent memory", "<view|stats|clear>"),
+    ("mcp", &[], "Manage MCP servers", "<subcommand>"),
+    ("plugins", &["plugin"], "Manage plugins", ""),
+    ("marketplace", &[], "Manage plugins from marketplaces", ""),
+    (
+        "reload",
+        &["refresh"],
+        "Reload prompts, skills, task agents, commands and plugins",
+        "<keep|tree>",
+    ),
+    ("wrapped", &[], "Review your year in omp", "[year]"),
+    ("skillful", &[], "Toggle skill listing", ""),
+    ("extended-context", &[], "Toggle extended context", ""),
+    ("advisor", &[], "Toggle advisor", ""),
+    ("prewalk", &[], "Arm or restart prewalk", ""),
+    ("computer", &[], "Toggle computer use", ""),
+    (
+        "browser",
+        &[],
+        "Toggle browser eval-prelude headless vs visible mode",
+        "",
+    ),
+    (
+        "security",
+        &[],
+        "Plan, run, inspect, import, and compare OMP-native security scans",
+        "",
+    ),
+    ("jobs", &[], "Show background jobs", ""),
+    ("stats", &[], "Launch the local stats dashboard", ""),
+    (
+        "trace",
+        &[],
+        "Open this session's trace in the stats dashboard",
+        "",
+    ),
+    ("changelog", &[], "Show changelog", ""),
+    (
+        "rename",
+        &[],
+        "Rename the current session (omit title to generate)",
+        "[title]",
+    ),
+    (
+        "pin",
+        &[],
+        "Pin or unpin a session at the top of the resume list",
+        "",
+    ),
+    ("move", &[], "Move the current session to a different directory", "<dir>"),
+    (
+        "wt",
+        &["worktree"],
+        "Move this session into a new worktree, changes included",
+        "",
+    ),
+    ("dirs", &[], "List this session's workspace directories", ""),
+    ("add-dir", &[], "Add a workspace directory to this session", "<dir>"),
+    (
+        "remove-dir",
+        &[],
+        "Remove a workspace directory from this session",
+        "<dir>",
+    ),
+    ("ssh", &[], "Manage SSH connections", ""),
+    ("export", &[], "Export session to HTML file", ""),
+    ("dump", &[], "Return full transcript as plain text", ""),
+    ("share", &[], "Share session via an encrypted link", ""),
+    ("force", &[], "Force the pending action (bypass confirmations)", ""),
+    ("purge", &[], "Purge stored caches or history", ""),
+    ("autoresearch", &[], "Run autoresearch mode", ""),
+    (
+        "review",
+        &[],
+        "Review code changes or a pull request",
+        "[<repo>] [#N | !N] [focus]",
+    ),
+    ("annotate", &[], "Annotate a file with review comments", "<file>"),
+    ("init", &[], "Generate an AGENTS.md for this project", ""),
+    ("remote", &[], "Connect to a remote host", ""),
+    ("goal", &[], "Show or manage the session goal", ""),
+    ("help", &[], "Show available commands", ""),
+];
+
+pub fn command_source_rank(source: &str) -> usize {
+    COMMAND_SOURCE_ORDER
+        .iter()
+        .position(|item| *item == source)
+        .unwrap_or(COMMAND_SOURCE_ORDER.len())
+}
+
+pub fn builtin_slash_commands() -> Vec<SlashCommand> {
+    BUILTIN_COMMANDS
+        .iter()
+        .map(|(name, aliases, description, hint)| SlashCommand {
+            name: (*name).to_owned(),
+            aliases: aliases.iter().map(|item| (*item).to_owned()).collect(),
+            description: (*description).to_owned(),
+            hint: (*hint).to_owned(),
+            subcommands: if *name == "mcp" {
+                MCP_SUBCOMMANDS.iter().map(|item| (*item).to_owned()).collect()
+            } else {
+                Vec::new()
+            },
+            source: "builtin".into(),
+        })
+        .collect()
+}
+
+/// 合并 omp 上报命令：同名覆盖兜底，按来源顺序稳定排序。
+pub fn merged_slash_commands(
+    reported: &[omp_core::session_transcript::AvailableCommand],
+) -> Vec<SlashCommand> {
+    let mut commands = builtin_slash_commands();
+    for item in reported {
+        let next = SlashCommand {
+            name: item.name.clone(),
+            aliases: item.aliases.clone(),
+            description: item.description.clone(),
+            hint: item.hint.clone(),
+            subcommands: item.subcommands.clone(),
+            source: if item.source.is_empty() {
+                "builtin".into()
+            } else {
+                item.source.clone()
+            },
+        };
+        if let Some(existing) = commands.iter_mut().find(|command| command.name == next.name) {
+            *existing = next;
+        } else {
+            commands.push(next);
+        }
     }
-    let mut chars = query.chars();
-    chars
-        .next()
-        .is_some_and(|first| candidate.contains(first) && chars.all(|ch| candidate.contains(ch)))
+    commands.sort_by_key(|command| command_source_rank(&command.source));
+    commands
+}
+
+const TIER_EXACT: f32 = 1000.0;
+const TIER_PREFIX: f32 = 900.0;
+const TIER_BOUNDARY: f32 = 850.0;
+const TIER_SUBSTRING: f32 = 800.0;
+const TIER_SUBSEQUENCE: f32 = 600.0;
+const POSITION_PENALTY_MAX: f32 = 40.0;
+const COMPACTNESS_BONUS_MAX: f32 = 60.0;
+const ALIAS_WEIGHT: f32 = 0.95;
+const DESCRIPTION_WEIGHT: f32 = 0.55;
+const NAME_LENGTH_PENALTY: f32 = 0.5;
+
+fn is_token_separator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '-' | '_' | ':' | '.' | '/' | ',' | '|' | '\\' | '@' | '+' | '#'
+        )
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    query
+        .to_lowercase()
+        .split(is_token_separator)
+        .filter(|term| !term.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn is_boundary(text: &str, index: usize) -> bool {
+    index == 0
+        || text[..index]
+            .chars()
+            .next_back()
+            .is_some_and(is_token_separator)
+}
+
+fn best_contiguous(term: &str, haystack: &str) -> Option<(f32, (usize, usize))> {
+    let mut best: Option<(f32, (usize, usize))> = None;
+    let mut from = 0;
+    while from < haystack.len() {
+        let Some(found) = haystack[from..].find(term) else {
+            break;
+        };
+        let at = from + found;
+        // 单字符只认边界，避免 "s" 命中路径中间的字母。
+        if term.len() > 1 || at == 0 || is_boundary(haystack, at) {
+            let tier = if at == 0 {
+                TIER_PREFIX
+            } else if is_boundary(haystack, at) {
+                TIER_BOUNDARY
+            } else {
+                TIER_SUBSTRING
+            };
+            let score = tier - (at as f32 / haystack.len().max(1) as f32) * POSITION_PENALTY_MAX;
+            if best.is_none_or(|(current, _)| score > current) {
+                best = Some((score, (at, at + term.len())));
+            }
+        }
+        from = at + term.len();
+    }
+    best
+}
+
+fn first_subsequence(term: &str, haystack: &str) -> Option<(usize, usize)> {
+    let mut term_chars = term.chars();
+    let mut wanted = term_chars.next()?;
+    let mut start: Option<usize> = None;
+    for (index, ch) in haystack.char_indices() {
+        if ch != wanted {
+            continue;
+        }
+        start.get_or_insert(index);
+        match term_chars.next() {
+            Some(next) => wanted = next,
+            None => return Some((start.unwrap_or(index), index + ch.len_utf8())),
+        }
+    }
+    None
+}
+
+fn match_term(term: &str, text: &str) -> Option<(f32, (usize, usize))> {
+    let haystack = text.to_lowercase();
+    match_term_lower(term, &haystack)
+}
+
+fn match_term_lower(term: &str, haystack: &str) -> Option<(f32, (usize, usize))> {
+    if haystack == term {
+        return Some((TIER_EXACT, (0, haystack.len())));
+    }
+    if let Some((score, range)) = best_contiguous(term, &haystack) {
+        return Some((score, range));
+    }
+    if term.chars().count() <= 1 {
+        return None;
+    }
+    let (start, end) = first_subsequence(term, &haystack)?;
+    let span = (end - start).max(1) as f32;
+    let compactness = (term.len() as f32 / span).min(1.0) * COMPACTNESS_BONUS_MAX;
+    let penalty = (start as f32 / haystack.len().max(1) as f32) * POSITION_PENALTY_MAX;
+    Some((TIER_SUBSEQUENCE + compactness - penalty, (start, end)))
+}
+
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn score_command(command: &SlashCommand, terms: &[String]) -> Option<(f32, Vec<(usize, usize)>)> {
+    let mut total = 0.0;
+    let mut ranges = Vec::new();
+    for term in terms {
+        let mut best: Option<(f32, bool, (usize, usize))> = None;
+        if let Some((score, range)) = match_term(term, &command.name) {
+            best = Some((score, true, range));
+        }
+        for alias in &command.aliases {
+            if let Some((score, range)) = match_term(term, alias) {
+                let weighted = score * ALIAS_WEIGHT;
+                if best.is_none_or(|(current, _, _)| weighted > current) {
+                    best = Some((weighted, false, range));
+                }
+            }
+        }
+        if let Some((score, range)) = match_term(term, &command.description) {
+            let weighted = score * DESCRIPTION_WEIGHT;
+            if best.is_none_or(|(current, _, _)| weighted > current) {
+                best = Some((weighted, false, range));
+            }
+        }
+        let (score, from_name, range) = best?;
+        total += score;
+        if from_name {
+            ranges.push(range);
+        }
+    }
+    total -= command.name.len() as f32 * NAME_LENGTH_PENALTY;
+    Some((total, merge_ranges(ranges)))
+}
+
+fn slash_item(command: &SlashCommand, ranges: Vec<(usize, usize)>) -> SlashItem {
+    SlashItem {
+        value: format!("/{} ", command.name),
+        name: command.name.clone(),
+        hint: command.hint.clone(),
+        description: command.description.clone(),
+        alias: command.aliases.first().cloned().unwrap_or_default(),
+        source: command.source.clone(),
+        ranges,
+    }
+}
+
+/// 按模糊匹配打分排序（对齐 Tauri `rankSlashCommands`）；空查询保持原顺序。
+pub fn rank_slash_commands(commands: &[SlashCommand], query: &str) -> Vec<SlashItem> {
+    let terms = tokenize_query(query);
+    if terms.is_empty() {
+        return commands
+            .iter()
+            .map(|command| slash_item(command, Vec::new()))
+            .collect();
+    }
+    let mut scored: Vec<(f32, usize, SlashItem)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            let (score, ranges) = score_command(command, &terms)?;
+            Some((score, index, slash_item(command, ranges)))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item)| item).collect()
 }
 
 /// 解析光标前的 `/命令 [子命令]` 或 `@文件` token（文件搜索回落到进程当前目录）。
@@ -162,13 +546,24 @@ pub fn completion_for_project(
     cursor: usize,
     root: Option<&str>,
 ) -> WelcomeCompletion {
+    completion_for_project_with_commands(text, cursor, root, &[])
+}
+
+/// 带 omp 上报命令清单的补全入口（会话建立后以 omp 上报为准）。
+pub fn completion_for_project_with_commands(
+    text: &str,
+    cursor: usize,
+    root: Option<&str>,
+    reported: &[omp_core::session_transcript::AvailableCommand],
+) -> WelcomeCompletion {
+    let commands = merged_slash_commands(reported);
     if root.is_some_and(is_remote_project_root) {
-        return completion_with_files(text, cursor, |_| Vec::new());
+        return completion_with_commands(text, cursor, &commands, |_| Vec::new());
     }
     let root = root.map(std::path::PathBuf::from);
-    completion_with_files(text, cursor, |query| match root.as_deref() {
-        Some(root) => search_files_in(root, query, 50),
-        None => search_files(query, 50),
+    completion_with_commands(text, cursor, &commands, |query| match root.as_deref() {
+        Some(root) => search_files_in(root, query, FILE_MENTION_MAX_ITEMS),
+        None => search_files(query, FILE_MENTION_MAX_ITEMS),
     })
 }
 
@@ -184,7 +579,7 @@ pub fn is_directory_completion(item: &str) -> bool {
 
 /// 光标前最后一个 `/` token：`(命令查询, 子命令查询)`；`Some((cmd, None))` 为一级，
 /// `Some((cmd, Some(sub)))` 为二级（`sub` 可为空串，表示已敲空格等待选子命令）。
-fn slash_context(before: &str) -> Option<(&str, Option<&str>)> {
+pub fn slash_context(before: &str) -> Option<(&str, Option<&str>)> {
     let start = before.rfind('/')?;
     let preceded_ok =
         start == 0 || before[..start].chars().next_back().is_some_and(char::is_whitespace);
@@ -208,7 +603,7 @@ fn slash_context(before: &str) -> Option<(&str, Option<&str>)> {
 }
 
 /// 光标前的 `@` 引用：`(token 起点, 查询词)`，允许 `@` 后跟一个空格再写查询。
-fn file_context(before: &str) -> Option<(usize, &str)> {
+pub fn file_context(before: &str) -> Option<(usize, &str)> {
     let start = before.rfind('@')?;
     let preceded_ok =
         start == 0 || before[..start].chars().next_back().is_some_and(char::is_whitespace);
@@ -228,24 +623,42 @@ pub fn completion_with_files(
     cursor: usize,
     files: impl FnOnce(&str) -> Vec<String>,
 ) -> WelcomeCompletion {
+    completion_with_commands(text, cursor, &builtin_slash_commands(), files)
+}
+
+/// 带命令清单的补全：`/` 一级走模糊排序，二级用该命令的 subcommands，`@` 走文件搜索。
+pub fn completion_with_commands(
+    text: &str,
+    cursor: usize,
+    commands: &[SlashCommand],
+    files: impl FnOnce(&str) -> Vec<String>,
+) -> WelcomeCompletion {
     let cursor = cursor.min(text.len());
     let before = &text[..cursor];
     if let Some((command, sub)) = slash_context(before) {
         if let Some(subquery) = sub {
-            if command != "mcp" {
+            let Some(entry) = commands.iter().find(|item| item.name == command) else {
                 return WelcomeCompletion::None;
-            }
+            };
             let subquery = subquery.to_lowercase();
-            let matched: Vec<&str> = MCP_SUBCOMMANDS
+            let matched: Vec<&String> = entry
+                .subcommands
                 .iter()
-                .copied()
-                .filter(|item| subquery.is_empty() || item.starts_with(&subquery))
+                .filter(|item| subquery.is_empty() || item.to_lowercase().starts_with(&subquery))
                 .collect();
             let total = matched.len();
-            let items: Vec<String> = matched
+            let items: Vec<SlashItem> = matched
                 .into_iter()
                 .take(SLASH_MAX_ITEMS)
-                .map(|item| format!("/mcp {item} "))
+                .map(|item| SlashItem {
+                    value: format!("/{} {item} ", entry.name),
+                    name: item.clone(),
+                    hint: String::new(),
+                    description: String::new(),
+                    alias: String::new(),
+                    source: entry.source.clone(),
+                    ranges: Vec::new(),
+                })
                 .collect();
             return if items.is_empty() {
                 WelcomeCompletion::None
@@ -257,17 +670,9 @@ pub fn completion_with_files(
                 }
             };
         }
-        let matched: Vec<&str> = COMMANDS
-            .iter()
-            .copied()
-            .filter(|name| fuzzy_match(command, name))
-            .collect();
+        let matched = rank_slash_commands(commands, command);
         let total = matched.len();
-        let items: Vec<String> = matched
-            .into_iter()
-            .take(SLASH_MAX_ITEMS)
-            .map(|name| format!("/{name} "))
-            .collect();
+        let items: Vec<SlashItem> = matched.into_iter().take(SLASH_MAX_ITEMS).collect();
         return if items.is_empty() {
             WelcomeCompletion::None
         } else {
@@ -286,7 +691,11 @@ pub fn completion_with_files(
         return if items.is_empty() {
             WelcomeCompletion::None
         } else {
-            WelcomeCompletion::File { items, index: 0 }
+            WelcomeCompletion::File {
+                items,
+                index: 0,
+                query: query.to_owned(),
+            }
         };
     }
     WelcomeCompletion::None
@@ -330,10 +739,52 @@ pub fn accept_completion(text: &str, cursor: usize, replacement: &str) -> (Strin
     (next, position)
 }
 
+/// 文本里命中查询的高亮区间（与排序同一套匹配规则，供 `@` 文件菜单高亮）。
+pub fn highlight_ranges(query: &str, text: &str) -> Vec<(usize, usize)> {
+    let terms = tokenize_query(query);
+    let mut ranges = Vec::new();
+    for term in &terms {
+        if let Some((_, range)) = match_term(term, text) {
+            ranges.push(range);
+        }
+    }
+    merge_ranges(ranges)
+}
+
+/// 斜杠命令来源的中文标签（非内置来源显示小标签）。
+pub fn command_source_label(source: &str) -> &'static str {
+    match source {
+        "skill" => "技能",
+        "mcp_prompt" => "MCP",
+        "extension" => "扩展",
+        "custom" => "自定义",
+        "file" => "文件",
+        _ => "",
+    }
+}
+
+fn score_path(terms: &[String], path: &str) -> Option<f32> {
+    if terms.is_empty() {
+        return Some(0.0);
+    }
+    // 多词查询对同一路径只小写化一次。
+    let haystack = path.to_lowercase();
+    let mut total = 0.0;
+    for term in terms {
+        let (score, _) = match_term_lower(term, &haystack)?;
+        total += score;
+    }
+    // 同分时短路径优先（更接近项目根）。
+    Some(total - path.len() as f32 * 0.05)
+}
+
 /// 有界、确定性的项目文件搜索，返回相对路径；目录项以 `/` 结尾。
+/// 命中按模糊分数排序，最多扫到 `limit * 4` 个候选再截断。
 pub fn search_files_in(root: &std::path::Path, query: &str, limit: usize) -> Vec<String> {
-    let query = query.replace('\\', "/").to_lowercase();
-    let mut found = Vec::new();
+    let query = query.replace('\\', "/");
+    let terms = tokenize_query(&query);
+    let cap = limit.saturating_mul(4).max(limit);
+    let mut found: Vec<(f32, String)> = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&directory) else {
@@ -351,16 +802,14 @@ pub fn search_files_in(root: &std::path::Path, query: &str, limit: usize) -> Vec
             if kind.is_dir() {
                 if let Ok(relative) = path.strip_prefix(root) {
                     let relative = format!("{}/", relative.to_string_lossy().replace('\\', "/"));
-                    if query.is_empty() || fuzzy_match(&query, &relative) {
-                        found.push(relative);
-                        if found.len() >= limit {
-                            found.sort();
-                            found.dedup();
-                            return found;
-                        }
+                    if let Some(score) = score_path(&terms, &relative) {
+                        found.push((score, relative));
                     }
                 }
                 stack.push(path);
+                if found.len() >= cap {
+                    break;
+                }
                 continue;
             }
             if !kind.is_file() {
@@ -370,19 +819,25 @@ pub fn search_files_in(root: &std::path::Path, query: &str, limit: usize) -> Vec
                 continue;
             };
             let relative = relative.to_string_lossy().replace('\\', "/");
-            if query.is_empty() || fuzzy_match(&query, &relative) {
-                found.push(relative);
-                if found.len() >= limit {
-                    found.sort();
-                    found.dedup();
-                    return found;
-                }
+            if let Some(score) = score_path(&terms, &relative) {
+                found.push((score, relative));
+            }
+            if found.len() >= cap {
+                break;
             }
         }
+        if found.len() >= cap {
+            break;
+        }
     }
-    found.sort();
-    found.dedup();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut seen = std::collections::BTreeSet::new();
     found
+        .into_iter()
+        .filter(|(_, path)| seen.insert(path.clone()))
+        .take(limit)
+        .map(|(_, path)| path)
+        .collect()
 }
 
 /// 以进程当前目录为根的文件搜索（无项目上下文时的兜底）。
@@ -518,7 +973,19 @@ pub fn fast_mode_toast(enabled: bool) -> &'static str {
 
 /// 思考档位切换成功提示。
 pub fn thinking_toast(level: &str) -> String {
-    format!("已切换到思考模式：{level}")
+    let label = match level {
+        "off" => "关闭",
+        "minimal" => "极简",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        "persistent" => "持续",
+        "auto" => "自动",
+        other => other,
+    };
+    format!("已切换到思考模式：{label}")
 }
 
 /// 低优先级模式提示：账号级 / 会话级作用域文案。
@@ -693,9 +1160,146 @@ pub fn frequent_models(
         .collect()
 }
 
+/// 模型模糊搜索：空白分词后逐个做大小写不敏感的子序列匹配。
+pub fn fuzzy_match_text(query: &str, fields: &[&str]) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|token| token.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|token| {
+        fields.iter().any(|field| {
+            let haystack = field.to_ascii_lowercase();
+            if haystack.contains(token.as_str()) {
+                return true;
+            }
+            let mut chars = haystack.chars();
+            token.chars().all(|needle| chars.any(|ch| ch == needle))
+        })
+    })
+}
+
 /// 二级模型面板按展示上限截断。
 pub fn cap_model_group<T>(items: Vec<T>) -> Vec<T> {
     items.into_iter().take(MAX_VISIBLE_MODELS).collect()
+}
+
+/// 供应商展示元数据：别名、声明顺序与模型声明顺序（来自 models.yml）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelProviderMeta {
+    pub id: String,
+    pub label: String,
+    pub model_ids: Vec<String>,
+}
+
+/// 模型选择器分组结果：一组 = 一个供应商及其模型（均为声明序）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelPickerGroup {
+    pub provider_id: String,
+    pub provider_label: String,
+    pub models: Vec<(String, String)>,
+}
+
+fn model_provider_id(selector: &str) -> &str {
+    selector
+        .split_once('/')
+        .map(|(provider, _)| provider)
+        .filter(|provider| !provider.is_empty())
+        .unwrap_or("常用")
+}
+
+fn order_provider_models(
+    entries: &[(String, String)],
+    model_ids: &[String],
+) -> Vec<(String, String)> {
+    let mut ordered = entries.to_vec();
+    if model_ids.is_empty() {
+        return ordered;
+    }
+    ordered.sort_by_key(|(_, selector)| {
+        let bare = selector
+            .split_once('/')
+            .map(|(_, id)| id)
+            .unwrap_or(selector.as_str());
+        model_ids
+            .iter()
+            .position(|id| id == bare)
+            .unwrap_or(usize::MAX)
+    });
+    ordered
+}
+
+/// 按供应商声明顺序（未登记追加字母序）与模型声明顺序分组；别名缺失回落 provider id。
+pub fn model_picker_groups(
+    models: &[(String, String)],
+    providers: &[ModelProviderMeta],
+) -> Vec<ModelPickerGroup> {
+    let mut grouped: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    for (label, selector) in models {
+        let provider = model_provider_id(selector);
+        if let Some((_, entries)) = grouped.iter_mut().find(|(id, _)| id == provider) {
+            entries.push((label.clone(), selector.clone()));
+        } else {
+            grouped.push((provider.to_string(), vec![(label.clone(), selector.clone())]));
+        }
+    }
+    let label_for = |id: &str| -> String {
+        providers
+            .iter()
+            .find(|provider| provider.id == id)
+            .map(|provider| provider.label.trim())
+            .filter(|label| !label.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| id.to_string())
+    };
+    let mut ordered = Vec::new();
+    for provider in providers {
+        if let Some((_, entries)) = grouped.iter().find(|(id, _)| id == &provider.id) {
+            ordered.push(ModelPickerGroup {
+                provider_id: provider.id.clone(),
+                provider_label: label_for(&provider.id),
+                models: order_provider_models(entries, &provider.model_ids),
+            });
+        }
+    }
+    let mut rest: Vec<_> = grouped
+        .iter()
+        .filter(|(id, _)| !providers.iter().any(|provider| &provider.id == id))
+        .collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    for (id, entries) in rest {
+        ordered.push(ModelPickerGroup {
+            provider_id: id.clone(),
+            provider_label: label_for(id),
+            models: order_provider_models(entries, &[]),
+        });
+    }
+    ordered
+}
+
+/// 搜索态：跨供应商平铺，按分组顺序返回 `(provider_id, provider_label, selector)`。
+pub fn search_model_picker(
+    groups: &[ModelPickerGroup],
+    query: &str,
+) -> Vec<(String, String, String)> {
+    let mut hits = Vec::new();
+    for group in groups {
+        for (label, selector) in &group.models {
+            if fuzzy_match_text(
+                query,
+                &[label, selector, &group.provider_id, &group.provider_label],
+            ) {
+                hits.push((
+                    group.provider_id.clone(),
+                    group.provider_label.clone(),
+                    selector.clone(),
+                ));
+            }
+        }
+    }
+    hits
 }
 
 /// 人格选项（用于搜索、来源角标与管理入口）。
@@ -819,24 +1423,6 @@ pub fn insert_draft_text(draft: &str, text: &str, cursor: Option<usize>) -> (Str
     (next, caret)
 }
 
-/// 拖入草稿文本：raw 原样；带行区间生成 `@路径#L起-L止` + 代码块；仅路径生成 `@路径 `。
-pub fn build_drop_text(
-    path: &str,
-    start_line: Option<u32>,
-    end_line: Option<u32>,
-    text: &str,
-    raw: bool,
-) -> String {
-    if raw {
-        return path.to_string();
-    }
-    match (start_line, end_line) {
-        (Some(start), Some(end)) => {
-            format!("@{path}#L{start}-L{end}\n```\n{text}\n```\n")
-        }
-        _ => format!("@{path} "),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -913,34 +1499,84 @@ mod tests {
         let remote = completion_for_project("看 @src", "看 @src".len(), Some("remote:host:/repo"));
         assert!(remote.is_none(), "{remote:?}");
         // 斜杠命令不依赖文件系统，远端会话仍可用。
-        assert!(matches!(
-            completion_for_project("/mc", 3, Some("remote:host:/repo")),
-            WelcomeCompletion::Slash { items, .. } if items == vec!["/mcp ".to_owned(), "/compact ".to_owned()]
-        ));
+        let remote_slash = completion_for_project("/mc", 3, Some("remote:host:/repo"));
+        assert!(matches!(remote_slash, WelcomeCompletion::Slash { .. }));
+        assert!(remote_slash
+            .values()
+            .starts_with(&["/mcp ".to_owned(), "/compact ".to_owned()]));
     }
     #[test]
     fn slash_and_mcp_subcommands_complete_at_cursor() {
-        let WelcomeCompletion::Slash { items, .. } = completion_for("/mc", 3) else {
-            panic!()
-        };
-        assert_eq!(items, vec!["/mcp ".to_owned(), "/compact ".to_owned()]);
+        let completion = completion_for("/mc", 3);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        assert!(completion
+            .values()
+            .starts_with(&["/mcp ".to_owned(), "/compact ".to_owned()]));
         assert!(completion_for("/mc ", 4).is_none());
-        let WelcomeCompletion::Slash { items, .. } = completion_for("/mcp re", 7) else {
-            panic!()
-        };
+        let completion = completion_for("/mcp re", 7);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        let values = completion.values();
         for item in [
             "/mcp reauth ",
             "/mcp reload ",
             "/mcp reconnect ",
             "/mcp resources ",
         ] {
-            assert!(items.iter().any(|candidate| candidate == item));
+            assert!(values.iter().any(|candidate| candidate == item), "{values:?}");
         }
         assert!(
             matches!(completion_with_files("hello @sr world", 9, |_| vec!["src/main.rs".into()]),
             WelcomeCompletion::File { items, .. } if items == vec!["src/main.rs"])
         );
     }
+    #[test]
+    fn slash_ranking_prefers_prefix_then_subsequence_and_reports_highlight_ranges() {
+        let commands = builtin_slash_commands();
+        let ranked = rank_slash_commands(&commands, "mdl");
+        assert_eq!(ranked.first().map(|item| item.name.as_str()), Some("model"));
+        let model = &ranked[0];
+        assert_eq!(model.ranges, vec![(0, 5)]);
+        let compact = rank_slash_commands(&commands, "cpt")
+            .into_iter()
+            .find(|item| item.name == "compact")
+            .expect("子序列应命中 compact");
+        assert!(!compact.ranges.is_empty());
+    }
+
+    #[test]
+    fn reported_commands_override_builtin_and_merge_sources() {
+        let reported = vec![
+            omp_core::session_transcript::AvailableCommand {
+                name: "model".into(),
+                description: "omp 上报的模型命令".into(),
+                source: "builtin".into(),
+                ..Default::default()
+            },
+            omp_core::session_transcript::AvailableCommand {
+                name: "deploy".into(),
+                description: "deploy the app".into(),
+                subcommands: vec!["staging".into(), "prod".into()],
+                source: "skill".into(),
+                ..Default::default()
+            },
+        ];
+        let merged = merged_slash_commands(&reported);
+        let model = merged.iter().find(|item| item.name == "model").unwrap();
+        assert_eq!(model.description, "omp 上报的模型命令");
+        let deploy_index = merged.iter().position(|item| item.name == "deploy").unwrap();
+        let init_index = merged.iter().position(|item| item.name == "init").unwrap();
+        assert!(deploy_index > init_index, "skill 命令应排在 builtin 之后");
+        let completion = completion_for_project_with_commands("/dep", 4, None, &reported);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        assert_eq!(
+            completion.values().first().map(String::as_str),
+            Some("/deploy ")
+        );
+        let completion = completion_for_project_with_commands("/deploy p", 9, None, &reported);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        assert_eq!(completion.values(), vec!["/deploy prod ".to_owned()]);
+    }
+
     #[test]
     fn accepting_replaces_only_current_token_and_restores_cursor() {
         let (text, cursor) = accept_completion("hello @sr world", 9, "@src/main.rs ");
@@ -958,11 +1594,12 @@ mod tests {
         assert_eq!(index, 0);
         let mut completion = completion_for("/m", 2);
         let mut index = completion.index();
-        move_selection(&mut index, completion.items().len(), 1);
+        move_selection(&mut index, completion.len(), 1);
         completion.set_index(index);
         assert_eq!(completion.index(), 1, "{completion:?}");
-        assert_eq!(completion.items().len(), 4);
-        assert_eq!(completion.items()[0], "/mcp ");
+        assert_eq!(completion.len(), completion.total());
+        assert!(completion.len() >= 5);
+        assert_eq!(completion.values()[0], "/mcp ");
     }
     fn completion_request_is_current(
         generation: u64,
@@ -993,18 +1630,6 @@ mod tests {
             "F:/project-b",
             "F:/project-b"
         ));
-    }
-
-    #[test]
-    fn thinking_normalizes_to_the_models_supported_levels() {
-        assert_eq!(
-            normalize_thinking("m", "HIGH", &["low".into(), "high".into()]),
-            "high"
-        );
-        assert_eq!(
-            normalize_thinking("m", "xhigh", &["low".into(), "high".into()]),
-            "low"
-        );
     }
 
     #[test]
@@ -1049,21 +1674,22 @@ mod tests {
 
     #[test]
     fn 补全菜单多_token_回填与文件截断计数() {
-        let WelcomeCompletion::Slash { items, total, .. } = completion_for("/mc", 3) else {
-            panic!()
-        };
-        assert_eq!(total, 2);
-        assert_eq!(items, vec!["/mcp ".to_owned(), "/compact ".to_owned()]);
+        let completion = completion_for("/mc", 3);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        assert_eq!(completion.total(), completion.len());
+        assert!(completion.total() >= 3);
+        assert!(completion
+            .values()
+            .starts_with(&["/mcp ".to_owned(), "/compact ".to_owned()]));
         // 多 token：/mcp re 整段替换为完整子命令
         let (text, cursor) = accept_completion("hi /mcp re there", 10, "/mcp reload ");
         assert_eq!(text, "hi /mcp reload  there");
         assert_eq!(cursor, 15);
         // 一级之后敲空格的二级菜单
-        let WelcomeCompletion::Slash { items, total, .. } = completion_for("/mcp ", 5) else {
-            panic!()
-        };
-        assert_eq!(total, MCP_SUBCOMMANDS.len());
-        assert!(items.contains(&"/mcp reload ".to_owned()));
+        let completion = completion_for("/mcp ", 5);
+        assert!(matches!(completion, WelcomeCompletion::Slash { .. }));
+        assert_eq!(completion.total(), MCP_SUBCOMMANDS.len());
+        assert!(completion.values().contains(&"/mcp reload ".to_owned()));
         // `@ ` 也允许出现，回填会覆盖 @ 与查询词
         let WelcomeCompletion::File { items, .. } =
             completion_with_files("look @ src", 10, |query| vec![format!("src/{query}.rs")])
@@ -1100,6 +1726,53 @@ mod tests {
         assert_eq!(goal_budget_percent(500, Some(1000)), Some(50));
         assert_eq!(goal_budget_percent(2000, Some(1000)), Some(100));
         assert_eq!(goal_budget_percent(10, None), None);
+    }
+
+    #[test]
+    fn 模型模糊搜索支持分词与子序列() {
+        assert!(fuzzy_match_text("", &["DeepSeek V4.1 Flash", "magpie/DeepSeek-V4.1-Flash"]));
+        assert!(fuzzy_match_text("dsv4", &["DeepSeek V4.1 Flash", "magpie/DeepSeek-V4.1-Flash"]));
+        assert!(fuzzy_match_text("magpie flash", &["DeepSeek V4.1 Flash", "magpie/DeepSeek-V4.1-Flash"]));
+        assert!(fuzzy_match_text("深度求索", &["深度求索 V4"]));
+        assert!(!fuzzy_match_text("claude", &["DeepSeek V4.1 Flash", "magpie/DeepSeek-V4.1-Flash"]));
+    }
+
+    #[test]
+    fn 模型选择器按供应商与模型声明顺序分组并平铺搜索() {
+        let providers = vec![
+            ModelProviderMeta {
+                id: "zhipu".into(),
+                label: "智谱 GLM".into(),
+                model_ids: vec!["glm-5".into(), "glm-4".into()],
+            },
+            ModelProviderMeta {
+                id: "magpie".into(),
+                label: " ".into(),
+                model_ids: vec!["b".into()],
+            },
+        ];
+        let models = vec![
+            ("GLM 4".to_string(), "zhipu/glm-4".to_string()),
+            ("GLM 5".to_string(), "zhipu/glm-5".to_string()),
+            ("Alpha".to_string(), "aaa/alpha".to_string()),
+            ("B".to_string(), "magpie/b".to_string()),
+        ];
+        let groups = model_picker_groups(&models, &providers);
+        let ids: Vec<_> = groups.iter().map(|group| group.provider_id.as_str()).collect();
+        assert_eq!(ids, ["zhipu", "magpie", "aaa"]);
+        assert_eq!(groups[0].provider_label, "智谱 GLM");
+        assert_eq!(groups[1].provider_label, "magpie");
+        let ordered: Vec<_> = groups[0]
+            .models
+            .iter()
+            .map(|(_, selector)| selector.as_str())
+            .collect();
+        assert_eq!(ordered, ["zhipu/glm-5", "zhipu/glm-4"]);
+        let hits = search_model_picker(&groups, "智谱");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].2, "zhipu/glm-5");
+        assert_eq!(hits[1].2, "zhipu/glm-4");
+        assert!(search_model_picker(&groups, "no-such-model").is_empty());
     }
 
     #[test]

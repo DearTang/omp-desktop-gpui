@@ -53,7 +53,7 @@ pub fn show_and_activate(window: &Window) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            IsIconic, ShowWindow, SW_RESTORE, SW_SHOW,
+            IsIconic, ShowWindowAsync, SW_RESTORE, SW_SHOW,
         };
         if let Some(hwnd) = window_hwnd(window) {
             let command = unsafe {
@@ -63,9 +63,11 @@ pub fn show_and_activate(window: &Window) {
                     SW_SHOW
                 }
             };
-            // SAFETY: hwnd 来自当前窗口；同步显示确保紧随其后的 activate_window 不会落在隐藏窗口上。
+            // SAFETY: hwnd 来自当前窗口。必须异步：show_and_activate 会在输入事件回调里调用，
+            // 同步 ShowWindow 会在持有 App 借用时泵消息，重入派发的前台任务（如悬浮球 tick）会
+            // panic（RefCell already borrowed）。异步消息先于 activate_window 的前台任务入队。
             unsafe {
-                ShowWindow(hwnd as *mut core::ffi::c_void, command);
+                ShowWindowAsync(hwnd as *mut core::ffi::c_void, command);
             }
         }
     }

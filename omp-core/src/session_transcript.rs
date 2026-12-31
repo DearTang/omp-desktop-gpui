@@ -82,6 +82,9 @@ pub struct TranscriptMessage {
     /// get_state 快照 `hasPendingAsyncWork=false` 时清除；实时帧置位的标记不受影响。
     #[serde(default)]
     pub background_job_restored: bool,
+    /// todo 工具的权威阶段快照（omp 19.x：参数只有 `{op, items}`，进度在 `details.phases`）。
+    #[serde(default)]
+    pub todo_phases: Option<Value>,
     /// role=system 系统行的种类键（notice / ready 行写 "notice"；push_system_line 写入 kind）。
     #[serde(default)]
     pub system_kind: Option<String>,
@@ -180,6 +183,23 @@ pub struct NativeQueue {
     pub live_steered: u32,
 }
 
+/// 引擎模型预设快照（`get_state.modelPresets`）：预设名与当前生效预设。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelPresets {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub active: Option<String>,
+}
+
+/// 自动压缩边界（`get_state.compactionBoundaries`）：触发阈值与后台预演位置（百分比 0–100）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CompactionBoundaries {
+    pub threshold_percent: f64,
+    #[serde(default)]
+    pub speculation_percent: Option<f64>,
+}
+
 /// 引擎上报的用量限制状态（`get_state.usageLimit`）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageLimit {
@@ -191,6 +211,94 @@ pub struct UsageLimit {
     pub extra_usage: bool,
     #[serde(default)]
     pub allowance_left_percent: Option<f64>,
+}
+
+/// omp 上报的可用斜杠命令（`available_commands_update` 帧）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AvailableCommand {
+    /// 命令名，不带前导 `/`（如 `model`）。
+    pub name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub description: String,
+    /// 参数提示（`input.hint`），如 `<on|off|status>`。
+    #[serde(default)]
+    pub hint: String,
+    #[serde(default)]
+    pub subcommands: Vec<String>,
+    /// 来源：builtin / skill / extension / custom / mcp_prompt / file。
+    #[serde(default)]
+    pub source: String,
+}
+
+/// 解析命令清单（`available_commands_update.commands` / `get_available_commands.commands`）。
+pub fn parse_available_commands(commands: &Value) -> Vec<AvailableCommand> {
+    let Some(items) = commands.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("command"))
+                .and_then(Value::as_str)?
+                .trim()
+                .trim_start_matches('/');
+            if name.is_empty() {
+                return None;
+            }
+            let strings = |key: &str| -> Vec<String> {
+                item.get(key)
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            // subcommands 真实帧是对象数组（{ name: "info", ... }），也兼容纯字符串
+            let names = |key: &str| -> Vec<String> {
+                item.get(key)
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|entry| {
+                                entry
+                                    .as_str()
+                                    .or_else(|| entry.get("name").and_then(Value::as_str))
+                            })
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            Some(AvailableCommand {
+                name: name.to_owned(),
+                aliases: strings("aliases"),
+                description: item
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                hint: item
+                    .get("input")
+                    .and_then(|input| input.get("hint"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                subcommands: names("subcommands"),
+                source: item
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -246,6 +354,9 @@ pub struct Transcript {
     /// 引擎上报的实时输出速度（tok/s）；缺失即无数据。
     #[serde(default)]
     pub tokens_per_second: Option<f64>,
+    /// 当前流式助手消息的实时输出 token（来自 partial.usage.output）。
+    #[serde(default, skip)]
+    pub live_output_tokens: Option<i64>,
     /// 引擎上报的用量限制状态；缺失即无限制。
     #[serde(default)]
     pub usage_limit: Option<UsageLimit>,
@@ -293,9 +404,24 @@ pub struct Transcript {
     pub model: Option<String>,
     #[serde(default)]
     pub thinking_level: Option<String>,
+    /// 会话上报的可用思考档位（`get_state.thinkingLevels`）；空表示尚未知。
+    #[serde(default)]
+    pub thinking_levels: Vec<String>,
+    /// 引擎模型预设（`get_state.modelPresets`）；None = 老版本未上报或显式清空。
+    #[serde(default)]
+    pub model_presets: Option<ModelPresets>,
+    /// 引擎计划模式开关（`get_state.planModeEnabled`）。
+    #[serde(default)]
+    pub plan_mode_enabled: bool,
+    /// 自动压缩边界（`get_state.compactionBoundaries`）；None = 未开启或窗口未知。
+    #[serde(default)]
+    pub compaction_boundaries: Option<CompactionBoundaries>,
     /// 历史整体替换 / 前插的计数，供界面判断行模型是否必须重建。
     #[serde(default, skip)]
     pub structure_epoch: u64,
+    /// 本会话可用的斜杠命令（`available_commands_update` 帧）。
+    #[serde(default)]
+    pub available_commands: Vec<AvailableCommand>,
 }
 
 impl Transcript {
@@ -335,16 +461,20 @@ impl Transcript {
             }
             "agent_end" => {
                 self.busy = false;
+                // 对齐 Tauri：任何 agent_end 都算本轮已回应。后台异步作业续跑会再发
+                // agent_start，留着 awaiting_response 会让会话一直判忙、待发队列不出队。
                 self.awaiting_response = false;
                 self.clear_streaming();
                 if let Some(reason) = string_field(frame, &["stopReason", "stop_reason"]) {
                     self.last_stop_reason = Some(reason.into());
                 }
-                if frame.get("awaitingAsyncWork").and_then(Value::as_bool) == Some(true)
-                    || frame.get("isTerminal").and_then(Value::as_bool) == Some(false)
-                {
-                    self.awaiting_response = true;
-                } else {
+                let awaiting_async_field = frame.get("awaitingAsyncWork").and_then(Value::as_bool);
+                if let Some(pending) = awaiting_async_field {
+                    self.set_pending_async_work(pending);
+                }
+                let awaiting_async = awaiting_async_field == Some(true)
+                    || frame.get("isTerminal").and_then(Value::as_bool) == Some(false);
+                if !awaiting_async {
                     self.advisor_catchup = false;
                 }
             }
@@ -352,6 +482,9 @@ impl Transcript {
                 self.busy = false;
                 self.awaiting_response = false;
                 self.clear_streaming();
+                if let Some(pending) = frame.get("hasPendingAsyncWork").and_then(Value::as_bool) {
+                    self.set_pending_async_work(pending);
+                }
                 if frame.get("isRunning").and_then(Value::as_bool) == Some(true) {
                     self.busy = true;
                 } else {
@@ -365,6 +498,10 @@ impl Transcript {
                 }
             }
             "prompt_result" => {
+                // sessionSettled=false：agent 已让出但后台任务还会唤醒后续回合（与 hasPendingAsyncWork 相反）。
+                if let Some(settled) = frame.get("sessionSettled").and_then(Value::as_bool) {
+                    self.set_pending_async_work(!settled);
+                }
                 let ok = frame.get("success").and_then(Value::as_bool) != Some(false)
                     && frame.get("ok").and_then(Value::as_bool) != Some(false);
                 if !ok {
@@ -473,6 +610,11 @@ impl Transcript {
                     self.last_failure_at = Some(timestamp(frame).unwrap_or_default());
                 }
             }
+            "available_commands_update" => {
+                if let Some(commands) = frame.get("commands") {
+                    self.available_commands = parse_available_commands(commands);
+                }
+            }
             "session_info_update" | "model_changed" | "thinking_level_changed" => {
                 if kind == "session_info_update" {
                     if let Some(id) = string_field(frame, &["sessionId", "session_id", "id"]) {
@@ -550,6 +692,15 @@ impl Transcript {
                 }
             }
             "custom_message" => {
+                if string_field(frame, &["customType", "custom_type"]) == Some("skill-prompt") {
+                    let Some(text) = skill_prompt_text(frame) else {
+                        // 自动加载 / 非用户请求的技能注入：不进转录。
+                        return false;
+                    };
+                    let id = string_field(frame, &["id"]).map(str::to_owned);
+                    self.push_skill_prompt_user(text, id, timestamp(frame).unwrap_or_else(now_ms));
+                    return true;
+                }
                 if frame.get("display").and_then(Value::as_bool) == Some(false) {
                     return false;
                 }
@@ -665,6 +816,14 @@ impl Transcript {
             return;
         }
         tool.background_job_restored = true;
+    }
+
+    /// 引擎权威在途状态（get_state 快照或实时帧携带）：false 时清掉陈旧的历史恢复标记。
+    fn set_pending_async_work(&mut self, pending: bool) {
+        self.has_pending_async_work = Some(pending);
+        if !pending && self.clear_restored_background_jobs() {
+            self.background_jobs = self.count_background_jobs();
+        }
     }
 
     /// 快照确认已无在途工作：清掉历史恢复的后台任务标记（实时帧置位的仍由终态 update 帧清）。
@@ -834,10 +993,7 @@ impl Transcript {
             .or_else(|| value.get("has_pending_async_work"))
             .and_then(Value::as_bool)
         {
-            self.has_pending_async_work = Some(pending);
-            if !pending && self.clear_restored_background_jobs() {
-                self.background_jobs = self.count_background_jobs();
-            }
+            self.set_pending_async_work(pending);
         }
         let model = value.get("model").and_then(|model| {
             model
@@ -874,6 +1030,64 @@ impl Transcript {
         {
             self.thinking_level = Some(level.to_owned());
         }
+        if let Some(levels) = value
+            .get("thinkingLevels")
+            .or_else(|| value.get("thinking_levels"))
+            .and_then(Value::as_array)
+        {
+            self.thinking_levels = levels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        // 键缺失保持旧值（老版本不带这些字段）；显式 null 清空。
+        if let Some(presets) = value
+            .get("modelPresets")
+            .or_else(|| value.get("model_presets"))
+        {
+            match presets {
+                Value::Object(_) => {
+                    self.model_presets = Some(ModelPresets {
+                        names: strings_of(presets.get("names")),
+                        active: presets
+                            .get("active")
+                            .and_then(Value::as_str)
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned),
+                    });
+                }
+                Value::Null => self.model_presets = None,
+                _ => {}
+            }
+        }
+        if let Some(enabled) = value
+            .get("planModeEnabled")
+            .or_else(|| value.get("plan_mode_enabled"))
+            .and_then(Value::as_bool)
+        {
+            self.plan_mode_enabled = enabled;
+        }
+        if let Some(boundaries) = value
+            .get("compactionBoundaries")
+            .or_else(|| value.get("compaction_boundaries"))
+        {
+            self.compaction_boundaries = if boundaries.is_null() {
+                None
+            } else {
+                boundaries
+                    .get("thresholdPercent")
+                    .or_else(|| boundaries.get("threshold_percent"))
+                    .and_then(Value::as_f64)
+                    .map(|threshold_percent| CompactionBoundaries {
+                        threshold_percent,
+                        speculation_percent: boundaries
+                            .get("speculationPercent")
+                            .or_else(|| boundaries.get("speculation_percent"))
+                            .and_then(Value::as_f64),
+                    })
+            };
+        }
     }
 
     pub fn restore_messages(&mut self, messages: &[Value]) {
@@ -889,27 +1103,11 @@ impl Transcript {
         self.structure_epoch = self.structure_epoch.wrapping_add(1);
     }
 
-    /// 历史分页返回更旧一页时前插；同 id 的新消息保留，避免覆盖已有流式内容。
-    pub fn prepend_messages(&mut self, messages: &[Value]) {
-        let mut older = Transcript::default();
-        let mut index = 0;
+    /// 历史分页按从旧到新返回：后续页追加到尾部，跨页工具结果可直接挂回上一页的工具卡。
+    pub fn append_messages(&mut self, messages: &[Value]) {
+        let mut index = self.messages.len();
         for raw in messages {
-            older.restore_batch(raw, &mut index);
-        }
-        older.messages.retain(|old| {
-            !self
-                .messages
-                .iter()
-                .any(|new| new.id == old.id && new.role == old.role)
-        });
-        older.messages.extend(self.messages.drain(..));
-        self.messages = older.messages;
-        for snapshot in older.file_changes {
-            upsert_file_change(
-                &mut self.file_changes,
-                &mut self.file_changes_revision,
-                snapshot,
-            );
+            self.restore_batch(raw, &mut index);
         }
         self.background_jobs = self.count_background_jobs();
         self.revision = self.revision.wrapping_add(1);
@@ -957,12 +1155,32 @@ impl Transcript {
             .get("message")
             .filter(|v| v.get("role").is_some())
             .unwrap_or(raw);
+        // skill-prompt 的 content 是整份 SKILL.md，不是系统提示；还原成用户提问或隐藏。
+        let skill_custom = string_field(message, &["customType", "custom_type"])
+            .or_else(|| string_field(raw, &["customType", "custom_type"]))
+            == Some("skill-prompt");
+        if skill_custom {
+            if let Some(text) = skill_prompt_text(message).or_else(|| skill_prompt_text(raw)) {
+                let created_at = timestamp(message)
+                    .or_else(|| timestamp(raw))
+                    .unwrap_or(*index as i64);
+                let id = message_id(message).or_else(|| message_id(raw));
+                self.push_skill_prompt_user(text, id, created_at);
+            }
+            *index += 1;
+            return;
+        }
         let raw_role = message
             .get("role")
             .and_then(Value::as_str)
             .unwrap_or("system");
         // custom 条目的 display:false 是 omp 的可见性约定：只进模型上下文，不进转录。
-        if raw_role == "custom" && message.get("display").and_then(Value::as_bool) == Some(false) {
+        // 磁盘 custom_message 没有 role，必须同时识别 entry 形态，否则历史恢复会把内部注入重新显示出来。
+        let display = message
+            .get("display")
+            .or_else(|| raw.get("display"))
+            .and_then(Value::as_bool);
+        if display == Some(false) && (raw_role == "custom" || kind == "custom_message") {
             *index += 1;
             return;
         }
@@ -1046,6 +1264,11 @@ impl Transcript {
         let id = tool.map(str::to_owned).unwrap_or_else(|| {
             message_id(message).unwrap_or_else(|| format!("history-{role}-{created_at}-{}", fnv(&text)))
         });
+        // 分页重叠时同一消息可能再带回一次：按 id 去重（无 id 的合成 id 含 role/时间/正文指纹）。
+        if self.messages.iter().any(|existing| existing.id == id) {
+            *index += 1;
+            return;
+        }
         self.messages.push(TranscriptMessage {
             id,
             role: role.into(),
@@ -1084,6 +1307,7 @@ impl Transcript {
             file_output: None,
             background_job: false,
             background_job_restored: false,
+            todo_phases: None,
             system_kind: None,
         });
         if role == "assistant" {
@@ -1153,6 +1377,19 @@ impl Transcript {
             role,
             "custom" | "compactionSummary" | "branchSummary" | "hookMessage"
         ) {
+            if role == "custom"
+                && string_field(message, &["customType", "custom_type"]) == Some("skill-prompt")
+            {
+                if kind == "message_end" {
+                    if let Some(text) = skill_prompt_text(message) {
+                        let id = message_id(message).or_else(|| {
+                            string_field(frame, &["messageId", "message_id"]).map(str::to_owned)
+                        });
+                        self.push_skill_prompt_user(text, id, created_at.unwrap_or_else(now_ms));
+                    }
+                }
+                return true;
+            }
             if kind != "message_end" {
                 return true;
             }
@@ -1187,9 +1424,17 @@ impl Transcript {
         if role == "user" {
             let text = content_text(message.get("content"));
             let images = content_images(message.get("content").unwrap_or(&Value::Null));
-            if self.messages.last().is_some_and(|last| {
-                last.role == "user" && last.text == text && last.images == images
+            if let Some(last) = self.messages.last_mut().filter(|last| {
+                last.role == "user"
+                    && last.text == text
+                    && (last.images == images || same_image_rewrite(&last.images, &images))
             }) {
+                // 同一次发送的 start(data: base64) → end(blob:sha256) 帧：文本相同，
+                // 只把图片引用原位刷新，不能追加成两条用户消息。
+                last.images = images;
+                if let Some(at) = created_at {
+                    last.created_at = at;
+                }
                 return true;
             }
             if let Some(index) = target {
@@ -1229,6 +1474,7 @@ impl Transcript {
                     file_output: None,
                     background_job: false,
                     background_job_restored: false,
+                    todo_phases: None,
                     system_kind: None,
                 });
             }
@@ -1264,6 +1510,18 @@ impl Transcript {
         }
         let index = target.expect("助手消息已创建");
         let has_content = message.get("content").is_some();
+        if kind == "message_start" && role == "assistant" {
+            self.live_output_tokens = None;
+            self.tokens_per_second = None;
+        }
+        if let Some(partial) = frame
+            .pointer("/assistantMessageEvent/partial")
+            .or_else(|| frame.pointer("/partial"))
+        {
+            if let Some(output) = usage_output_tokens(partial) {
+                self.live_output_tokens = Some(output.max(0));
+            }
+        }
         if has_content {
             // full 协议：content 是累积全文，必须覆盖，不能再次追加。
             self.messages[index].text = content_text(message.get("content"));
@@ -1342,8 +1600,22 @@ impl Transcript {
         let ended = kind == "message_end";
         self.messages[index].streaming = !ended;
         if ended {
-            self.messages[index].completed_at =
-                timestamp(message).or_else(|| timestamp(frame)).or_else(|| Some(now_ms()));
+            // 完成时刻取 omp 在 message_end 打的完成时间戳；缺失才退回本机到达时刻。
+            // 用 timestamp（请求开始时刻）会让 duration_ms 恒为 0。
+            self.messages[index].completed_at = completed_timestamp(message)
+                .or_else(|| completed_timestamp(frame))
+                .or_else(|| Some(now_ms()));
+            if role == "assistant" {
+                if self.messages[index].duration_ms.is_none() {
+                    let created = self.messages[index].created_at;
+                    let completed = self.messages[index].completed_at.unwrap_or(created);
+                    if created > 0 && completed >= created {
+                        self.messages[index].duration_ms = Some(completed - created);
+                    }
+                }
+                self.live_output_tokens = None;
+                self.tokens_per_second = None;
+            }
             let aborted = matches!(
                 self.messages[index].stop_reason.as_deref(),
                 Some("aborted" | "interrupted" | "cancelled" | "error" | "failed")
@@ -1415,8 +1687,22 @@ impl Transcript {
             clamp_tool_text_into(tool);
             // 后台任务结束走同一 toolCallId 的 update 帧（partialResult.details.async 终态）→ 撤标记；
             // 终态不在这里改：结束帧之后迟到的 update 不能把工具翻回 running。
+            // 耗时补到真实交付时刻：结束帧里的 duration 只到转后台那一刻。
             let partial = frame.get("partialResult");
+            let was_background = tool.background_job;
             apply_background_job_state(tool, partial.and_then(|partial| partial.get("details")));
+            if was_background && !tool.background_job {
+                let end = timestamp(frame).unwrap_or(now);
+                // started_at 是客户端时钟（now_ms），帧 timestamp 来自子进程；时钟偏差时退回帧时间锚点。
+                let start = tool
+                    .started_at
+                    .filter(|start| *start > 0 && *start <= end)
+                    .unwrap_or(tool.created_at);
+                if start > 0 && end >= start {
+                    tool.completed_at = Some(end);
+                    tool.duration_ms = Some(end - start);
+                }
+            }
         } else {
             let payload = ["output", "result"]
                 .iter()
@@ -1454,6 +1740,7 @@ impl Transcript {
             tool.browser_details = parse_browser_details(tool.tool_name.as_deref(), details, &sources);
             tool.file_output = frame.get("fileOutput").and_then(parse_file_output);
             apply_background_job_state(tool, details);
+            tool.todo_phases = todo_phases_of(details);
             tool.completed_at = timestamp(frame).or_else(|| Some(now));
             tool.streaming = false;
             tool.ended_at = Some(now);
@@ -1595,6 +1882,7 @@ impl Transcript {
         tool.file_output = message.get("fileOutput").and_then(parse_file_output);
         // toolResult 消息帧也带 details：工具执行可能没等到 tool_execution_end 就先来了结果。
         apply_background_job_state(tool, details);
+        tool.todo_phases = todo_phases_of(details);
         if tool.duration_ms.is_none() {
             if let (Some(end), start) = (tool.completed_at, tool.created_at) {
                 if start > 0 && end >= start {
@@ -1704,14 +1992,87 @@ impl Transcript {
             file_output: None,
             background_job: false,
             background_job_restored: false,
+            todo_phases: None,
             system_kind: None,
         });
+        index
+    }
+
+    /// `/skill:<名> <参数>` 在 omp 里是 custom 消息，正文是整份 SKILL.md；
+    /// 用户提问在 `details.prompt/args`，这里还原成普通用户消息。
+    fn push_skill_prompt_user(
+        &mut self,
+        text: String,
+        id: Option<String>,
+        created_at: i64,
+    ) -> usize {
+        if let Some(id) = id.as_deref() {
+            if let Some(index) = self.messages.iter().rposition(|message| message.id == id) {
+                self.messages[index].text = text;
+                return index;
+            }
+        } else if self
+            .messages
+            .last()
+            .is_some_and(|last| last.role == "user" && last.text == text)
+        {
+            return self.messages.len() - 1;
+        }
+        let index = self.push_message("user", text, id, created_at);
+        self.awaiting_response = false;
         index
     }
 }
 
 fn string_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value.get(*key)?.as_str())
+}
+
+/// omp 把用户 `/skill:<名> <参数>` 记成 `customType:"skill-prompt"` 的 custom 消息：
+/// 正文是整份 SKILL.md + `User: <参数>`，真正的提问在 `details.prompt/args`。
+/// 与 Tauri `skillPromptText` 同规则：prompt → `/skill:名 参数` → `/skill:名`；
+/// 自动加载的技能（display:false 且无 attribution）返回 None。
+pub fn skill_prompt_text(raw: &Value) -> Option<String> {
+    if string_field(raw, &["customType", "custom_type"]) != Some("skill-prompt") {
+        return None;
+    }
+    let details = raw.get("details")?;
+    let name = details
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = details
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let prompt = details
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let text = if !prompt.is_empty() {
+        prompt.to_owned()
+    } else if !args.is_empty() {
+        format!("/skill:{name} {args}")
+    } else {
+        format!("/skill:{name}")
+    };
+    if raw.get("attribution").and_then(Value::as_str) == Some("user") {
+        return Some(text);
+    }
+    let display = raw.get("display").and_then(Value::as_bool);
+    if raw.get("attribution").and_then(Value::as_str).is_none()
+        && display != Some(false)
+        && (!args.is_empty() || !prompt.is_empty())
+    {
+        return Some(text);
+    }
+    None
 }
 
 /// 把工具文本收进 [`TOOL_RESULT_LIMIT`]：未超限返回 `None`；超限返回
@@ -1798,6 +2159,14 @@ fn apply_background_job_state(tool: &mut TranscriptMessage, details: Option<&Val
         }
         _ => {}
     }
+}
+
+/// `details.phases`（todo 工具的阶段快照）原样取出；不是数组就当没有。
+fn todo_phases_of(details: Option<&Value>) -> Option<Value> {
+    details
+        .and_then(|details| details.get("phases"))
+        .filter(|phases| phases.is_array())
+        .cloned()
 }
 
 /// `tool_execution_end.result.details` → 裁剪说明（对齐 Tauri `parseToolTruncation`）。
@@ -2106,6 +2475,23 @@ fn timestamp(value: &Value) -> Option<i64> {
     None
 }
 
+/// 消息完成时刻：`completedAt` / `completed_at`（ISO 字符串或毫秒数）。
+fn completed_timestamp(value: &Value) -> Option<i64> {
+    let value = value
+        .get("completedAt")
+        .or_else(|| value.get("completed_at"))?;
+    if let Some(number) = value.as_i64() {
+        return Some(number);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(number) = text.parse::<i64>() {
+            return Some(number);
+        }
+        return iso_timestamp_ms(text);
+    }
+    None
+}
+
 // omp 的 timestamp 是 ISO-8601 UTC；这里仅做无额外依赖的毫秒换算。
 fn iso_timestamp_ms(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
@@ -2188,6 +2574,16 @@ fn content_images(content: &Value) -> Vec<String> {
     images
 }
 
+/// 同一次发送的用户消息可能从 base64 图片帧刷新成 blob:sha256 引用帧（只允许这一个方向：
+/// 反向会把下一条同文本带图新消息误判成上一条的刷新，导致新消息被吞掉）。
+fn same_image_rewrite(before: &[String], after: &[String]) -> bool {
+    !before.is_empty()
+        && before.len() == after.len()
+        && before.iter().zip(after).all(|(old, new)| {
+            old == new || (old.starts_with("data:") && new.starts_with("blob:"))
+        })
+}
+
 fn collect_images(content: &Value, images: &mut Vec<String>) {
     match content {
         Value::Array(parts) => {
@@ -2209,6 +2605,7 @@ fn collect_images(content: &Value, images: &mut Vec<String>) {
                             let media = source
                                 .get("media_type")
                                 .or_else(|| source.get("mediaType"))
+                                .or_else(|| source.get("mimeType"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("image/png");
                             images.push(format!("data:{media};base64,{data}"));
@@ -2216,15 +2613,21 @@ fn collect_images(content: &Value, images: &mut Vec<String>) {
                     } else if let Some(url) = object
                         .get("url")
                         .or_else(|| object.get("data"))
+                        .or_else(|| object.get("src"))
                         .and_then(Value::as_str)
                     {
-                        if url.starts_with("data:") || url.starts_with("http") {
+                        if url.starts_with("data:") || url.starts_with("http") || url.starts_with("blob:") {
                             images.push(url.to_owned());
-                        } else if let Some(mime) = object
-                            .get("media_type")
-                            .or_else(|| object.get("mediaType"))
-                            .and_then(Value::as_str)
-                        {
+                        } else {
+                            // omp 会话文件里图片是 `{type:"image", mimeType, data}`：
+                            // data 可能是纯 base64，mimeType 缺省按 image/png。
+                            let mime = object
+                                .get("mimeType")
+                                .or_else(|| object.get("media_type"))
+                                .or_else(|| object.get("mediaType"))
+                                .or_else(|| object.get("mime"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png");
                             images.push(format!("data:{mime};base64,{url}"));
                         }
                     }
@@ -2288,31 +2691,37 @@ fn usage_object(value: &Value) -> &Value {
 
 fn usage_tokens(value: &Value) -> Option<i64> {
     let usage = usage_object(value);
-    if let Some(total) = usage
-        .get("totalTokens")
-        .or_else(|| usage.get("total_tokens"))
-        .or_else(|| usage.get("total"))
-        .and_then(Value::as_i64)
-    {
-        return Some(total);
-    }
     let number = |keys: &[&str]| {
         keys.iter()
             .find_map(|key| usage.get(*key).and_then(Value::as_i64))
     };
-    let input = number(&["input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens"]);
+    let input = number(&["input", "inputTokens", "input_tokens", "promptTokens", "prompt_tokens"])
+        .unwrap_or(0)
+        .max(0);
     let output = number(&[
         "output",
         "outputTokens",
         "output_tokens",
         "completionTokens",
         "completion_tokens",
-    ]);
-    match (input, output) {
-        (Some(input), Some(output)) => Some(input + output),
-        (Some(input), None) => Some(input),
-        (None, Some(output)) => Some(output),
-        (None, None) => number(&["tokens"]),
+    ])
+    .unwrap_or(0)
+    .max(0);
+    let cache_read = number(&["cacheRead", "cache_read", "cacheReadTokens", "cache_read_tokens"])
+        .unwrap_or(0)
+        .max(0);
+    let cache_write = number(&["cacheWrite", "cache_write", "cacheWriteTokens", "cache_write_tokens"])
+        .unwrap_or(0)
+        .max(0);
+    let summed = input
+        .saturating_add(output)
+        .saturating_add(cache_read)
+        .saturating_add(cache_write);
+    let reported = number(&["totalTokens", "total_tokens", "total"]);
+    match reported {
+        Some(total) if total > 0 || summed > 0 => Some(total.max(summed)),
+        _ if summed > 0 => Some(summed),
+        _ => number(&["tokens"]),
     }
 }
 
@@ -2424,6 +2833,33 @@ mod tests {
     }
 
     #[test]
+    fn available_commands_update_replaces_session_commands() {
+        let mut transcript = Transcript::default();
+        assert!(transcript.apply_frame(&json!({
+            "type":"available_commands_update",
+            "commands":[
+                {"name":"/model","aliases":["mdl"],"description":"切换模型","input":{"hint":"<name>"},"source":"builtin"},
+                {"command":"deploy","description":"deploy app","subcommands":["prod","staging"],"source":"skill"},
+                {"name":""}
+            ]
+        })));
+        assert_eq!(transcript.available_commands.len(), 2);
+        let model = &transcript.available_commands[0];
+        assert_eq!(model.name, "model");
+        assert_eq!(model.aliases, vec!["mdl"]);
+        assert_eq!(model.hint, "<name>");
+        assert_eq!(model.source, "builtin");
+        let deploy = &transcript.available_commands[1];
+        assert_eq!(deploy.name, "deploy");
+        assert_eq!(deploy.subcommands, vec!["prod", "staging"]);
+        assert!(transcript.apply_frame(&json!({
+            "type":"available_commands_update",
+            "commands":[]
+        })));
+        assert!(transcript.available_commands.is_empty());
+    }
+
+    #[test]
     fn new_assistant_turn_appends_after_finished_turn() {
         let mut transcript = Transcript::default();
         transcript.apply_frame(&json!({
@@ -2461,6 +2897,105 @@ mod tests {
     }
 
     #[test]
+    fn history_skill_prompt_restores_as_user_question() {
+        let mut transcript = Transcript::default();
+        transcript.restore_messages(&[json!({
+            "type":"custom_message",
+            "id":"c1",
+            "customType":"skill-prompt",
+            "display":true,
+            "attribution":"user",
+            "timestamp":"2026-12-30T01:14:34.000Z",
+            "content":"[IMPORTANT: User invoked the \"review\" skill; follow its instructions. Full skill below.]\n# 整份技能正文\nUser: 帮我发布",
+            "details":{"name":"review","prompt":"帮我发布","args":"帮我发布"}
+        })]);
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].role, "user");
+        assert_eq!(transcript.messages[0].text, "帮我发布");
+        assert_eq!(transcript.messages[0].id, "c1");
+    }
+
+    #[test]
+    fn history_auto_loaded_skill_prompt_stays_hidden() {
+        let mut transcript = Transcript::default();
+        transcript.restore_messages(&[json!({
+            "type":"custom_message",
+            "id":"c2",
+            "customType":"skill-prompt",
+            "display":false,
+            "content":"[IMPORTANT: User invoked the \"auto\" skill; follow its instructions. Full skill below.]\n# 整份技能正文\nUser: ",
+            "details":{"name":"auto"}
+        })]);
+        assert!(transcript.messages.is_empty());
+    }
+
+    #[test]
+    fn history_display_false_custom_message_stays_hidden() {
+        let mut transcript = Transcript::default();
+        transcript.restore_messages(&[json!({
+            "type":"custom_message",
+            "id":"hidden-memory",
+            "customType":"mem0-recall",
+            "display":false,
+            "content":"internal memory injection"
+        })]);
+        assert!(transcript.messages.is_empty());
+    }
+
+    #[test]
+    fn live_skill_prompt_becomes_user_message_only_on_end() {
+        let mut transcript = Transcript::default();
+        let message = json!({
+            "id":"s1",
+            "role":"custom",
+            "customType":"skill-prompt",
+            "display":true,
+            "attribution":"user",
+            "content":"[IMPORTANT: User invoked the \"review\" skill; follow its instructions. Full skill below.]\n# 整份技能正文\nUser: 检查",
+            "details":{"name":"review","prompt":"/skill:review 检查","args":"检查"}
+        });
+        assert!(transcript.apply_frame(&json!({"type":"message_start","message":message})));
+        assert!(transcript.messages.is_empty());
+        assert!(transcript.apply_frame(&json!({"type":"message_update","message":message})));
+        assert!(transcript.messages.is_empty());
+        assert!(transcript.apply_frame(&json!({"type":"message_end","message":message})));
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].role, "user");
+        assert_eq!(transcript.messages[0].text, "/skill:review 检查");
+    }
+
+    #[test]
+    fn custom_message_skill_prompt_frame_renders_as_user_question() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"custom_message",
+            "id":"x1",
+            "customType":"skill-prompt",
+            "attribution":"user",
+            "content":"[IMPORTANT: User invoked the \"deploy\" skill; follow its instructions. Full skill below.]\n# 整份技能正文\nUser: q",
+            "details":{"name":"deploy","args":"生产"}
+        }));
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].role, "user");
+        assert_eq!(transcript.messages[0].text, "/skill:deploy 生产");
+    }
+
+    #[test]
+    fn skill_prompt_text_falls_back_to_name_and_args() {
+        let args_only = json!({"customType":"skill-prompt","attribution":"user","details":{"name":"deploy","args":" 生产 "}});
+        assert_eq!(
+            skill_prompt_text(&args_only).as_deref(),
+            Some("/skill:deploy 生产")
+        );
+        let bare = json!({"customType":"skill-prompt","attribution":"user","details":{"name":"deploy"}});
+        assert_eq!(skill_prompt_text(&bare).as_deref(), Some("/skill:deploy"));
+        let autoload = json!({"customType":"skill-prompt","display":false,"details":{"name":"deploy","args":"x"}});
+        assert_eq!(skill_prompt_text(&autoload), None);
+        let other = json!({"customType":"mem0-recall","details":{"name":"deploy"}});
+        assert_eq!(skill_prompt_text(&other), None);
+    }
+
+    #[test]
     fn full_content_replaces_instead_of_appending() {
         let mut transcript = Transcript::default();
         transcript.apply_frame(&assistant("hello"));
@@ -2480,6 +3015,63 @@ mod tests {
         ]}}));
         assert_eq!(transcript.messages[0].text, "answer[图片]");
         assert_eq!(transcript.messages[0].thinking, "consider");
+    }
+
+    #[test]
+    fn images_keep_blob_refs_and_mime_type() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":[
+                {"type":"text","text":"看图"},
+                {"type":"image","mimeType":"image/png","data":"blob:sha256:abc123"},
+                {"type":"image","mimeType":"image/jpeg","data":"AQID"}
+            ]}
+        }));
+        assert_eq!(transcript.messages[0].text, "看图[图片][图片]");
+        assert_eq!(
+            transcript.messages[0].images,
+            vec!["blob:sha256:abc123", "data:image/jpeg;base64,AQID"]
+        );
+    }
+
+    #[test]
+    fn user_image_blob_rewrite_reuses_streaming_row() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"message_start",
+            "message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"AQID"}]}
+        }));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":[{"type":"image","mimeType":"image/png","data":"blob:sha256:abc"}]}
+        }));
+        assert_eq!(transcript.messages.len(), 1);
+        assert_eq!(transcript.messages[0].images, vec!["blob:sha256:abc"]);
+    }
+
+    #[test]
+    fn repeated_same_text_image_messages_are_not_merged() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"message_start",
+            "message":{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image","mimeType":"image/png","data":"AQID"}]}
+        }));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image","mimeType":"image/png","data":"blob:sha256:aaa"}]}
+        }));
+        transcript.apply_frame(&json!({
+            "type":"message_start",
+            "message":{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image","mimeType":"image/png","data":"BAUG"}]}
+        }));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image","mimeType":"image/png","data":"blob:sha256:bbb"}]}
+        }));
+        assert_eq!(transcript.messages.len(), 2);
+        assert_eq!(transcript.messages[0].images, vec!["blob:sha256:aaa"]);
+        assert_eq!(transcript.messages[1].images, vec!["blob:sha256:bbb"]);
     }
 
     #[test]
@@ -2554,6 +3146,23 @@ mod tests {
     }
 
     #[test]
+    fn yielded_agent_end_clears_awaiting_response() {
+        let mut transcript = Transcript::default();
+        for frame in [
+            json!({"type":"agent_end","isTerminal":false}),
+            json!({"type":"agent_end","awaitingAsyncWork":true}),
+        ] {
+            transcript.apply_frame(&json!({"type":"agent_start"}));
+            assert!(transcript.busy && transcript.awaiting_response);
+            transcript.apply_frame(&frame);
+            assert!(
+                !transcript.busy && !transcript.awaiting_response,
+                "yielded 帧不能把会话留在等待回应状态: {frame}"
+            );
+        }
+    }
+
+    #[test]
     fn failed_response_and_session_info_are_retained() {
         let mut transcript = Transcript::default();
         assert!(transcript.apply_frame(
@@ -2566,12 +3175,18 @@ mod tests {
     }
 
     #[test]
-    fn older_history_pages_prepend_without_losing_new_messages() {
+    fn newer_history_pages_append_in_order_and_attach_cross_page_tools() {
         let mut transcript = Transcript::default();
-        transcript.restore_messages(&[json!({"role":"user","id":"new","content":"new"})]);
-        transcript.prepend_messages(&[
-            json!({"role":"user","id":"old-2","content":"older"}),
-            json!({"role":"assistant","id":"same","content":"old"}),
+        transcript.restore_messages(&[
+            json!({"role":"user","id":"q1","content":"问题"}),
+            json!({"role":"assistant","id":"a1","content":[
+                {"type":"text","text":"开始"},
+                {"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"ls"}}
+            ]}),
+        ]);
+        transcript.append_messages(&[
+            json!({"role":"toolResult","toolCallId":"call-1","content":"ok","timestamp":2}),
+            json!({"role":"assistant","id":"a2","content":"结果"}),
         ]);
         assert_eq!(
             transcript
@@ -2579,10 +3194,11 @@ mod tests {
                 .iter()
                 .map(|message| message.id.as_str())
                 .collect::<Vec<_>>(),
-            ["old-2", "same", "new"]
+            ["q1", "a1", "call-1", "a2"]
         );
-        assert_eq!(transcript.messages[1].text, "old");
-        assert_eq!(transcript.messages[2].text, "new");
+        assert_eq!(transcript.messages[2].tool_status.as_deref(), Some("success"));
+        assert_eq!(transcript.messages[2].text, "ok");
+        assert_eq!(transcript.messages[3].text, "结果");
     }
 
     #[test]
@@ -2784,6 +3400,39 @@ mod tests {
         assert!(transcript.usage_limit.is_none());
         transcript.apply_state_snapshot(&json!({"usageLimit": null}));
         assert!(transcript.usage_limit.is_none());
+    }
+
+    #[test]
+    fn state_snapshot_parses_model_presets_plan_mode_and_compaction_boundaries() {
+        let mut transcript = Transcript::default();
+        transcript.apply_state_snapshot(&json!({
+            "modelPresets": {"names": ["快速", "深度"], "active": "快速"},
+            "planModeEnabled": true,
+            "compactionBoundaries": {"thresholdPercent": 80.5, "speculationPercent": 65.0}
+        }));
+        let presets = transcript.model_presets.clone().expect("预设应被解析");
+        assert_eq!(presets.names, vec!["快速".to_string(), "深度".to_string()]);
+        assert_eq!(presets.active.as_deref(), Some("快速"));
+        assert!(transcript.plan_mode_enabled);
+        let boundaries = transcript.compaction_boundaries.expect("压缩边界应被解析");
+        assert_eq!(boundaries.threshold_percent, 80.5);
+        assert_eq!(boundaries.speculation_percent, Some(65.0));
+
+        // 键缺失保持旧值；显式 null 清空边界/预设；active=null 表示未启用预设。
+        transcript.apply_state_snapshot(&json!({"tokensPerSecond": 12.0}));
+        assert!(transcript.model_presets.is_some());
+        assert!(transcript.plan_mode_enabled);
+        assert!(transcript.compaction_boundaries.is_some());
+        transcript.apply_state_snapshot(&json!({
+            "modelPresets": {"names": ["深度"], "active": null},
+            "planModeEnabled": false,
+            "compactionBoundaries": null
+        }));
+        let presets = transcript.model_presets.expect("预设快照仍在");
+        assert_eq!(presets.names, vec!["深度".to_string()]);
+        assert_eq!(presets.active, None);
+        assert!(!transcript.plan_mode_enabled);
+        assert!(transcript.compaction_boundaries.is_none());
     }
 
     #[test]
@@ -3247,6 +3896,57 @@ mod tests {
     }
 
     #[test]
+    fn background_job终态update补记真实耗时() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_start","toolCallId":"c1","toolName":"bash","timestamp":1_000
+        }));
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_end","toolCallId":"c1","success":true,"timestamp":61_000,
+            "result":{"content":"bg","details":{"async":{"state":"running","jobId":"j1"}}}
+        }));
+        assert_eq!(transcript.messages[0].duration_ms, Some(60_000));
+        assert!(transcript.messages[0].background_job, "end 帧后应标记后台运行");
+        // 后台任务完成：终态 update 帧撤标记，并把耗时补到交付时刻。
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_update","toolCallId":"c1","timestamp":97_000,
+            "partialResult":{"details":{"async":{"state":"completed"}}}
+        }));
+        assert_eq!(transcript.messages[0].tool_status.as_deref(), Some("success"));
+        assert_eq!(transcript.messages[0].completed_at, Some(97_000));
+        assert_eq!(transcript.messages[0].duration_ms, Some(96_000));
+        assert_eq!(transcript.background_jobs, 0);
+    }
+
+    #[test]
+    fn todo工具结果保留details_phases快照() {
+        // 实时：tool_execution_end 的 result.details.phases
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_start","toolCallId":"todo-live","toolName":"todo"
+        }));
+        transcript.apply_frame(&json!({"type":"tool_execution_end","toolCallId":"todo-live","toolName":"todo","success":true,"result":{
+            "content": [{"type":"text","text":"ok"}],
+            "details": {"op":"init","phases":[{"name":"Tasks","tasks":[{"content":"a","status":"in_progress"}]}]}
+        }}));
+        assert_eq!(
+            transcript.messages[0].todo_phases.as_ref().and_then(|p| p.get(0)).and_then(|p| p.get("name")).and_then(Value::as_str),
+            Some("Tasks")
+        );
+        // 历史：toolResult message 的 details.phases
+        let mut history = Transcript::default();
+        history.restore_messages(&[
+            json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"todo"}],"timestamp":1000}),
+            json!({"role":"toolResult","toolCallId":"h1","content":"ok","details":{"op":"view","phases":[{"name":"Tasks","tasks":[{"content":"a","status":"completed"}]}]},"timestamp":2000}),
+        ]);
+        let tool = history.messages.iter().find(|m| m.id == "h1").expect("历史工具卡");
+        assert_eq!(
+            tool.todo_phases.as_ref().and_then(|p| p.get(0)).and_then(|p| p.get("tasks")).and_then(Value::as_array).map(|t| t.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
     fn 历史后台任务标记在快照确认无在途工作后清除() {
         // 先恢复历史、后到快照：快照说仍有在途工作 → 保留；说没有 → 任务早已结束，清掉
         let mut transcript = Transcript::default();
@@ -3282,6 +3982,25 @@ mod tests {
         ]);
         assert!(!snapshot_first.messages[1].background_job);
         assert_eq!(snapshot_first.background_jobs, 0);
+    }
+
+    #[test]
+    fn 历史后台任务标记在实时帧确认无在途工作后清除() {
+        for frame in [
+            json!({"type":"session_settled","hasPendingAsyncWork":false}),
+            json!({"type":"agent_end","awaitingAsyncWork":false}),
+            json!({"type":"prompt_result","success":true,"sessionSettled":true}),
+        ] {
+            let mut transcript = Transcript::default();
+            transcript.restore_messages(&[
+                json!({"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"bash"}],"timestamp":1000}),
+                json!({"role":"toolResult","toolCallId":"h1","content":"bg","details":{"async":{"state":"running"}},"timestamp":2000}),
+            ]);
+            assert_eq!(transcript.background_jobs, 1);
+            transcript.apply_frame(&frame);
+            assert_eq!(transcript.background_jobs, 0, "帧应清除陈旧历史标记: {frame}");
+            assert_eq!(transcript.has_pending_async_work, Some(false));
+        }
     }
 
     #[test]
@@ -3356,6 +4075,53 @@ mod tests {
     }
 
     #[test]
+    fn message_end_reads_completed_at_and_computes_duration() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type": "message_start",
+            "message": {
+                "id": "a1", "role": "assistant", "content": "",
+                "timestamp": "2026-12-31T10:00:00.000Z"
+            }
+        }));
+        transcript.apply_frame(&json!({
+            "type": "message_end",
+            "message": {
+                "id": "a1", "role": "assistant", "content": "回答",
+                "timestamp": "2026-12-31T10:00:00.000Z",
+                "completedAt": "2026-12-31T10:00:02.500Z"
+            }
+        }));
+        let message = &transcript.messages[0];
+        let start = iso_timestamp_ms("2026-12-31T10:00:00.000Z").unwrap();
+        let end = iso_timestamp_ms("2026-12-31T10:00:02.500Z").unwrap();
+        assert_eq!(message.created_at, start);
+        assert_eq!(message.completed_at, Some(end));
+        assert_eq!(message.duration_ms, Some(2_500), "完成时刻不能退化成开始时刻");
+    }
+
+    #[test]
+    fn append_messages_deduplicates_overlapping_history_pages() {
+        let mut transcript = Transcript::default();
+        transcript.restore_messages(&[
+            json!({"role": "user", "id": "q1", "content": "问题"}),
+            json!({"role": "assistant", "id": "a1", "content": "答"}),
+        ]);
+        transcript.append_messages(&[
+            json!({"role": "user", "id": "q1", "content": "问题"}),
+            json!({"role": "assistant", "id": "a2", "content": "新"}),
+        ]);
+        assert_eq!(
+            transcript
+                .messages
+                .iter()
+                .map(|message| message.id.as_str())
+                .collect::<Vec<_>>(),
+            ["q1", "a1", "a2"]
+        );
+    }
+
+    #[test]
     fn native_queue对象置some键缺失保持none显式null清空() {
         let mut transcript = Transcript::default();
         transcript.apply_state_snapshot(&json!({"sessionId": "s1"}));
@@ -3401,5 +4167,15 @@ mod tests {
         assert!(transcript.set_retry_in_flight(true));
         assert!(!transcript.set_retry_in_flight(true));
         assert!(transcript.set_retry_in_flight(false));
+    }
+
+    #[test]
+    fn available_commands_subcommands_accept_object_entries() {
+        // 真实 available_commands_update 的 subcommands 是对象数组（{ name: "info" }）
+        let commands = parse_available_commands(&json!([
+            {"name": "ops", "subcommands": [{"name": "info", "description": "查看"}, "restart"]}
+        ]));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].subcommands, vec!["info", "restart"]);
     }
 }

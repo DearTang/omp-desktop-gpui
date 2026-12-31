@@ -20,14 +20,15 @@
 //! 变化过的文件；命令本身走 `spawn_blocking`，不占主线程。
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Datelike, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 
+use crate::file_storage::atomic_write;
 use crate::host::AppDirs;
 use crate::lock_util::lock;
 
@@ -337,7 +338,7 @@ struct UsageRow {
 /// **存原始行而不是聚合桶**：合并时要按「消息 id 是否已在更早的文件里计过」逐行决定
 /// 去留，聚合后的桶没法再拆回单条。这也是缓存能继续生效的原因——本结构是**单文件**
 /// 的纯函数结果，与去重顺序无关，`(mtime, size)` 未变就能直接复用。
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SessionAgg {
     rows: Vec<UsageRow>,
     /// 会话头的 id（缺失时退化成文件名 stem）
@@ -350,9 +351,133 @@ struct SessionAgg {
     size: u64,
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, SessionAgg>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SessionAgg>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// 解析缓存磁盘格式版本。**JSONL 解析逻辑或 `SessionAgg` 结构变更时必须递增**：
+/// 旧版本缓存整代丢弃重解析，绝不半信半疑地混用旧口径。
+const USAGE_CACHE_VERSION: u32 = 1;
+
+/// 两次落盘的最小间隔。30 秒轮询下活跃会话每轮都在变，整份缓存几十 MB，
+/// 每轮重写没必要；丢的只是这段时间的解析结果，下次扫描重解析即可。
+const CACHE_SAVE_INTERVAL_MS: u64 = 60_000;
+
+#[derive(Deserialize)]
+struct UsageCacheFile {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    entries: HashMap<String, SessionAgg>,
+}
+
+/// 落盘形态：借用缓存里的条目，避免写盘时 clone 全部行。
+#[derive(Serialize)]
+struct UsageCacheRef<'a> {
+    version: u32,
+    entries: HashMap<String, &'a SessionAgg>,
+}
+
+#[derive(Default)]
+struct UsageCacheState {
+    entries: HashMap<PathBuf, Arc<SessionAgg>>,
+    loaded: bool,
+    dirty: bool,
+    last_saved_ms: u64,
+}
+
+fn cache() -> &'static Mutex<UsageCacheState> {
+    static CACHE: LazyLock<Mutex<UsageCacheState>> = LazyLock::new(Default::default);
+    &CACHE
+}
+
+/// 解析缓存落点：与账本、会话索引同在 `~/.omp/agent/.ompdesktop/` 下。
+fn usage_cache_path(dirs: &AppDirs) -> Option<PathBuf> {
+    if let Some(root) = usage_cache_root_override() {
+        return Some(root);
+    }
+    dirs.omp_dir()
+        .ok()
+        .map(|root| root.join(".ompdesktop/usage-cache.json"))
+}
+
+#[cfg(test)]
+fn usage_cache_root_override() -> Option<PathBuf> {
+    USAGE_CACHE_ROOT.with(|root| root.borrow().clone())
+}
+
+#[cfg(not(test))]
+fn usage_cache_root_override() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    static USAGE_CACHE_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 读盘上的解析缓存；版本不符或损坏时整份丢弃（缓存是派生数据，重解析即可）。
+fn read_usage_cache(dirs: &AppDirs) -> HashMap<PathBuf, Arc<SessionAgg>> {
+    let Some(path) = usage_cache_path(dirs) else {
+        return HashMap::new();
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(file) = serde_json::from_str::<UsageCacheFile>(&text) else {
+        return HashMap::new();
+    };
+    if file.version != USAGE_CACHE_VERSION {
+        return HashMap::new();
+    }
+    file.entries
+        .into_iter()
+        .map(|(path, agg)| (PathBuf::from(path), Arc::new(agg)))
+        .collect()
+}
+
+/// 写回解析缓存；失败不影响统计结果，保留 dirty 下次扫描重试。
+fn write_usage_cache(
+    dirs: &AppDirs,
+    entries: &HashMap<PathBuf, Arc<SessionAgg>>,
+) -> Result<(), String> {
+    let Some(path) = usage_cache_path(dirs) else {
+        return Ok(());
+    };
+    let file = UsageCacheRef {
+        version: USAGE_CACHE_VERSION,
+        entries: entries
+            .iter()
+            .map(|(path, agg)| (path.to_string_lossy().to_string(), agg.as_ref()))
+            .collect(),
+    };
+    let text =
+        serde_json::to_string(&file).map_err(|error| format!("序列化解析缓存失败：{error}"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("创建解析缓存目录失败：{error}"))?;
+    }
+    atomic_write(&path, text.as_bytes())
+}
+
+/// 有变化才写盘；距上次落盘不足 `CACHE_SAVE_INTERVAL_MS` 时只保留 dirty，下次扫描再写。
+fn save_usage_cache_if_due(dirs: &AppDirs, state: &mut UsageCacheState) {
+    if !state.dirty {
+        return;
+    }
+    let now = now_ms();
+    if state.last_saved_ms != 0 && now.saturating_sub(state.last_saved_ms) < CACHE_SAVE_INTERVAL_MS {
+        return;
+    }
+    match write_usage_cache(dirs, &state.entries) {
+        Ok(()) => {
+            state.last_saved_ms = now;
+            state.dirty = false;
+        }
+        Err(error) => log::warn!("解析缓存写盘失败，下次扫描重试：{error}"),
+    }
 }
 
 /// 账本（`usage-archive.json`）的读-改-写锁。
@@ -449,7 +574,7 @@ fn write_usage_archive(dirs: &AppDirs, archive: &UsageArchive) {
 fn archive_missing_files(
     dirs: &AppDirs,
     present: &HashSet<PathBuf>,
-    cache_guard: &mut HashMap<PathBuf, SessionAgg>,
+    cache_guard: &mut HashMap<PathBuf, Arc<SessionAgg>>,
 ) {
     let missing: Vec<PathBuf> = cache_guard
         .keys()
@@ -473,7 +598,7 @@ fn archive_missing_files(
         }
         archive
             .by_file
-            .insert(path.to_string_lossy().to_string(), agg.rows);
+            .insert(path.to_string_lossy().to_string(), agg.rows.clone());
         archived += 1;
     }
     if archived > 0 {
@@ -791,40 +916,42 @@ fn scan(dirs: &AppDirs, root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
     let mut child_tokens: HashMap<PathBuf, u64> = HashMap::new();
     let mut session_of_dir: HashMap<PathBuf, usize> = HashMap::new();
     let mut cache_guard = lock(cache());
+    if !cache_guard.loaded {
+        cache_guard.entries = read_usage_cache(dirs);
+        cache_guard.loaded = true;
+    }
+    let mut cache_dirty = false;
     // 账本里活过来的文件先撤账：恢复的会话由正常路径计，不能与账本各计一次
     unarchive_revived_files(dirs, &present);
     for ScanFile { path, nested } in &files {
         let stamp = file_stamp(path).unwrap_or((0, 0));
         let cached = cache_guard
+            .entries
             .get(path)
             .filter(|entry| (entry.mtime_ms, entry.size) == stamp)
             .cloned();
-        let mut agg = cached.unwrap_or_else(|| {
-            let parsed = parse_session(path);
-            cache_guard.insert(path.clone(), parsed.clone());
+        let agg: Arc<SessionAgg> = cached.unwrap_or_else(|| {
+            cache_dirty = true;
+            let parsed = Arc::new(parse_session(path));
+            cache_guard.entries.insert(path.clone(), parsed.clone());
             parsed
         });
 
-        // 逐行决定去留，再合并进全局桶。drain 而不是 iter：缓存命中的那份
-        // agg 也被移动，省掉每行的 id / 桶字段 clone（实测单文件最多 1800+ 行）。
+        // 逐行决定去留，再合并进全局桶。缓存条目用 Arc 共享，命中时只加引用计数，
+        // 遍历引用即可——不再 clone 整份行列表（30 秒轮询的常态路径）。
         let mut started_at = agg.header_ms;
         let mut ended_at = agg.header_ms;
         let mut total: u64 = 0;
         let mut messages: u64 = 0;
-        for row in agg.rows.drain(..) {
-            if !row.id.is_empty() && !seen_ids.insert(row.id) {
+        for row in &agg.rows {
+            if !row.id.is_empty() && !seen_ids.insert(row.id.clone()) {
                 continue;
             }
             if let Some(at) = row.at {
                 started_at = Some(started_at.map_or(at, |current| current.min(at)));
                 ended_at = Some(ended_at.map_or(at, |current| current.max(at)));
             }
-            let mut bucket = row.bucket;
-            // 子智能体转录只贡献 token：`messages` 是「对话条数」，子代理回合
-            // 会把次数撑到与用户实际提问无关的量级。
-            if *nested {
-                bucket.messages = 0;
-            }
+            let bucket = &row.bucket;
             let key = (
                 bucket.date.clone(),
                 bucket.model.clone(),
@@ -838,9 +965,15 @@ fn scan(dirs: &AppDirs, root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
                 project: bucket.project.clone(),
                 ..Default::default()
             });
-            add_bucket(entry, &bucket);
+            add_bucket(entry, bucket);
+            // 子智能体转录只贡献 token：`messages` 是「对话条数」，子代理回合
+            // 会把次数撑到与用户实际提问无关的量级。
+            let bucket_messages = if *nested { 0 } else { bucket.messages };
+            if *nested {
+                entry.messages = entry.messages.saturating_sub(bucket.messages);
+            }
             total = total.saturating_add(bucket.total);
-            messages = messages.saturating_add(bucket.messages);
+            messages = messages.saturating_add(bucket_messages);
         }
         if *nested {
             if total > 0 {
@@ -876,12 +1009,18 @@ fn scan(dirs: &AppDirs, root: &Path) -> (Vec<UsageBucket>, Vec<UsageSession>) {
         }
     }
     // 已消失的会话文件：把用量搬进账本后再清缓存（顺序不能反，反了就没有可入账的数据）
-    archive_missing_files(dirs, &present, &mut cache_guard);
+    let before = cache_guard.entries.len();
+    archive_missing_files(dirs, &present, &mut cache_guard.entries);
+    cache_dirty |= cache_guard.entries.len() != before;
     // 账本（已删除会话留下的用量）按同一套去重规则并入全局桶，
     // 并给受影响的桶打上 `archived` 标记（前端据此标注「含已删除会话」）
     let archive = read_usage_archive(dirs);
     merge_archive_into(&mut merged, &mut seen_ids, &archive);
-    cache_guard.retain(|path, _| path.exists());
+    let before = cache_guard.entries.len();
+    cache_guard.entries.retain(|path, _| path.exists());
+    cache_dirty |= cache_guard.entries.len() != before;
+    cache_guard.dirty |= cache_dirty;
+    save_usage_cache_if_due(dirs, &mut cache_guard);
     drop(cache_guard);
 
     (merged.into_values().collect(), sessions)
@@ -967,56 +1106,159 @@ fn turn_ms(start: Option<i64>, end: Option<i64>) -> i64 {
     }
 }
 
-/// 读一份会话文件的账本；文件打不开时为空账本。
-pub fn session_ledger(path: &Path) -> SessionLedger {
-    let mut ledger = SessionLedger::default();
-    let Ok(file) = File::open(path) else {
-        return ledger;
-    };
-    let mut by_model: HashMap<String, UsageTokens> = HashMap::new();
-    let (mut turn_start, mut last_answer) = (None::<i64>, None::<i64>);
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
-            break;
+/// 已读前缀指纹长度：omp 会就地重写首行 title，长度变化无法判断是否重写，
+/// 用已读前缀哈希兜底。
+const PREFIX_FINGERPRINT_BYTES: usize = 4096;
+
+fn prefix_fingerprint(file: &mut File, take: usize) -> Option<u64> {
+    use std::hash::Hasher as _;
+    use std::io::Read as _;
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; take.min(PREFIX_FINGERPRINT_BYTES)];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(_) => return None,
         }
-        let line = String::from_utf8_lossy(&buf);
+    }
+    buf.truncate(filled);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&buf, &mut hasher);
+    Some(hasher.finish())
+}
+
+#[derive(Default)]
+struct LedgerCacheEntry {
+    offset: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    prefix_hash: Option<u64>,
+    ledger: SessionLedger,
+    by_model: HashMap<String, UsageTokens>,
+    closed_elapsed_ms: i64,
+    turn_start: Option<i64>,
+    last_answer: Option<i64>,
+}
+
+impl LedgerCacheEntry {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn apply_line(&mut self, line: &str) {
         // 只有带 usage 的回答行与提问行需要解析，其余行先做廉价子串过滤
-        if !line.contains("\"usage\"") && !line.contains("\"role\":\"user\"") {
-            continue;
+        if !line.contains("\"usage\"") && !line.contains("\"role\"") {
+            return;
         }
-        let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(&line) else {
-            continue;
+        let Ok(envelope) = serde_json::from_str::<MessageEnvelope>(line.trim()) else {
+            return;
         };
         if envelope.message.role == "user" {
-            ledger.elapsed_ms += turn_ms(turn_start, last_answer);
-            (turn_start, last_answer) = (envelope.message.timestamp, None);
-            continue;
+            self.closed_elapsed_ms += turn_ms(self.turn_start, self.last_answer);
+            self.turn_start = envelope.message.timestamp;
+            self.last_answer = None;
+            return;
         }
         if envelope.message.role != "assistant" {
-            continue;
+            return;
         }
         let Some(usage) = envelope.message.usage.as_ref() else {
-            continue;
+            return;
         };
         if usage.total() == 0 {
-            continue;
+            return;
         }
         let (at, bucket) = usage_row(&envelope, usage);
-        last_answer = at.or(last_answer);
-        ledger.tokens.add(&bucket);
-        by_model.entry(bucket.model.clone()).or_default().add(&bucket);
+        self.last_answer = at.or(self.last_answer);
+        self.ledger.tokens.add(&bucket);
+        self.by_model
+            .entry(bucket.model.clone())
+            .or_default()
+            .add(&bucket);
     }
-    ledger.elapsed_ms += turn_ms(turn_start, last_answer);
-    ledger.by_model = by_model.into_iter().collect();
-    ledger.by_model.sort_by(|a, b| {
-        b.1.total
-            .cmp(&a.1.total)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    ledger
+
+    fn sync_view(&mut self) {
+        self.ledger.elapsed_ms =
+            self.closed_elapsed_ms + turn_ms(self.turn_start, self.last_answer);
+        self.ledger.by_model = self.by_model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        self.ledger.by_model.sort_by(|a, b| {
+            b.1.total
+                .cmp(&a.1.total)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+
+    fn read_new_lines(&mut self, file: &mut File) {
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let read = match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            if !buf.ends_with(b"\n") {
+                // 文件正在写入半行：留到下次刷新再解析，避免把截断 JSON 当坏行跳过。
+                break;
+            }
+            let line = String::from_utf8_lossy(&buf);
+            self.apply_line(&line);
+            self.offset += read as u64;
+        }
+    }
+}
+
+static LEDGER_CACHE: LazyLock<Mutex<HashMap<PathBuf, LedgerCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 读一份会话文件的账本；按文件长度增量读取新增行，文件打不开时为空账本。
+pub fn session_ledger(path: &Path) -> SessionLedger {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(_) => return SessionLedger::default(),
+    };
+    let (len, modified) = match file.metadata() {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => return SessionLedger::default(),
+    };
+    let mut cache = lock(&LEDGER_CACHE);
+    if cache.len() > 64 && !cache.contains_key(path) {
+        cache.clear();
+    }
+    let entry = cache.entry(path.to_path_buf()).or_default();
+    let fingerprint_len = entry.offset.min(PREFIX_FINGERPRINT_BYTES as u64) as usize;
+    let prefix_rewritten = entry.offset > 0
+        && fingerprint_len > 0
+        && prefix_fingerprint(&mut file, fingerprint_len)
+            .zip(entry.prefix_hash)
+            .is_some_and(|(current, stored)| current != stored);
+    let rewritten = len < entry.offset
+        || (len == entry.offset && len == entry.len && modified != entry.modified)
+        || prefix_rewritten;
+    if rewritten {
+        entry.reset();
+    }
+    if len > entry.offset {
+        if file.seek(SeekFrom::Start(entry.offset)).is_err() {
+            entry.reset();
+        } else {
+            entry.read_new_lines(&mut file);
+        }
+    }
+    entry.len = len;
+    entry.modified = modified;
+    let fingerprint_len = entry.offset.min(PREFIX_FINGERPRINT_BYTES as u64) as usize;
+    entry.prefix_hash = if fingerprint_len > 0 {
+        prefix_fingerprint(&mut file, fingerprint_len)
+    } else {
+        None
+    };
+    entry.sync_view();
+    entry.ledger.clone()
 }
 
 /// 透视行：某一维度取值的用量与占比。
@@ -1350,12 +1592,18 @@ mod tests {
         fs::create_dir_all(&dir).expect("建账本隔离目录");
         let path = dir.join("usage-archive.json");
         USAGE_ARCHIVE_ROOT.with(|root| *root.borrow_mut() = Some(path.clone()));
-        lock(cache()).clear();
+        USAGE_CACHE_ROOT.with(|root| *root.borrow_mut() = Some(dir.join("usage-cache.json")));
+        reset_usage_cache();
         path
     }
 
     fn restore_usage_archive_root() {
         USAGE_ARCHIVE_ROOT.with(|root| *root.borrow_mut() = None);
+        USAGE_CACHE_ROOT.with(|root| *root.borrow_mut() = None);
+    }
+
+    fn reset_usage_cache() {
+        *lock(cache()) = UsageCacheState::default();
     }
 
     fn test_dirs() -> AppDirs {
@@ -1482,6 +1730,114 @@ mod tests {
             .collect();
         assert_eq!(models, [("glm", 47), ("kimi", 10)]);
         assert_eq!(session_ledger(&dir.join("missing.jsonl")), SessionLedger::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 单会话账本增量读取追加行且忽略半行() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-ledger-incremental-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("session.jsonl");
+        let row = |role: &str, at: i64, usage: &str| {
+            format!(
+                r#"{{"id":"{role}-{at}","message":{{"role":"{role}","model":"glm","timestamp":{at}{usage}}}}}"#
+            )
+        };
+        let header = r#"{"type":"session","id":"s1","cwd":"/p"}"#;
+        fs::write(
+            &path,
+            [
+                header.to_string(),
+                row("user", 1_000, ""),
+                row("assistant", 4_000, r#","usage":{"input":10,"output":5,"totalTokens":15}"#),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .expect("写初始文件");
+        let first = session_ledger(&path);
+        assert_eq!((first.tokens.total, first.tokens.messages), (15, 1));
+        assert_eq!(first.elapsed_ms, 3_000);
+
+        let second_line = row(
+            "assistant",
+            5_000,
+            r#","usage":{"input":1,"output":2,"cacheRead":3,"cacheWrite":4}"#,
+        );
+        let (head, tail) = second_line.split_at(second_line.len() / 2);
+        use std::io::Write as _;
+        let mut append = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("打开追加");
+        append.write_all(head.as_bytes()).unwrap();
+        drop(append);
+        // 半行不解析也不推进偏移；补写完整后必须从半行起点重读。
+        assert_eq!(session_ledger(&path).tokens.total, 15, "半行未完成不解析");
+        let mut append = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        append.write_all(format!("{tail}\n").as_bytes()).unwrap();
+        drop(append);
+        let third = session_ledger(&path);
+        assert_eq!(third.tokens.total, 25, "补齐后只增量解析新增行");
+        assert_eq!(third.tokens.messages, 2);
+        assert_eq!(third.tokens.output, 7);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 首行重写变长后账本重新读取而非错位增量() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-ledger-prefix-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("session.jsonl");
+        let row = |role: &str, at: i64, usage: &str| {
+            format!(
+                r#"{{"id":"{role}-{at}","message":{{"role":"{role}","model":"glm","timestamp":{at}{usage}}}}}"#
+            )
+        };
+        let header = r#"{"type":"session","id":"s1","cwd":"/p"}"#;
+        let assistant = row(
+            "assistant",
+            4_000,
+            r#","usage":{"input":10,"output":5,"totalTokens":15}"#,
+        );
+        fs::write(
+            &path,
+            [header.to_string(), row("user", 1_000, ""), assistant.clone()].join("\n") + "\n",
+        )
+        .unwrap();
+        assert_eq!(session_ledger(&path).tokens.total, 15);
+
+        // 首行 title 变长地就地重写，同时追加一轮；从旧偏移续读会错位。
+        let longer_header =
+            r#"{"type":"session","id":"s1","cwd":"/p","title":"一个明显更长的标题用于改变首行长度"}"#;
+        let extra = row(
+            "assistant",
+            6_000,
+            r#","usage":{"input":1,"output":9,"totalTokens":10}"#,
+        );
+        fs::write(
+            &path,
+            [
+                longer_header.to_string(),
+                row("user", 1_000, ""),
+                assistant,
+                extra,
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let ledger = session_ledger(&path);
+        assert_eq!(ledger.tokens.total, 25);
+        assert_eq!(ledger.tokens.messages, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1898,6 +2254,99 @@ mod tests {
         assert_eq!(buckets[0].messages, 0, "子代理不算对话条数");
         assert!(buckets[0].archived, "入账的桶要带归档标记");
         assert!(sessions.is_empty(), "已删除的子代理不产出会话");
+
+        restore_usage_archive_root();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    /// 解析缓存落盘：清空内存（模拟重启）后从磁盘复用，不重新解析也不重写。
+    #[test]
+    fn 解析缓存落盘并在重启后复用() {
+        let dir =
+            std::env::temp_dir().join(format!("ompdesktop-usage-cache-{}", std::process::id()));
+        let _serial = SERIAL.lock().expect("串行闸门");
+        let archive_path = isolate_usage_archive("cache");
+        let bucket = dir.join("--demo--");
+        let _ = fs::create_dir_all(&bucket);
+        let file = bucket.join("2026-09-17T02-00-00-000Z_src.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session","version":3,"id":"src","timestamp":"2026-09-17T02:00:00.000Z","cwd":"F:\\proj"}"#,
+                "\n",
+                r#"{"type":"message","id":"a1","timestamp":"2026-09-17T02:00:02.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":10,"output":5,"totalTokens":15}}}"#,
+                "\n",
+            ),
+        )
+        .expect("写会话");
+
+        let (first_buckets, first_sessions) = scan(&test_dirs(), &dir);
+        assert_eq!(first_buckets.len(), 1);
+        assert_eq!(first_buckets[0].total, 15);
+        assert_eq!(first_sessions.len(), 1);
+
+        // 落盘往返：条目、行数与会话头信息都在
+        let cached = read_usage_cache(&test_dirs());
+        let agg = cached.get(&file).expect("缓存应含该会话文件");
+        assert_eq!(agg.rows.len(), 1);
+        assert_eq!(agg.session_id, "src");
+        assert_eq!(agg.project, "F:\\proj");
+
+        // 模拟重启：只清内存，磁盘缓存保留
+        reset_usage_cache();
+        let (second_buckets, second_sessions) = scan(&test_dirs(), &dir);
+        assert_eq!(second_buckets.len(), 1);
+        assert_eq!(second_buckets[0].total, 15);
+        assert_eq!(second_sessions.len(), 1);
+        assert_eq!(second_sessions[0].id, "src");
+        // 全部命中磁盘缓存：没有重新解析，也就没有再次写盘
+        assert_eq!(lock(cache()).last_saved_ms, 0, "命中缓存不应触发写盘");
+
+        restore_usage_archive_root();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(&archive_path);
+    }
+
+    /// 损坏或旧版本的缓存整份丢弃，退回重解析并重写当前版本。
+    #[test]
+    fn 损坏或旧版本的解析缓存退化为重解析() {
+        let dir = std::env::temp_dir().join(format!(
+            "ompdesktop-usage-cache-bad-{}",
+            std::process::id()
+        ));
+        let _serial = SERIAL.lock().expect("串行闸门");
+        let archive_path = isolate_usage_archive("cache-bad");
+        let bucket = dir.join("--demo--");
+        let _ = fs::create_dir_all(&bucket);
+        let file = bucket.join("2026-09-17T02-00-00-000Z_src.jsonl");
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session","version":3,"id":"src","timestamp":"2026-09-17T02:00:00.000Z","cwd":"F:\\proj"}"#,
+                "\n",
+                r#"{"type":"message","id":"a1","timestamp":"2026-09-17T02:00:02.000Z","message":{"role":"assistant","model":"glm-5.1","provider":"zhipu","usage":{"input":10,"output":5,"totalTokens":15}}}"#,
+                "\n",
+            ),
+        )
+        .expect("写会话");
+        let cache_path = usage_cache_path(&test_dirs()).expect("缓存路径");
+
+        // 损坏 JSON
+        fs::write(&cache_path, "{broken").expect("写坏缓存");
+        reset_usage_cache();
+        let (buckets, _) = scan(&test_dirs(), &dir);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].total, 15);
+        assert_eq!(read_usage_cache(&test_dirs()).len(), 1, "损坏缓存应被重写");
+
+        // 旧版本
+        fs::write(&cache_path, r#"{"version":0,"entries":{}}"#).expect("写旧版本缓存");
+        reset_usage_cache();
+        let (buckets, _) = scan(&test_dirs(), &dir);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].total, 15);
+        assert_eq!(read_usage_cache(&test_dirs()).len(), 1, "旧版本缓存应被重写");
 
         restore_usage_archive_root();
         let _ = fs::remove_dir_all(&dir);

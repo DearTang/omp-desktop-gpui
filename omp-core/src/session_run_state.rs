@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -13,6 +14,10 @@ use crate::host::AppDirs;
 use crate::lock_util::lock;
 
 const VERSION: u32 = 1;
+/// 未查看的失败/崩溃记录保留 24 小时（对齐 Tauri FAILURE_TTL_MS）。
+pub const FAILURE_TTL_MS: i64 = 86_400_000;
+/// 上次未正常结束的会话原因标记（对齐 Tauri INTERRUPTED_REASON）。
+pub const INTERRUPTED_REASON: &str = "@interrupted";
 static STORE_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(|| std::sync::Mutex::new(()));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,16 +180,102 @@ impl RunStateStore {
         })
     }
 
+    /// 新回合开始：覆盖旧回合（含终态）记录并清掉已读水位。
+    pub fn start_run(&mut self, id: &str, now: i64) -> bool {
+        let extra = self
+            .records
+            .get(id)
+            .map(|record| record.extra.clone())
+            .unwrap_or_default();
+        self.records.insert(
+            id.to_owned(),
+            RunRecord {
+                phase: RunPhase::Sent,
+                reason: String::new(),
+                code: 0,
+                updated_at: now,
+                seen_at: None,
+                extra,
+            },
+        );
+        true
+    }
+
+    /// 失败/崩溃、未查看且在 24h TTL 内：侧栏红点与启动弹窗异常段同源判定。
+    pub fn is_abnormal(&self, id: &str, now: i64) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            matches!(record.phase, RunPhase::Failed | RunPhase::Crashed)
+                && record.seen_at.is_none_or(|seen| record.updated_at > seen)
+                && now.saturating_sub(record.updated_at) <= FAILURE_TTL_MS
+        })
+    }
+
+    /// 清掉超过 TTL 的失败/崩溃记录。
+    pub fn prune_expired(&mut self, now: i64) -> bool {
+        let before = self.records.len();
+        self.records.retain(|_, record| {
+            !matches!(record.phase, RunPhase::Failed | RunPhase::Crashed)
+                || now.saturating_sub(record.updated_at) <= FAILURE_TTL_MS
+        });
+        self.records.len() != before
+    }
+
+    /// 未结束记录的 id 列表（供启动时尾部探测）。
+    pub fn unfinished_ids(&self) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|(_, record)| !record.phase.terminal())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 该会话是否有一条未结束（非终态）的运行记录。
+    pub fn is_unfinished(&self, id: &str) -> bool {
+        self.records
+            .get(id)
+            .is_some_and(|record| !record.phase.terminal())
+    }
+
+    /// 临时会话 id → 真实会话 id 迁移运行状态。
+    pub fn rekey(&mut self, old: &str, new: &str) -> bool {
+        if old == new {
+            return false;
+        }
+        let Some(record) = self.records.remove(old) else {
+            return false;
+        };
+        let keep_new = self
+            .records
+            .get(new)
+            .is_some_and(|existing| existing.updated_at >= record.updated_at);
+        if !keep_new {
+            self.records.insert(new.to_owned(), record);
+        }
+        true
+    }
+
     /// `files` contains session file paths; plain ids are also accepted for in-memory callers.
     /// A present but unreadable session is treated the same as a missing one after restart.
     pub fn reconcile(&mut self, live_ids: &[String], now: i64) -> Vec<String> {
         let mut live = BTreeMap::new();
         for file in live_ids {
             let path = Path::new(file);
-            let id = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
                 .unwrap_or(file);
+            // 真实会话文件名是 `<timestamp>_<id>.jsonl`：key 必须取会话 id，否则与 records 键对不上。
+            let id = if name.ends_with(".jsonl") && name.contains('_') {
+                name.rsplit('_')
+                    .next()
+                    .and_then(|tail| tail.strip_suffix(".jsonl"))
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(name)
+            } else {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(file)
+            };
             let readable = path
                 .parent()
                 .is_none_or(|parent| parent.as_os_str().is_empty())
@@ -196,12 +287,67 @@ impl RunStateStore {
         for (id, record) in &mut self.records {
             if !record.phase.terminal() && !live.get(id.as_str()).copied().unwrap_or(false) {
                 record.phase = RunPhase::Crashed;
-                record.reason = "应用退出时会话尚未结束".into();
+                record.reason = INTERRUPTED_REASON.into();
                 record.updated_at = now;
                 changed.push(id.clone());
             }
         }
         changed
+    }
+}
+
+/// 会话文件尾部探测（对齐 Tauri `get_session_tail_state`）：从 4KB 起翻倍至 1MB，
+/// 找最后一条 `type == "message"` 记录。`Some(true)` = 未收尾（user/toolResult 结尾或
+/// assistant 无终止 stopReason），`Some(false)` = 已收尾，`None` = 窗口内无消息记录。
+pub fn tail_incomplete(path: &Path) -> Option<bool> {
+    const START_WINDOW: u64 = 4096;
+    const MAX_WINDOW: u64 = 1024 * 1024;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut window = START_WINDOW;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; (len - start) as usize];
+        file.read_exact(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<&str> = text.lines().collect();
+        // 窗口起点落在行中间时，首行是残缺行，不能当作消息判定。
+        if start > 0 && !lines.is_empty() {
+            lines.remove(0);
+        }
+        for line in lines.iter().rev() {
+            if let Some(incomplete) = message_line_incomplete(line) {
+                return Some(incomplete);
+            }
+        }
+        if start == 0 || window >= MAX_WINDOW {
+            return None;
+        }
+        window = (window * 2).min(MAX_WINDOW);
+    }
+}
+
+fn message_line_incomplete(line: &str) -> Option<bool> {
+    let value: Value = serde_json::from_str(line.trim()).ok()?;
+    if value.get("type").and_then(Value::as_str) != Some("message") {
+        return None;
+    }
+    let message = value.get("message").unwrap_or(&value);
+    let role = message.get("role").and_then(Value::as_str)?;
+    match role {
+        "user" | "toolResult" | "tool_result" => Some(true),
+        "assistant" => {
+            let stop = message
+                .get("stopReason")
+                .or_else(|| message.get("stop_reason"))
+                .and_then(Value::as_str);
+            Some(!matches!(
+                stop,
+                Some("stop" | "aborted" | "error" | "length" | "content_filter" | "max_tokens")
+            ))
+        }
+        _ => Some(false),
     }
 }
 
@@ -267,6 +413,18 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_recognizes_timestamp_prefixed_session_files() {
+        let mut store = RunStateStore::default();
+        store.transition("real-5", RunPhase::Running, "", 0, 1);
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("2026-12-20T02-59-00-000Z_real-5.jsonl");
+        fs::write(&file, "").unwrap();
+        let files = vec![file.display().to_string()];
+        assert_eq!(store.reconcile(&files, 2), Vec::<String>::new());
+        assert_eq!(store.records["real-5"].phase, RunPhase::Running);
+    }
+
+    #[test]
     fn save_preserves_unknown_fields_and_rejects_corruption() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(
@@ -318,7 +476,67 @@ mod tests {
         let restarted = RunStateStore::load(&dirs).unwrap();
         assert_eq!(restarted.records["a"].code, 7);
         assert_eq!(restarted.records["b"].phase, RunPhase::Crashed);
+        assert_eq!(restarted.records["b"].reason, INTERRUPTED_REASON);
         crate::app_state::release_writer(&dirs);
+    }
+
+    #[test]
+    fn tail_probe_reports_incomplete_and_complete_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("s.jsonl");
+        fs::write(&file, "").unwrap();
+        assert_eq!(tail_incomplete(&file), None);
+        fs::write(
+            &file,
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(tail_incomplete(&file), Some(false));
+        fs::write(
+            &file,
+            "{\"type\":\"message\",\"message\":{\"role\":\"user\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(tail_incomplete(&file), Some(true));
+        fs::write(
+            &file,
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(tail_incomplete(&file), Some(true));
+        // 超过 4KB 的头部噪声不影响尾部消息识别。
+        let mut content = String::from("{\"type\":\"other\",\"pad\":\"");
+        content.push_str(&"x".repeat(5000));
+        content.push_str("\"}\n");
+        content.push_str(
+            "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"end_turn\"}}\n",
+        );
+        fs::write(&file, content).unwrap();
+        assert_eq!(tail_incomplete(&file), Some(true));
+    }
+
+    #[test]
+    fn ttl_rekey_and_start_run() {
+        let mut store = RunStateStore::default();
+        assert!(store.start_run("a", 10));
+        assert!(store.transition("a", RunPhase::Failed, "boom", 0, 20));
+        assert!(store.is_abnormal("a", 30));
+        assert!(!store.is_abnormal("a", 20 + FAILURE_TTL_MS + 1));
+        assert!(store.prune_expired(20 + FAILURE_TTL_MS + 1));
+        assert!(!store.records.contains_key("a"));
+        assert!(store.start_run("b", 10));
+        assert!(store.transition("b", RunPhase::Running, "", 0, 11));
+        assert!(store.rekey("b", "real"));
+        assert!(!store.records.contains_key("b"));
+        assert_eq!(store.records["real"].phase, RunPhase::Running);
+        // 新回合覆盖终态并清掉已读水位。
+        store.start_run("c", 10);
+        store.transition("c", RunPhase::Failed, "boom", 0, 11);
+        store.mark_seen("c", 12);
+        assert!(!store.is_abnormal("c", 13));
+        store.start_run("c", 14);
+        assert_eq!(store.records["c"].phase, RunPhase::Sent);
+        assert!(store.records["c"].seen_at.is_none());
     }
 
     #[test]

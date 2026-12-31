@@ -4,10 +4,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use gpui_component::input::{InputEvent, InputState, TextareaState};
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
+use my_gpui_kit::{InputEvent, InputState, TextareaState};
 use my_gpui_kit::prelude::FluentBuilder as _;
-use my_gpui_kit::services::{copy_text, toast, FeedbackKind, ToastOptions};
+use my_gpui_kit::services::copy_text;
 use my_gpui_kit::{
     div, px, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
@@ -296,7 +296,7 @@ pub struct WorkflowConnectGhost;
 
 impl Render for WorkflowConnectGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         div()
             .w(px(12.0))
             .h(px(12.0))
@@ -709,7 +709,7 @@ impl FlowPanel {
 
     fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error.clone());
-        toast(cx, error, ToastOptions { kind: Some(FeedbackKind::Error), ..Default::default() });
+        my_gpui_kit::services::toast_error(cx, error);
         cx.notify();
     }
 
@@ -1106,11 +1106,7 @@ impl FlowPanel {
         let analysis = workflow_dag::analyze_workflow_definition(&value);
         if analysis.valid {
             self.error = None;
-            toast(
-                cx,
-                "流程定义校验通过",
-                ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-            );
+            my_gpui_kit::services::toast_success(cx, "流程定义校验通过");
         } else {
             let detail = analysis
                 .diagnostics
@@ -1150,36 +1146,70 @@ impl FlowPanel {
         }
         let dirs = self.dirs(cx);
         let cwd = self.cwd(cx);
-        match flow_library::save_workflow(&dirs, self.editing_scope, &cwd, &name, &value) {
+        let scope = match self.editing_scope {
+            FlowScope::Project => "project",
+            FlowScope::User => "user",
+        };
+        match crate::control::execute_data(
+            &dirs,
+            "flows.save",
+            &serde_json::json!({
+                "name": name,
+                "scope": scope,
+                "cwd": cwd,
+                "definition": value,
+            }),
+            &cwd,
+        ) {
             Ok(_) => {
                 if let Some((old_scope, old_name)) = self.editing_original.clone() {
                     if old_scope != self.editing_scope || old_name != name {
-                        // 改名/换 scope 后清理旧文件；失败不阻塞新文件保存。
-                        let _ = flow_library::delete_workflow_in(&dirs, old_scope, &cwd, &old_name);
+                        // 改名/换 scope 后清理旧文件（进入回收站）；失败不阻塞新文件保存。
+                        let scope = match old_scope {
+                            FlowScope::Project => "project",
+                            FlowScope::User => "user",
+                        };
+                        let _ = crate::control::execute_data(
+                            &dirs,
+                            "flows.delete",
+                            &serde_json::json!({ "name": old_name, "scope": scope, "cwd": cwd }),
+                            &cwd,
+                        );
                     }
                 }
                 self.close_editor(cx);
                 self.refresh(cx);
-                toast(
-                    cx,
-                    "流程已保存",
-                    ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-                );
+                my_gpui_kit::services::toast_success(cx, "流程已保存");
             }
             Err(error) => self.show_error(error, cx),
         }
     }
 
     fn delete(&mut self, file: &WorkflowFile, cx: &mut Context<Self>) {
-        match flow_library::delete_workflow_file(std::path::Path::new(&file.path)) {
+        let dirs = self.dirs(cx);
+        let cwd = self.cwd(cx);
+        // 损坏的 JSON 或非规范文件名无法经控制接口解析/定位：回退按路径直接删除，
+        // 否则这类文件在界面上永远删不掉。
+        let can_use_control = file.error.is_none()
+            && flow_library::sanitize_workflow_name(&file.name)
+                .is_ok_and(|name| name == file.name);
+        let result: Result<(), String> = if can_use_control {
+            crate::control::execute_data(
+                &dirs,
+                "flows.delete",
+                &serde_json::json!({ "name": file.name, "scope": file.scope, "cwd": cwd }),
+                &cwd,
+            )
+            .map(|_| ())
+        } else {
+            // control-gate-ignore: 损坏 JSON / 非规范文件名无法经能力目录定位，只能按路径删除。
+            flow_library::delete_workflow_file(std::path::Path::new(&file.path))
+        };
+        match result {
             Ok(()) => {
                 self.error = None;
                 self.refresh(cx);
-                toast(
-                    cx,
-                    "流程已删除",
-                    ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-                );
+                my_gpui_kit::services::toast_success(cx, "流程已删除");
             }
             Err(error) => self.show_error(error, cx),
         }
@@ -1203,11 +1233,7 @@ impl FlowPanel {
             .join("exports")
             .join(format!("{}.json", file.name));
         match flow_library::export_workflow(std::path::Path::new(&file.path), &dest) {
-            Ok(path) => toast(
-                cx,
-                format!("已导出到 {}", path.display()),
-                ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-            ),
+            Ok(path) => my_gpui_kit::services::toast_success(cx, format!("已导出到 {}", path.display())),
             Err(error) => self.show_error(error, cx),
         }
     }
@@ -1231,11 +1257,7 @@ impl FlowPanel {
             cx.notify();
         });
         self.error = None;
-        toast(
-            cx,
-            "已回填到输入框",
-            ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-        );
+        my_gpui_kit::services::toast_success(cx, "已回填到输入框");
     }
 
     /// 编译 DAG 为动态工作流脚本、写入 `.pi/workflows/pending/` 并在当前会话提交
@@ -1283,11 +1305,7 @@ impl FlowPanel {
             Err(error) => return self.show_error(error, cx),
         };
         if !plan.compiled.warnings.is_empty() {
-            toast(
-                cx,
-                plan.compiled.warnings.join("\n"),
-                ToastOptions { kind: Some(FeedbackKind::Warning), ..Default::default() },
-            );
+            my_gpui_kit::services::toast_warning(cx, plan.compiled.warnings.join("\n"));
         }
         self.workbench.update(cx, |wb, cx| {
             wb.submit_text(&plan.command, cx);
@@ -1295,11 +1313,7 @@ impl FlowPanel {
             cx.notify();
         });
         self.error = None;
-        toast(
-            cx,
-            "工作流已启动",
-            ToastOptions { kind: Some(FeedbackKind::Success), ..Default::default() },
-        );
+        my_gpui_kit::services::toast_success(cx, "工作流已启动");
     }
 
     fn open_schedules(&mut self, cx: &mut Context<Self>) {
@@ -1523,7 +1537,7 @@ impl FlowPanel {
     }
 
     fn library_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let query = self.query_input.read(cx).value().to_string();
         let cards = library_cards(&self.entries, &self.files, self.kind_filter, &query);
@@ -1816,7 +1830,7 @@ impl FlowPanel {
         error_step_ids: &HashSet<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let nodes = workflow_dag::graph_layout(definition);
         let edges = workflow_dag::graph_edges(definition);
@@ -2168,7 +2182,7 @@ impl FlowPanel {
         selected_id: &str,
         cx: &mut Context<Self>,
     ) -> my_gpui_kit::AnyElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let Some(step) = find_step(definition, selected_id).cloned() else {
             return div().into_any_element();
@@ -2433,7 +2447,7 @@ impl FlowPanel {
     }
 
     fn compile_preview_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak_copy = cx.weak_entity();
         let weak_close = cx.weak_entity();
         let preview = self.compile_preview.clone();
@@ -2492,14 +2506,7 @@ impl FlowPanel {
                     entity.update(cx, |this, cx| {
                         if let Some(Ok(compiled)) = &this.compile_preview {
                             copy_text(cx, compiled.script.clone());
-                            toast(
-                                cx,
-                                "已复制脚本",
-                                ToastOptions {
-                                    kind: Some(FeedbackKind::Success),
-                                    ..Default::default()
-                                },
-                            );
+                            my_gpui_kit::services::toast_success(cx, "已复制脚本");
                         }
                     });
                 }
@@ -2516,7 +2523,7 @@ impl FlowPanel {
     }
 
     fn editor_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let definition = self
             .definition
@@ -2676,7 +2683,7 @@ impl FlowPanel {
         let file = self.pending_delete.clone()?;
         let weak_confirm = cx.weak_entity();
         let weak_cancel = cx.weak_entity();
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         Some(
             MyDialog::new("flow-delete-confirm", "删除流程")
                 .open(true)
@@ -2709,6 +2716,7 @@ impl FlowPanel {
 
 impl Render for FlowPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::control::set_editor_busy("flow", self.editor_open || self.pending_delete.is_some());
         self.ensure_loaded(cx);
         self.apply_pending(window, cx);
         let open = self.workbench.read(cx).flow_open;

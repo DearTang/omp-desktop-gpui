@@ -16,18 +16,295 @@ impl Drop for WriterRelease {
     }
 }
 
+fn set_secret_path(root: &mut serde_json::Value, path: &str, secret: String) -> Result<(), String> {
+    let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("密钥路径不能为空".into());
+    }
+    if !root.is_object() {
+        *root = serde_json::json!({});
+    }
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        if !current.get(*part).is_some_and(serde_json::Value::is_object) {
+            current[*part] = serde_json::json!({});
+        }
+        current = current.get_mut(*part).expect("刚写入的对象");
+    }
+    current[parts[parts.len() - 1]] = serde_json::Value::String(secret);
+    Ok(())
+}
+
+fn read_stdin_line() -> Result<String, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| format!("读取标准输入失败：{error}"))?;
+    let value = line.trim_end_matches(['\r', '\n']).to_string();
+    if value.is_empty() {
+        return Err("标准输入未提供密钥".into());
+    }
+    Ok(value)
+}
+
+fn call_with_cold_start(
+    dirs: &omp_core::host::AppDirs,
+    request: omp_core::control_http::CallRequest,
+    auto_start: bool,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    match omp_core::control_http::call_remote(dirs, request.clone()) {
+        Ok(result) => Ok(result),
+        Err(first) => {
+            if !auto_start {
+                return Err(first);
+            }
+            // 服务文件还在但 pid 已死（崩溃/强杀残留）：清掉发现文件后冷启动，
+            // 否则会一直报连接失败直到手动删除文件。
+            if let Ok(info) = omp_core::control::read_service(dirs) {
+                if omp_core::control::pid_alive(info.pid) {
+                    return Err(first);
+                }
+                omp_core::control::remove_service(dirs);
+            }
+            let executable = std::env::current_exe()
+                .map_err(|error| format!("无法定位应用可执行文件：{error}"))?;
+            std::process::Command::new(executable)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|error| format!("冷启动应用失败：{error}"))?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            loop {
+                if std::time::Instant::now() > deadline {
+                    return Err(format!("等待应用启动超时（{timeout_secs}s）：{first}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let health = omp_core::control_http::CallRequest {
+                    action: "control.status".into(),
+                    args: serde_json::json!({}),
+                    tab_id: None,
+                    version: omp_core::control::PROTOCOL_VERSION,
+                };
+                if omp_core::control_http::call_remote(dirs, health).is_ok() {
+                    break;
+                }
+            }
+            omp_core::control_http::call_remote(dirs, request)
+        }
+    }
+}
+
+fn wait_for_job(
+    dirs: &omp_core::host::AppDirs,
+    initial: serde_json::Value,
+    auto_start: bool,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let Some(job_id) = initial.get("jobId").and_then(serde_json::Value::as_str) else {
+        return Ok(initial);
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let request = omp_core::control_http::CallRequest {
+            action: "control.jobs.get".into(),
+            args: serde_json::json!({ "id": job_id }),
+            tab_id: None,
+            version: omp_core::control::PROTOCOL_VERSION,
+        };
+        let job = call_with_cold_start(dirs, request, auto_start, 20)?;
+        match job.get("status").and_then(serde_json::Value::as_str) {
+            Some("succeeded") => return Ok(job),
+            Some("failed") | Some("cancelled") => {
+                let error = job
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("作业失败");
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("等待作业 {job_id} 超时（{timeout_secs}s）"));
+        }
+        // 轮询读动作也会写审计；1 秒间隔避免把审计文件刷爆。
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+    }
+}
+
+fn run_control_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) != Some("control") {
+        return None;
+    }
+    let mut action = String::new();
+    let mut payload = serde_json::json!({});
+    let mut tab_id = None;
+    let mut secrets: Vec<String> = Vec::new();
+    let mut wait = false;
+    let mut auto_start = true;
+    let mut timeout_secs: u64 = 120;
+    let mut index = 1;
+    let mut job_command: Option<String> = None;
+    let mut job_id: Option<String> = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--action" | "-a" => {
+                index += 1;
+                action = args.get(index).cloned().unwrap_or_default();
+            }
+            "--args" | "-d" => {
+                index += 1;
+                let raw = args.get(index).cloned().unwrap_or_default();
+                let parsed = if raw == "-" {
+                    let mut text = String::new();
+                    if let Err(error) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+                        println!("{}", serde_json::json!({"ok": false, "error": format!("读取标准输入失败：{error}")}));
+                        return Some(2);
+                    }
+                    serde_json::from_str(&text)
+                } else {
+                    serde_json::from_str(&raw)
+                };
+                match parsed {
+                    Ok(value) => payload = value,
+                    Err(error) => {
+                        println!("{}", serde_json::json!({"ok": false, "error": format!("参数不是合法 JSON：{error}")}));
+                        return Some(2);
+                    }
+                }
+            }
+            "--stdin-secret" => {
+                index += 1;
+                let path = args.get(index).cloned().unwrap_or_default();
+                if path.trim().is_empty() {
+                    println!("{}", serde_json::json!({"ok": false, "error": "缺少密钥字段路径"}));
+                    return Some(2);
+                }
+                secrets.push(path);
+            }
+            "--tab-id" => {
+                index += 1;
+                tab_id = args.get(index).cloned().filter(|value| !value.is_empty());
+            }
+            "--wait" => wait = true,
+            "--no-start" => auto_start = false,
+            "--timeout" => {
+                index += 1;
+                timeout_secs = args
+                    .get(index)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(120);
+            }
+            "--help" | "-h" => {
+                println!("用法：control --action <动作> [--args '<JSON>'|--args -] [--tab-id <会话ID>] [--stdin-secret <字段路径>]... [--wait] [--timeout 秒] [--no-start]");
+                println!("      control jobs list|get <作业ID>|cancel <作业ID>");
+                println!("示例：control --action control.capabilities");
+                println!("示例：echo sk-xxx | control --action models.providers.save --args '{{\"provider\":{{\"id\":\"openai\",\"apiKey\":\"\"}}}}' --stdin-secret provider.apiKey");
+                return Some(0);
+            }
+            other if other == "jobs" && action.is_empty() && job_command.is_none() => {
+                index += 1;
+                job_command = args.get(index).cloned();
+                if job_command.as_deref() == Some("get") || job_command.as_deref() == Some("cancel") {
+                    index += 1;
+                    job_id = args.get(index).cloned();
+                }
+            }
+            other if action.is_empty() && !other.starts_with('-') => action = other.to_string(),
+            other => {
+                println!("{}", serde_json::json!({"ok": false, "error": format!("未知参数：{other}")}));
+                return Some(2);
+            }
+        }
+        index += 1;
+    }
+    if let Some(sub) = job_command {
+        match sub.as_str() {
+            "list" => action = "control.jobs.list".into(),
+            "get" => {
+                let Some(id) = job_id else {
+                    println!("{}", serde_json::json!({"ok": false, "error": "缺少作业 ID"}));
+                    return Some(2);
+                };
+                action = "control.jobs.get".into();
+                payload = serde_json::json!({ "id": id });
+            }
+            "cancel" => {
+                let Some(id) = job_id else {
+                    println!("{}", serde_json::json!({"ok": false, "error": "缺少作业 ID"}));
+                    return Some(2);
+                };
+                action = "control.jobs.cancel".into();
+                payload = serde_json::json!({ "id": id });
+            }
+            other => {
+                println!("{}", serde_json::json!({"ok": false, "error": format!("未知作业子命令：{other}")}));
+                return Some(2);
+            }
+        }
+    }
+    if action.trim().is_empty() {
+        println!("{}", serde_json::json!({"ok": false, "error": "缺少 --action"}));
+        return Some(2);
+    }
+    for path in &secrets {
+        let secret = match read_stdin_line() {
+            Ok(secret) => secret,
+            Err(error) => {
+                println!("{}", serde_json::json!({"ok": false, "error": error}));
+                return Some(2);
+            }
+        };
+        if let Err(error) = set_secret_path(&mut payload, path, secret) {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+            return Some(2);
+        }
+    }
+    let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
+    let request = omp_core::control_http::CallRequest {
+        action,
+        args: payload,
+        tab_id,
+        version: omp_core::control::PROTOCOL_VERSION,
+    };
+    let result = call_with_cold_start(&dirs, request, auto_start, 20);
+    let result = match result {
+        Ok(value) if wait => wait_for_job(&dirs, value, auto_start, timeout_secs),
+        other => other,
+    };
+    let code = match result {
+        Ok(result) => {
+            println!("{}", serde_json::json!({"ok": true, "result": result}));
+            0
+        }
+        Err(error) => {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+            1
+        }
+    };
+    Some(code)
+}
+
 fn main() {
+    if let Some(code) = run_control_cli() {
+        std::process::exit(code);
+    }
     // 单实例：已有实例在运行时唤起其主窗口后直接退出，避免第二个进程进入只读模式。
     let Some(_instance_guard) = desktop_gpui::single_instance::acquire() else {
         return;
     };
     let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
     desktop_gpui::install_runtime(dirs.clone());
+    desktop_gpui::logging::init(dirs.clone());
     omp_core::engine_caps::prewarm();
     let _writer_release = WriterRelease(dirs);
 
     my_gpui_kit::application().run(|cx| {
         my_gpui_kit::init(cx);
+        // MyUI `FileTree` 与 kit 内置 lucide `list-tree` 同一几何，对齐 ompDesktop 侧栏/副窗图标。
+        my_gpui_kit::icons::register_icon(cx, "FileTree", "icons/list-tree.svg");
         my_gpui_shell::install_file_dialogs(cx);
         // Idle carets must not keep the native window painting twice a second.
         my_gpui_kit::base::Theme::global_mut(cx).cursor_blink =
@@ -96,5 +373,9 @@ fn main() {
         });
         window.detach_and_log_err(cx);
     });
+    if let Some(sink) = omp_core::host::telemetry() {
+        sink.shutdown();
+    }
+    desktop_gpui::logging::shutdown();
 }
 

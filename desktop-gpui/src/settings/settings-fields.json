@@ -675,6 +675,27 @@
       ]
     },
     {
+      "id": "general.runtime.untrustedProject",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "sessions",
+      "groupLabel": "会话",
+      "labelKey": "omp.untrustedProjectLabel",
+      "label": {
+        "zh": "不受信任项目安全模式",
+        "en": "Untrusted project mode"
+      },
+      "keywords": [
+        "不受信任项目",
+        "安全模式",
+        "untrusted project"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": []
+    },
+    {
       "id": "general.runtime.crossSessionMode",
       "domain": "general",
       "page": "general.runtime",
@@ -1484,6 +1505,26 @@
           "line": 1682
         }
       ]
+    },
+    {
+      "id": "appearance.layout.processDisplay",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "transcript",
+      "groupLabel": "会话过程",
+      "labelKey": "omp.processDisplay",
+      "label": {
+        "zh": "执行过程展示",
+        "en": "Process display"
+      },
+      "keywords": [
+        "执行过程展示",
+        "过程折叠",
+        "process display"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select"
     },
     {
       "id": "appearance.window.material",

@@ -226,7 +226,7 @@ pub struct BtwDialog {
     /// 追问目标话题 id（空串 = 新话题）。
     active_id: String,
     /// 输入框实体（渲染时按 key 缓存；订阅靠它做 Enter 发送）。
-    input: Option<Entity<gpui_component::input::TextareaState>>,
+    input: Option<Entity<my_gpui_kit::TextareaState>>,
     input_subscription: Option<Subscription>,
     /// 提问成功后需要清空输入框（清空需要 Window，事件回调里没有，交给渲染帧做）。
     pending_clear: bool,
@@ -298,22 +298,8 @@ impl BtwDialog {
                 ..
             } if command == "steer" && tag == "btw-inject-main" => {
                 match result {
-                    Ok(_) => my_gpui_kit::services::toast(
-                        cx,
-                        "已发送到主会话",
-                        my_gpui_kit::services::ToastOptions {
-                            kind: Some(my_gpui_kit::services::FeedbackKind::Success),
-                            ..Default::default()
-                        },
-                    ),
-                    Err(error) => my_gpui_kit::services::toast(
-                        cx,
-                        format!("发送失败：{error}"),
-                        my_gpui_kit::services::ToastOptions {
-                            kind: Some(my_gpui_kit::services::FeedbackKind::Error),
-                            ..Default::default()
-                        },
-                    ),
+                    Ok(_) => my_gpui_kit::services::toast_success(cx, "已发送到主会话"),
+                    Err(error) => my_gpui_kit::services::toast_error(cx, format!("发送失败：{error}")),
                 }
                 cx.notify();
             }
@@ -496,15 +482,15 @@ impl Render for BtwDialog {
         if open {
             self.load(cx);
         }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let workbench = self.workbench.clone();
         let view = cx.entity();
         let error = self.error.clone();
         let busy = self.busy();
         // 输入框用多行文本域：侧问常要写几行上下文，单行输入框写不下也看不清。
-        let input: Entity<gpui_component::input::TextareaState> =
+        let input: Entity<my_gpui_kit::TextareaState> =
             window.use_keyed_state("btw-input", cx, |window, cx| {
-                gpui_component::input::TextareaState::new(window, cx)
+                my_gpui_kit::TextareaState::new(window, cx)
             });
         // Enter 发送 / Shift+Enter 换行：与主输入栏同口径。
         input.update(cx, |state, cx| {
@@ -515,7 +501,7 @@ impl Render for BtwDialog {
             self.input_subscription = Some(cx.subscribe(
                 &input,
                 |this,
-                 input: Entity<gpui_component::input::TextareaState>,
+                 input: Entity<my_gpui_kit::TextareaState>,
                  event: &my_gpui_kit::component::input::InputEvent,
                  cx| {
                     match event {
@@ -666,7 +652,8 @@ impl Render for BtwDialog {
                                 "btw-stop-{id}"
                             )))
                             .label("停止")
-                            .ghost()
+                            .danger()
+                            .outline()
                             .small()
                             .on_click({
                                 let id = id.clone();
@@ -683,7 +670,8 @@ impl Render for BtwDialog {
                                 "btw-reply-{reply_id}"
                             )))
                             .label(if reply_active { "正在追问" } else { "追问" })
-                            .ghost()
+                            .secondary()
+                            .outline()
                             .small()
                             .on_click(move |_, cx| {
                                 let id = reply_id.clone();
@@ -725,13 +713,15 @@ impl Render for BtwDialog {
                             div()
                                 .flex()
                                 .items_center()
+                                .justify_end()
                                 .gap_2()
                                 .child(
                                     my_gpui_kit::MyButton::new(SharedString::from(format!(
                                         "btw-inject-{id}"
                                     )))
                                     .label("插入到输入框")
-                                    .ghost()
+                                    .secondary()
+                                    .outline()
                                     .small()
                                     .on_click({
                                         let text = inject.clone();
@@ -746,7 +736,7 @@ impl Render for BtwDialog {
                                         "btw-send-main-{id}"
                                     )))
                                     .label("发送到主会话")
-                                    .ghost()
+                                    .primary()
                                     .small()
                                     .on_click({
                                         let text = inject.clone();
@@ -890,16 +880,7 @@ impl Render for BtwDialog {
                                 view.update(cx, |this, cx| {
                                     let added = this.add_attachment_paths(paths);
                                     if added > 0 {
-                                        my_gpui_kit::services::toast(
-                                            cx,
-                                            format!("已添加 {added} 个附件"),
-                                            my_gpui_kit::services::ToastOptions {
-                                                kind: Some(
-                                                    my_gpui_kit::services::FeedbackKind::Success,
-                                                ),
-                                                ..Default::default()
-                                            },
-                                        );
+                                        my_gpui_kit::services::toast_success(cx, format!("已添加 {added} 个附件"));
                                     }
                                     cx.notify();
                                 });
@@ -936,16 +917,7 @@ impl Render for BtwDialog {
                             view.update(cx, |this, cx| {
                                 let added = this.add_attachment_paths(paths);
                                 if added > 0 {
-                                    my_gpui_kit::services::toast(
-                                        cx,
-                                        format!("已添加 {added} 个附件"),
-                                        my_gpui_kit::services::ToastOptions {
-                                            kind: Some(
-                                                my_gpui_kit::services::FeedbackKind::Success,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                    );
+                                    my_gpui_kit::services::toast_success(cx, format!("已添加 {added} 个附件"));
                                 }
                                 cx.notify();
                             });
@@ -973,7 +945,6 @@ impl Render for BtwDialog {
             my_gpui_kit::MyButton::new("btw-ask")
                 .label("提问")
                 .primary()
-                .small()
                 .disabled(busy)
                 .on_click({
                     let view = view.clone();
@@ -989,7 +960,6 @@ impl Render for BtwDialog {
             .size(my_gpui_kit::DialogSize::Lg)
             .hide_footer(true)
             .open(open)
-            .body_max_height(640.0)
             .on_close(move |_, cx| {
                 workbench_close.update(cx, |wb, cx| {
                     wb.btw_open = false;

@@ -17,8 +17,19 @@ use serde_yaml::{Mapping, Value as YamlValue};
 use crate::host::AppDirs;
 
 const MODELS_TIMEOUT: Duration = Duration::from_secs(40);
-const KNOWN_THINKING_LEVELS: [&str; 8] = [
+pub const KNOWN_THINKING_LEVELS: [&str; 9] = [
     "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
+];
+
+const OMP_EFFORT_ORDER: [&str; 7] = [
     "minimal",
     "low",
     "medium",
@@ -30,7 +41,7 @@ const KNOWN_THINKING_LEVELS: [&str; 8] = [
 
 static MODELS_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThinkingSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,7 +112,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEntry {
     pub id: String,
@@ -129,7 +140,7 @@ pub struct ModelEntry {
     pub extra: BTreeMap<String, JsonValue>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderEntry {
     pub id: String,
@@ -214,7 +225,7 @@ fn redact_value(value: &JsonValue) -> JsonValue {
     }
 }
 
-fn models_path(dirs: &AppDirs) -> Result<PathBuf, String> {
+pub fn models_path(dirs: &AppDirs) -> Result<PathBuf, String> {
     let dir = dirs.omp_dir()?;
     for name in ["models.yml", "models.yaml"] {
         let path = dir.join(name);
@@ -532,35 +543,97 @@ impl ThinkingSpec {
 impl ModelInfo {
     /// 与 Vue `thinkingLevelsFor` 同口径：不支持推理为空，否则 `off` + 已知档位。
     pub fn thinking_levels(&self) -> Vec<String> {
-        if !self.reasoning {
-            return Vec::new();
-        }
-        if self
-            .thinking
-            .as_ref()
-            .is_none_or(|spec| spec.efforts.is_empty())
-        {
-            return std::iter::once("off".to_string())
-                .chain(
-                    KNOWN_THINKING_LEVELS
-                        .iter()
-                        .filter(|level| **level != "off")
-                        .map(|level| level.to_string()),
-                )
-                .collect();
-        }
-        let mut levels = vec!["off".to_string()];
-        levels.extend(
-            self.thinking
-                .as_ref()
-                .unwrap()
-                .efforts
-                .iter()
-                .filter(|level| KNOWN_THINKING_LEVELS.contains(&level.as_str()))
-                .cloned(),
-        );
-        levels
+        thinking_levels_for(self.reasoning, self.thinking.as_ref())
     }
+}
+
+/// 由「是否支持推理 + 思考规格」取可选档位；模型列表与会话快照共用。
+pub fn thinking_levels_for(reasoning: bool, thinking: Option<&ThinkingSpec>) -> Vec<String> {
+    if !reasoning {
+        return Vec::new();
+    }
+    let efforts = thinking
+        .map(|spec| {
+            spec.efforts
+                .iter()
+                .filter(|level| is_known_thinking_level(level))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if efforts.is_empty() {
+        return KNOWN_THINKING_LEVELS.iter().map(|level| level.to_string()).collect();
+    }
+    let mut levels = vec!["off".to_string()];
+    levels.extend(efforts.into_iter().filter(|level| level != "off"));
+    levels
+}
+
+pub fn is_known_thinking_level(level: &str) -> bool {
+    KNOWN_THINKING_LEVELS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(level))
+}
+
+/// 兼容历史中文标签；其余值去空白转小写后原样交给 omp 校验。
+pub fn canonical_thinking_level(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed {
+        "关闭" => "off",
+        "低" | "中" | "高" => match trimmed {
+            "低" => "low",
+            "中" => "medium",
+            _ => "high",
+        },
+        other => other,
+    };
+    Some(mapped.to_ascii_lowercase())
+}
+
+/// 把期望档位收敛到可用清单：精确命中、off 恒成立，否则取不超过目标的最高档。
+pub fn normalize_thinking_level(requested: &str, available: &[String]) -> String {
+    let requested = canonical_thinking_level(requested).unwrap_or_else(|| "medium".into());
+    if available.is_empty() {
+        return requested;
+    }
+    if let Some(exact) = available
+        .iter()
+        .find(|level| level.eq_ignore_ascii_case(&requested))
+    {
+        return exact.clone();
+    }
+    if requested == "off" {
+        return "off".into();
+    }
+    // 不在等级表里的请求（如 "auto"）：与参考实现 indexOf === -1 同口径，
+    // 取不超过目标的最大档落到最低档，而不是误取最高档。
+    let target = OMP_EFFORT_ORDER
+        .iter()
+        .position(|level| *level == requested)
+        .map(|index| index as i32)
+        .unwrap_or(-1);
+    let order: Vec<&String> = OMP_EFFORT_ORDER
+        .iter()
+        .filter_map(|level| available.iter().find(|available| available.as_str() == *level))
+        .collect();
+    if order.is_empty() {
+        return available.first().cloned().unwrap_or_else(|| "medium".into());
+    }
+    let picked = order
+        .iter()
+        .take_while(|level| {
+            OMP_EFFORT_ORDER
+                .iter()
+                .position(|item| item == **level)
+                .is_some_and(|index| index as i32 <= target)
+        })
+        .last()
+        .copied()
+        .unwrap_or(order[0]);
+    picked.clone()
 }
 
 fn validate_provider(provider: &ProviderEntry) -> Result<(), String> {
@@ -962,6 +1035,29 @@ pub fn list_models(dirs: &AppDirs, cwd: &str) -> Result<Vec<ModelInfo>, String> 
         .collect()
 }
 
+/// models.yml 声明清单收紧口径（对齐 Tauri 版 filterDeclaredModels）：声明了 `models`
+/// 的供应商只保留声明 id，停用（`enabled: false`）的供应商整组剔除；未声明模型的
+/// 内置 / 覆盖型供应商照旧全量。omp 会把同名内置目录并进自定义供应商，这里负责收紧。
+pub fn allows_model(providers: &[ProviderEntry], provider: &str, id: &str) -> bool {
+    !providers.iter().any(|entry| {
+        entry.id == provider
+            && (entry.enabled == Some(false)
+                || (!entry.models.is_empty()
+                    && !entry.models.iter().any(|model| model.id == id)))
+    })
+}
+
+/// 目录条目按声明清单收紧。
+pub fn filter_declared_models(
+    models: Vec<ModelInfo>,
+    providers: &[ProviderEntry],
+) -> Vec<ModelInfo> {
+    models
+        .into_iter()
+        .filter(|model| allows_model(providers, &model.provider, &model.id))
+        .collect()
+}
+
 fn wait_with_timeout(mut child: std::process::Child) -> Result<std::process::Output, String> {
     let deadline = Instant::now() + MODELS_TIMEOUT;
     let stdout = child.stdout.take().map(|mut pipe| {
@@ -1010,7 +1106,7 @@ fn wait_with_timeout(mut child: std::process::Child) -> Result<std::process::Out
 
 /// `omp models --kind all --json` 实测要十几秒；缓存让首屏和模型下拉立刻有内容，
 /// 后台再跑一次实时目录覆盖。
-const MODELS_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ModelsCacheFile {
@@ -1031,7 +1127,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 读落盘模型目录：缺失、损坏或超过 24 小时返回 None。
+/// 读落盘模型目录：缺失、损坏或超过 30 分钟返回 None。
 pub fn read_models_cache(dirs: &AppDirs) -> Option<Vec<ModelInfo>> {
     let text = std::fs::read_to_string(models_cache_path(dirs)).ok()?;
     let cache: ModelsCacheFile = serde_json::from_str(&text).ok()?;
@@ -1326,6 +1422,21 @@ providers:
             .unwrap()
             .is_none());
         assert!(normalize_thinking(&serde_json::json!("low")).is_err());
+        assert_eq!(
+            normalize_thinking_level("xhigh", &["off".into(), "low".into(), "high".into()]),
+            "high"
+        );
+        assert_eq!(
+            normalize_thinking_level("minimal", &["off".into(), "low".into(), "high".into()]),
+            "low"
+        );
+        assert_eq!(normalize_thinking_level("auto", &["off".into(), "auto".into()]), "auto");
+        assert_eq!(
+            normalize_thinking_level("auto", &["low".into(), "medium".into(), "high".into()]),
+            "low",
+            "未知档（auto 不在 efforts 表里）应取最低档，不能误取最高档"
+        );
+        assert_eq!(canonical_thinking_level(" 高 ").as_deref(), Some("high"));
         let model = ModelInfo {
             id: "m".into(),
             reasoning: true,
@@ -1356,7 +1467,8 @@ providers:
                 "high",
                 "xhigh",
                 "max",
-                "persistent"
+                "persistent",
+                "auto"
             ]
         );
     }
@@ -1489,6 +1601,56 @@ mod models_cache_tests {
             r#"{"updated_at_ms":1,"models":[{"id":"old","provider":"p"}]}"#,
         )
         .unwrap();
-        assert!(read_models_cache(&dirs).is_none(), "超过 24 小时的缓存不采用");
+        assert!(read_models_cache(&dirs).is_none(), "超过 30 分钟的缓存不采用");
+    }
+}
+
+#[cfg(test)]
+mod declared_model_filter_tests {
+    use super::*;
+
+    fn provider(id: &str, models: &[&str], enabled: Option<bool>) -> ProviderEntry {
+        ProviderEntry {
+            id: id.into(),
+            enabled,
+            models: models
+                .iter()
+                .map(|id| ModelEntry {
+                    id: (*id).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn model(provider: &str, id: &str) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            provider: provider.into(),
+            selector: format!("{provider}/{id}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn declared_provider_keeps_only_declared_and_disabled_is_dropped() {
+        let providers = [
+            provider("zhipu", &["glm-5.4"], None),
+            provider("off", &[], Some(false)),
+            provider("override", &[], None),
+        ];
+        let models = vec![
+            model("zhipu", "glm-5.4"),
+            model("zhipu", "glm-4.5"),
+            model("off", "any"),
+            model("override", "anything"),
+            model("builtin", "other"),
+        ];
+        let kept: Vec<_> = filter_declared_models(models, &providers)
+            .into_iter()
+            .map(|model| model.selector)
+            .collect();
+        assert_eq!(kept, ["zhipu/glm-5.4", "override/anything", "builtin/other"]);
     }
 }

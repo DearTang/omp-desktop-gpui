@@ -267,6 +267,27 @@ impl CommandPalette {
                 UiEvent::ToggleTerminalDock,
             ),
             ("settings", "Setting", "设置", "", UiEvent::OpenSettings),
+            (
+                "restore-session",
+                "Aim",
+                "恢复上次中断",
+                "",
+                UiEvent::RestoreSession,
+            ),
+            (
+                "jobs",
+                "Collection",
+                "后台任务 / 服务",
+                "",
+                UiEvent::OpenJobs,
+            ),
+            (
+                "export-html",
+                "Document",
+                "导出会话 HTML",
+                "",
+                UiEvent::ExportSessionHtml,
+            ),
         ]
     }
 
@@ -472,8 +493,8 @@ fn row_child_indices(rows: &[PaletteRow]) -> Vec<usize> {
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = my_gpui_kit::palette(cx);
         if !self.workbench.read(cx).palette_open {
             return div().into_any_element();
         }
@@ -608,6 +629,9 @@ impl Render for CommandPalette {
                     view.update(cx, |this, cx| this.select_scope(item, window, cx));
                 })
         });
+        let top_gap = (window.viewport_size().height.as_f32() * 0.12).clamp(16.0, 96.0);
+        let list_h = (window.viewport_size().height.as_f32() - top_gap - 190.0).clamp(120.0, 360.0);
+        let list_scroll = self.scroll.clone();
         let overlay = div()
             .id("command-palette")
             .test_support()
@@ -616,7 +640,7 @@ impl Render for CommandPalette {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.0))
+            .pt(px(top_gap))
             .px(px(12.0))
             .bg(my_gpui_kit::with_alpha(p.scrim, 0.55))
             .occlude()
@@ -744,18 +768,36 @@ impl Render for CommandPalette {
                                 )
                             }),
                     )
-                    .child(
+                    .child(my_gpui_kit::ext::SmoothScroll::new(
+                        "command-palette-list-glide",
+                        &self.scroll,
                         div()
-                            .id("command-palette-list")
-                            .test_support()
-                            .role(Role::ListBox)
-                            .aria_label("命令面板结果")
-                            .max_h(px(360.0))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .py_1()
-                            .children(items),
-                    ),
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("command-palette-list")
+                                    .test_support()
+                                    .role(Role::ListBox)
+                                    .aria_label("命令面板结果")
+                                    .max_h(px(list_h))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .py_1()
+                                    .children(items),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(
+                                        my_gpui_kit::ext::thin_scrollbar(&list_scroll)
+                                            .mode(my_gpui_kit::ScrollbarMode::Always)
+                                            .viewport_from_layout(),
+                                    ),
+                            ),
+                    )),
             );
         overlay.into_any_element()
     }

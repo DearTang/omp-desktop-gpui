@@ -127,6 +127,8 @@ pub struct CrossSessionEvent {
     pub tab_id: String,
     pub cwd: String,
     pub title: String,
+    pub request_id: String,
+    pub method: String,
 }
 
 /// 解析 `cross-session://started` / `cross-session://awaiting-ui` 载荷；缺 tabId 或 cwd 返回 None。
@@ -146,6 +148,16 @@ pub fn parse_event(payload: &Value) -> Option<CrossSessionEvent> {
         tab_id: tab_id.to_string(),
         cwd: cwd.to_string(),
         title,
+        request_id: payload
+            .get("requestId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        method: payload
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     })
 }
 
@@ -156,10 +168,12 @@ pub fn awaiting_ui_notice(event: &CrossSessionEvent, project: &str) -> (String, 
     } else {
         event.title.clone()
     };
-    (
-        "跨项目协作会话等待确认".to_string(),
-        format!("「{title}」在项目「{project}」触发了审批或提问弹窗，点击打开该会话完成确认后继续。"),
-    )
+    let body = if event.method == "plan" {
+        format!("「{title}」在项目「{project}」产出了待确认计划，点击打开该会话查看并确认。")
+    } else {
+        format!("「{title}」在项目「{project}」触发了审批或提问弹窗，点击打开该会话完成确认后继续。")
+    };
+    ("跨项目协作会话等待确认".to_string(), body)
 }
 
 /// 跨会话扩展读取的配置环境变量（JSON `CrossSessionSyncConfig`）。
@@ -206,9 +220,33 @@ pub fn ensure_extension() -> Result<PathBuf, String> {
 
 /// 挂载跨会话扩展时传给 omp 进程的环境变量。
 pub fn attachment_env(config: &CrossSessionSyncConfig) -> Vec<(String, String)> {
+    attachment_env_with_bridge(config, &[])
+}
+
+/// 兼容原 JSON 配置，并附加桥注入的 Tauri 风格五变量。
+pub fn attachment_env_with_bridge(
+    config: &CrossSessionSyncConfig,
+    bridge_env: &[(String, String)],
+) -> Vec<(String, String)> {
     let payload =
         serde_json::to_string(&sync_payload(config)).unwrap_or_else(|_| "{}".to_string());
-    vec![(CROSS_SESSION_ENV_KEY.to_string(), payload)]
+    let mut env = vec![(CROSS_SESSION_ENV_KEY.to_string(), payload)];
+    env.extend(
+        bridge_env
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    crate::cross_session_bridge::URL_ENV_KEY
+                        | crate::cross_session_bridge::TOKEN_ENV_KEY
+                        | crate::cross_session_bridge::SOURCE_TAB_ENV_KEY
+                        | crate::cross_session_bridge::DEPTH_ENV_KEY
+                        | crate::cross_session_bridge::MAX_DEPTH_ENV_KEY
+                )
+            })
+            .cloned(),
+    );
+    env
 }
 
 #[cfg(test)]
@@ -324,10 +362,18 @@ mod tests {
         let (title, body) = awaiting_ui_notice(&event, "项目A");
         assert_eq!(title, "跨项目协作会话等待确认");
         assert!(body.contains("「任务」在项目「项目A」"));
+        let plan = CrossSessionEvent {
+            method: "plan".into(),
+            ..event
+        };
+        let (_, body) = awaiting_ui_notice(&plan, "项目A");
+        assert!(body.contains("待确认计划"));
         let untitled = CrossSessionEvent {
             tab_id: "t".into(),
             cwd: "D:/a".into(),
             title: String::new(),
+            request_id: String::new(),
+            method: String::new(),
         };
         let (_, body) = awaiting_ui_notice(&untitled, "项目A");
         assert!(body.starts_with("「项目A」在项目「项目A」"));

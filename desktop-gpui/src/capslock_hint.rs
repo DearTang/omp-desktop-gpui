@@ -77,14 +77,14 @@ pub fn focused_input(
     window: &mut my_gpui_kit::Window,
     cx: &mut my_gpui_kit::App,
 ) -> Option<FocusedInput> {
-    use gpui_component::WindowExt as _;
+    use my_gpui_kit::component::WindowExt as _;
     let state = window.focused_input(cx)?;
     let handle = state.focus_handle(cx);
     if !handle.is_focused(window) {
         return None;
     }
     let kind = match &state {
-        gpui_component::input::AnyInputState::Input(entity) => {
+        my_gpui_kit::component::input::AnyInputState::Input(entity) => {
             if entity.read(cx).presentation().is_masked() {
                 InputKind::Secret
             } else {

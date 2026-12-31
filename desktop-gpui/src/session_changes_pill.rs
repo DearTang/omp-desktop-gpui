@@ -497,6 +497,16 @@ impl SessionChangesPill {
         if self.session.is_empty() {
             return;
         }
+        // 会话进程已结束（被驱逐/停止）时不再发 RPC：否则每次失败清掉已见修订，变成 1s 死循环。
+        let alive = {
+            let wb = self.workbench.read(cx);
+            let id = wb.resolve_session_id(&self.session);
+            wb.alive.contains(&self.session) || wb.alive.contains(id)
+        };
+        if !alive {
+            self.snapshot_in_flight = false;
+            return;
+        }
         let task_id = self.session.clone();
         self.snapshot_seq += 1;
         self.snapshot_in_flight = true;
@@ -665,11 +675,11 @@ impl SessionChangesPill {
 }
 
 impl Render for SessionChangesPill {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_changes(cx);
         self.ensure_git(cx);
         self.flush_rpcs(cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let active = self.workbench.read(cx).active_id.is_some();
         if !active || self.changes.changes.is_empty() {
             if self.open {
@@ -852,6 +862,19 @@ impl Render for SessionChangesPill {
         if !self.stats_available {
             tips = tips.child(tip_note("Git 不可用，仅显示会话修改文件。", p.text_tertiary));
         }
+        let content_scroll: my_gpui_kit::ScrollHandle = window
+            .use_keyed_state("session-changes-pill-scroll", cx, |_, _| {
+                my_gpui_kit::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let tips = crate::overlay::scroll_area(
+            "session-changes-pill-content",
+            crate::overlay::overlay_content_height(window, 420.0),
+            &content_scroll,
+            tips,
+            cx,
+        );
         let popover = MyPopover::new("session-changes-pill-popover")
             .placement(PopoverPlacement::Top)
             .controlled()

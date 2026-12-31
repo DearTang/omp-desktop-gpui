@@ -6,9 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use my_gpui_kit::services::{toast, FeedbackKind, ToastOptions};
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, DialogSize, Entity,
+    ScrollableElement as _,
     InteractiveElement as _, IntoElement, MyButton, MyDialog, MyIconButton, MyInput, MyMenuItem,
     MyPopover, MyTree, MyTreeNode, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
@@ -118,25 +118,11 @@ fn workspace_key(root: &Path, path: &Path) -> String {
 }
 
 fn notify_error(cx: &mut App, message: &str) {
-    toast(
-        cx,
-        message,
-        ToastOptions {
-            kind: Some(FeedbackKind::Error),
-            ..Default::default()
-        },
-    );
+    my_gpui_kit::services::toast_error(cx, message);
 }
 
 fn notify_info(cx: &mut App, message: &str) {
-    toast(
-        cx,
-        message,
-        ToastOptions {
-            kind: Some(FeedbackKind::Success),
-            ..Default::default()
-        },
-    );
+    my_gpui_kit::services::toast_success(cx, message);
 }
 
 /// 校验新建 / 重命名的条目名：不能为空、不能含路径分隔符、不能是 `.` / `..`。
@@ -242,7 +228,7 @@ pub struct FileTreePanel {
     context_menu: Option<ContextMenuState>,
     context_seq: u64,
     dialog: Option<FileDialogState>,
-    dialog_input: Option<Entity<gpui_component::input::InputState>>,
+    dialog_input: Option<Entity<my_gpui_kit::InputState>>,
 }
 
 /// 从文件树拖进输入框的引用载荷（对应 Tauri `use-text-drag` 的 `@路径 ` 落点）。
@@ -418,7 +404,7 @@ impl FileTreePanel {
     ) {
         if self.dialog_input.is_none() {
             self.dialog_input = Some(
-                cx.new(|cx| gpui_component::input::InputState::new(window, cx)),
+                cx.new(|cx| my_gpui_kit::InputState::new(window, cx)),
             );
         }
         if let Some(input) = self.dialog_input.clone() {
@@ -594,13 +580,13 @@ impl Render for FileTreePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_root(cx);
         self.refresh_git(cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let view = cx.entity();
         let root = self.root.clone();
         let workbench = self.workbench.clone();
-        let filter: Entity<gpui_component::input::InputState> =
+        let filter: Entity<my_gpui_kit::InputState> =
             window.use_keyed_state("file-tree-filter", cx, |window, cx| {
-                gpui_component::input::InputState::new(window, cx)
+                my_gpui_kit::InputState::new(window, cx)
             });
         let query = filter.read(cx).value().to_lowercase();
         let searching = query.chars().count() >= 2;
@@ -700,6 +686,19 @@ impl Render for FileTreePanel {
                             }
                         }),
                 );
+                let branch_scroll: my_gpui_kit::ScrollHandle = window
+                    .use_keyed_state("file-tree-branch-scroll", cx, |_, _| {
+                        my_gpui_kit::ScrollHandle::new()
+                    })
+                    .read(cx)
+                    .clone();
+                let content = crate::overlay::scroll_area(
+                    "file-tree-branch-content",
+                    crate::overlay::overlay_content_height(window, 360.0),
+                    &branch_scroll,
+                    content,
+                    cx,
+                );
                 let weak_open = view.downgrade();
                 let popover = MyPopover::new("file-tree-branch-popover")
                     .open(self.branch_menu_open)
@@ -726,7 +725,7 @@ impl Render for FileTreePanel {
                 .flex_col()
                 .w_full()
                 .min_w_0()
-                .overflow_y_scroll();
+                .overflow_y_scrollbar();
             if self.matches.is_empty() {
                 results = results.child(
                     div()
@@ -810,7 +809,7 @@ impl Render for FileTreePanel {
                     let Some((is_dir, kind)) = kinds.get(node.id()) else {
                         return None;
                     };
-                    let p = _cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                    let p = my_gpui_kit::palette(_cx);
                     let color = match kind.as_deref() {
                         Some("deleted") => p.danger_text,
                         Some("added") => p.success_text,
@@ -853,7 +852,7 @@ impl Render for FileTreePanel {
                 })
                 .node_suffix(move |node, _window, cx| {
                     let (key, is_dir, reference) = suffixes.get(node.id())?.clone();
-                    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                    let p = my_gpui_kit::palette(cx);
                     let mut row = div().flex().items_center().gap_1();
                     if is_dir {
                         if let Some(dir) = dirs.get(&key) {
@@ -1246,7 +1245,7 @@ impl FilePreviewPanel {
 
 impl Render for FilePreviewPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let target = self.workbench.read(cx).preview_file.clone();
         let workbench = self.workbench.clone();
         let Some((path, line)) = target else {
@@ -1270,7 +1269,7 @@ impl Render for FilePreviewPanel {
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .px_2()
             .py_1()
             .text_xs()

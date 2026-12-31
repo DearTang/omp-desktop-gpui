@@ -216,7 +216,7 @@ impl Render for TerminalRunPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let summary = self.summary(cx);
         let weak: WeakEntity<Self> = cx.weak_entity();
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let title = summary
             .as_ref()
             .map(|summary| {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use my_gpui_kit::prelude::FluentBuilder as _;
 use my_gpui_kit::{
-    div, px, FontWeight, IntoElement, MyIcon, ParentElement as _, Styled as _,
+    div, px, tabular_digits, FontWeight, IntoElement, MyIcon, ParentElement as _, Styled as _,
 };
 use omp_core::catalog::SessionMeta;
 use omp_core::perf::{DaemonUnit, PerfSnapshot};
@@ -87,12 +87,19 @@ pub fn daemon_detail(unit: &DaemonUnit) -> String {
     }
 }
 
-/// 会话 id → 会话标题（含用户改名与「未命名会话 · 日期」回落，与侧栏同一份来源）。
-pub fn session_titles(
+/// 会话 id → 项目名 + 会话标题（含用户改名与「未命名会话 · 日期」回落，与侧栏同一份来源）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionLabel {
+    pub project: String,
+    pub title: String,
+}
+
+pub fn session_labels(
     sessions: &[SessionMeta],
     state: Option<&ProjectsState>,
-) -> HashMap<String, String> {
-    sessions
+    aliases: &HashMap<String, String>,
+) -> HashMap<String, SessionLabel> {
+    let mut labels: HashMap<String, SessionLabel> = sessions
         .iter()
         .map(|session| {
             let renamed = state
@@ -108,14 +115,32 @@ pub fn session_titles(
             } else {
                 title.to_string()
             };
-            (session.id.clone(), title)
+            let project = state
+                .and_then(|state| state.projects.get(&session.cwd))
+                .and_then(|meta| meta.name.as_deref())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| crate::sidebar_model::path_label(&session.cwd).to_string());
+            (
+                session.id.clone(),
+                SessionLabel { project, title },
+            )
         })
-        .collect()
+        .collect();
+    // 占用快照按进程注册键（新建会话迁移前的临时 tab id）记账，别名一并映射到同一标签。
+    for (temp, real) in aliases {
+        if let Some(label) = labels.get(real).cloned() {
+            labels.insert(temp.clone(), label);
+        }
+    }
+    labels
 }
 
-/// 明细里的一行：左侧名称、右侧用量。
+/// 明细里的一行：左侧名称（会话行带项目前缀）、右侧用量。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PerfRow {
+    pub project: String,
     pub name: String,
     pub size: String,
 }
@@ -142,7 +167,7 @@ pub struct PerfPanelModel {
 }
 
 /// 由快照组装面板数据：与 Tauri `AppPerfPanel.vue` 的分区、排序、截断规则一致。
-pub fn panel_model(snapshot: &PerfSnapshot, titles: &HashMap<String, String>) -> PerfPanelModel {
+pub fn panel_model(snapshot: &PerfSnapshot, labels: &HashMap<String, SessionLabel>) -> PerfPanelModel {
     let mut sessions: Vec<_> = snapshot.sessions.iter().collect();
     sessions.sort_by(|left, right| {
         right
@@ -154,13 +179,14 @@ pub fn panel_model(snapshot: &PerfSnapshot, titles: &HashMap<String, String>) ->
         .into_iter()
         .take(MAX_SESSION_ROWS)
         .map(|session| {
-            let title = titles
-                .get(&session.tab_id)
-                .map(|title| title.trim())
+            let label = labels.get(&session.tab_id);
+            let title = label
+                .map(|label| label.title.trim())
                 .filter(|title| !title.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| session.tab_id.clone());
             PerfRow {
+                project: label.map(|label| label.project.clone()).unwrap_or_default(),
                 name: title,
                 size: format_usage(session.working_set_bytes),
             }
@@ -188,6 +214,7 @@ pub fn panel_model(snapshot: &PerfSnapshot, titles: &HashMap<String, String>) ->
         .map(|category| PerfRow {
             name: format!("{}（{}）", category.name, category.process_count),
             size: format_usage(category.working_set_bytes),
+            ..Default::default()
         })
         .collect();
     let top = snapshot
@@ -196,6 +223,7 @@ pub fn panel_model(snapshot: &PerfSnapshot, titles: &HashMap<String, String>) ->
         .map(|process| PerfRow {
             name: process.name.clone(),
             size: format_usage(process.working_set_bytes),
+            ..Default::default()
         })
         .collect();
     PerfPanelModel {
@@ -229,26 +257,59 @@ fn rows_column(
         .flex_col()
         .gap(px(2.0))
         .children(rows.into_iter().map(move |row| {
-            let name = div()
+            let PerfRow {
+                project,
+                name,
+                size,
+            } = row;
+            // 会话行：项目名（三级色、最宽 96px 截断）+ 分隔点 + 会话标题（占满剩余宽度）。
+            let label = div()
+                .flex()
+                .items_baseline()
+                .gap(px(4.0))
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(p.text_secondary)
-                .when(mono_name, |this| this.font_family(crate::MONO_FONT_FAMILY))
-                .child(row.name);
+                .when(!project.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex_none()
+                            .max_w(px(96.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(project),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("·"),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .when(mono_name, |this| this.font_family(crate::MONO_FONT_FAMILY))
+                        .child(name),
+                );
             div()
                 .flex()
                 .items_baseline()
                 .gap_3()
-                .child(name)
+                .child(label)
                 .child(
                     div()
                         .flex_shrink_0()
                         .font_family(crate::MONO_FONT_FAMILY)
                         .text_xs()
                         .text_color(p.text_primary)
-                        .child(row.size),
+                        .font_features(tabular_digits())
+                        .child(size),
                 )
         }))
 }
@@ -292,6 +353,7 @@ fn daemon_column(rows: Vec<DaemonRow>, p: &my_gpui_kit::Palette) -> impl IntoEle
                         .font_family(crate::MONO_FONT_FAMILY)
                         .text_xs()
                         .text_color(p.text_tertiary)
+                        .font_features(tabular_digits())
                         .child(state),
                 )
         }))
@@ -300,7 +362,7 @@ fn daemon_column(rows: Vec<DaemonRow>, p: &my_gpui_kit::Palette) -> impl IntoEle
 /// 渲染明细面板（悬停浮层与「进程性能」对话框共用）。
 pub fn render_panel(
     snapshot: Option<&PerfSnapshot>,
-    titles: &HashMap<String, String>,
+    labels: &HashMap<String, SessionLabel>,
     p: &my_gpui_kit::Palette,
 ) -> my_gpui_kit::AnyElement {
     let Some(snapshot) = snapshot else {
@@ -310,7 +372,7 @@ pub fn render_panel(
             .child("等待首次性能采样…")
             .into_any_element();
     };
-    let model = panel_model(snapshot, titles);
+    let model = panel_model(snapshot, labels);
     let mut panel = div()
         .flex()
         .flex_col()
@@ -335,6 +397,7 @@ pub fn render_panel(
                         .font_family(crate::MONO_FONT_FAMILY)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .font_features(tabular_digits())
                         .child(model.total),
                 ),
         )
@@ -343,6 +406,7 @@ pub fn render_panel(
                 .font_family(crate::MONO_FONT_FAMILY)
                 .text_xs()
                 .text_color(p.text_tertiary)
+                .font_features(tabular_digits())
                 .child(model.commit),
         );
     if !model.sessions.is_empty() {
@@ -573,11 +637,23 @@ mod tests {
             },
             ..Default::default()
         };
-        let titles = HashMap::from([
-            ("tab-a".to_string(), "修复登录".to_string()),
-            ("tab-b".to_string(), "   ".to_string()),
+        let labels = HashMap::from([
+            (
+                "tab-a".to_string(),
+                SessionLabel {
+                    project: "项目甲".into(),
+                    title: "修复登录".into(),
+                },
+            ),
+            (
+                "tab-b".to_string(),
+                SessionLabel {
+                    project: String::new(),
+                    title: "   ".into(),
+                },
+            ),
         ]);
-        let model = panel_model(&snapshot, &titles);
+        let model = panel_model(&snapshot, &labels);
         assert_eq!(model.head, "资源占用 · 5 个进程");
         assert_eq!(model.total, "420 MB");
         assert_eq!(model.commit, "提交 600 MB");
@@ -585,10 +661,12 @@ mod tests {
             model.sessions,
             vec![
                 PerfRow {
+                    project: "项目甲".into(),
                     name: "修复登录".into(),
                     size: "100 MB".into()
                 },
                 PerfRow {
+                    project: String::new(),
                     name: "tab-b".into(),
                     size: "50 MB".into()
                 },
@@ -622,11 +700,13 @@ mod tests {
             vec![
                 PerfRow {
                     name: "引擎（3）".into(),
-                    size: "300 MB".into()
+                    size: "300 MB".into(),
+                    ..Default::default()
                 },
                 PerfRow {
                     name: "界面（1）".into(),
-                    size: "120 MB".into()
+                    size: "120 MB".into(),
+                    ..Default::default()
                 },
             ]
         );
@@ -634,7 +714,8 @@ mod tests {
             model.top,
             vec![PerfRow {
                 name: "bun.exe".into(),
-                size: "200 MB".into()
+                size: "200 MB".into(),
+                ..Default::default()
             }]
         );
     }
@@ -655,17 +736,19 @@ mod tests {
     }
 
     #[test]
-    fn session_titles_use_renamed_title_then_fallback() {
+    fn session_labels_use_renamed_title_and_project_name() {
         let sessions = vec![
             SessionMeta {
                 id: "s1".into(),
                 title: "原标题".into(),
+                cwd: "F:/work/alpha".into(),
                 timestamp: "2026-12-27T10:00:00".into(),
                 ..Default::default()
             },
             SessionMeta {
                 id: "s2".into(),
                 title: "".into(),
+                cwd: "F:/work/beta".into(),
                 timestamp: "2026-12-27T10:00:00".into(),
                 ..Default::default()
             },
@@ -674,11 +757,33 @@ mod tests {
         state
             .session_names
             .insert("s1".into(), "  改过的名字  ".into());
-        let titles = session_titles(&sessions, Some(&state));
-        assert_eq!(titles.get("s1").map(String::as_str), Some("改过的名字"));
-        assert_eq!(
-            titles.get("s2").map(String::as_str),
-            Some("未命名会话 · 2026-12-27")
+        state.projects.insert(
+            "F:/work/alpha".into(),
+            omp_core::sidebar_state::ProjectMeta {
+                path: "F:/work/alpha".into(),
+                name: Some("项目甲".into()),
+                ..Default::default()
+            },
         );
+        let mut aliases = HashMap::new();
+        aliases.insert("gpui-new-1".to_string(), "s1".to_string());
+        let labels = session_labels(&sessions, Some(&state), &aliases);
+        assert_eq!(
+            labels.get("s1"),
+            Some(&SessionLabel {
+                project: "项目甲".into(),
+                title: "改过的名字".into()
+            })
+        );
+        // 未命名的项目回落目录名。
+        assert_eq!(
+            labels.get("s2"),
+            Some(&SessionLabel {
+                project: "beta".into(),
+                title: "未命名会话 · 2026-12-27".into()
+            })
+        );
+        // 临时 tab id 经别名拿到真实会话的项目名与标题。
+        assert_eq!(labels.get("gpui-new-1"), labels.get("s1"));
     }
 }

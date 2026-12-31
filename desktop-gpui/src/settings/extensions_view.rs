@@ -1,13 +1,15 @@
 //! 扩展设置 6 页：MCP、技能、插件、命令与钩子、工具、子智能体。
 //!
-//! 只读写本地配置（`~/.omp`、项目 `.omp`），不联网、不启动进程；市场刷新与安装由 omp CLI 负责。
+//! 本地配置读写（`~/.omp`、项目 `.omp`）+ 插件/技能安装卸载委托 `omp plugin|skill` CLI（后台线程执行）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use my_gpui_kit::component::input::{InputEvent, InputState};
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, AnyElement, Context, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, TestSupportExt as _, Window,
+    div, input_state, prelude::FluentBuilder as _, px, AnyElement, AppContext as _, Context,
+    Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    Subscription, TestSupportExt as _, Window,
 };
 use omp_core::host::AppDirs;
 use omp_core::{expert_teams, mcp_config, plugin_market, skill_market};
@@ -15,6 +17,40 @@ use omp_core::{expert_teams, mcp_config, plugin_market, skill_market};
 use super::form::FormState;
 use super::model::Catalog;
 use super::state::SettingsState;
+
+/// 非空参数校验后返回去空白字符串。
+fn non_empty_arg(value: &str, empty_message: &'static str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        Err(empty_message.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// `omp plugin install <spec>` 参数（spec 作单个 argv，不经 shell 拼接）。
+pub(crate) fn plugin_install_args(spec: &str) -> Result<Vec<String>, String> {
+    let spec = non_empty_arg(spec, "请输入插件包名或路径")?;
+    Ok(vec!["plugin".into(), "install".into(), spec])
+}
+
+/// `omp plugin uninstall <name>` 参数。
+pub(crate) fn plugin_uninstall_args(name: &str) -> Result<Vec<String>, String> {
+    let name = non_empty_arg(name, "插件名不能为空")?;
+    Ok(vec!["plugin".into(), "uninstall".into(), name])
+}
+
+/// `omp skill install -g -y <spec>` 参数（全局安装 Skillshare 注册表技能）。
+pub(crate) fn skill_install_args(spec: &str) -> Result<Vec<String>, String> {
+    let spec = non_empty_arg(spec, "请输入注册表技能包名（如 @alice/pdf-tools）或本地路径")?;
+    Ok(vec![
+        "skill".into(),
+        "install".into(),
+        "-g".into(),
+        "-y".into(),
+        spec,
+    ])
+}
 
 /// 扩展域 6 个子页（与 settings-fields.json 的 extensions 域一致）。
 pub const EXTENSION_PAGES: [&str; 6] = [
@@ -562,7 +598,7 @@ impl McpPanel {
 
 impl Render for McpPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let mut root = section_card("MCP 服务器", p)
             .id("settings-mcp-panel")
@@ -791,6 +827,18 @@ pub struct SkillsPanel {
     error: Option<String>,
     notice: Option<String>,
     loaded: bool,
+    query: String,
+    search: Option<Entity<InputState>>,
+    search_subscription: Option<Subscription>,
+    form: FormState,
+    form_open: bool,
+    form_scope: String,
+    confirm_delete: Option<(String, String)>,
+    /// 注册表安装输入（`omp skill install`）。
+    install_spec: String,
+    install_input: Option<Entity<InputState>>,
+    install_subscription: Option<Subscription>,
+    busy: bool,
 }
 
 impl SkillsPanel {
@@ -803,6 +851,17 @@ impl SkillsPanel {
             error: None,
             notice: None,
             loaded: false,
+            query: String::new(),
+            search: None,
+            search_subscription: None,
+            form: FormState::default(),
+            form_open: false,
+            form_scope: "user".into(),
+            confirm_delete: None,
+            install_spec: String::new(),
+            install_input: None,
+            install_subscription: None,
+            busy: false,
         }
     }
 
@@ -846,10 +905,41 @@ impl SkillsPanel {
         };
     }
 
-    fn delete(&mut self, scope: &str, name: &str, cx: &mut Context<Self>) {
+    fn toggle(&mut self, name: &str, enabled: bool, cx: &mut Context<Self>) {
+        match omp_core::omp_config::set_skill_enabled(&self.dirs, name, enabled) {
+            Ok(_) => {
+                self.notice = Some(format!(
+                    "已{}技能：{name}",
+                    if enabled { "启用" } else { "禁用" }
+                ));
+                self.error = None;
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn request_delete(&mut self, name: &str, scope: &str, cx: &mut Context<Self>) {
+        self.confirm_delete = Some((name.to_string(), scope.to_string()));
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, cx: &mut Context<Self>) {
+        self.confirm_delete = None;
+        cx.notify();
+    }
+
+    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        let Some((name, scope)) = self.confirm_delete.take() else {
+            return;
+        };
         let cwd = self.cwd.trim();
         let cwd = (!cwd.is_empty()).then_some(cwd);
-        match skill_market::delete_skill(&self.dirs, cwd, scope, name) {
+        match skill_market::delete_skill(&self.dirs, cwd, &scope, &name) {
             Ok(()) => {
                 self.notice = Some(format!("已删除技能：{name}"));
                 self.error = None;
@@ -862,68 +952,403 @@ impl SkillsPanel {
         }
         cx.notify();
     }
+
+    fn toggle_form(&mut self, cx: &mut Context<Self>) {
+        self.form_open = !self.form_open;
+        if !self.form_open {
+            self.form.forget("skill-");
+        }
+        cx.notify();
+    }
+
+    fn save_form(&mut self, cx: &mut Context<Self>) {
+        let name = self.form.input_value(cx, "skill-name");
+        let description = self.form.input_value(cx, "skill-desc");
+        let content = self.form.textarea_value(cx, "skill-body");
+        let scope = self.form_scope.clone();
+        let cwd = self.cwd.trim();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        match skill_market::save_skill(&self.dirs, cwd, &scope, &name, &description, &content, None)
+        {
+            Ok(()) => {
+                self.notice = Some(format!("已保存技能：{}", name.trim()));
+                self.error = None;
+                self.form_open = false;
+                self.form.forget("skill-");
+                self.reload();
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 从 Skillshare 注册表安装技能：后台跑 `omp skill install -g -y <spec>`，完成后刷新本地技能列表。
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        let args = match skill_install_args(&self.install_spec) {
+            Ok(args) => args,
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        let spec = self.install_spec.trim().to_string();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(300),
+                        None,
+                        "技能安装",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.error = None;
+                        panel.notice = Some(format!("已安装技能：{spec}"));
+                    }
+                    Ok(out) => {
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                panel.reload();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn source_label(skill: &skill_market::SkillEntry) -> String {
+        match skill.source.as_str() {
+            "project" => "项目".into(),
+            "user" => "用户".into(),
+            "managed" => "自动习得".into(),
+            "agents" => "agents".into(),
+            "plugin" => match &skill.plugin_name {
+                Some(plugin) => format!("插件 · {plugin}"),
+                None => "插件".into(),
+            },
+            other => other.to_string(),
+        }
+    }
+}
+
+fn visibility_label(source: &str) -> String {
+    match source {
+        "claude" => "Claude".into(),
+        "plugin" => "插件".into(),
+        "agents" => "agents".into(),
+        "managed" => "自动习得".into(),
+        "user" => "用户".into(),
+        "project" => "项目".into(),
+        other => other.to_string(),
+    }
 }
 
 impl Render for SkillsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
+        if self.search.is_none() {
+            let search = input_state::input(window, cx, &self.query, "搜索技能名、描述或来源");
+            let subscription =
+                cx.subscribe(&search, |this: &mut Self, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    this.query = input_state::value(&input, cx);
+                    cx.notify();
+                });
+            self.search = Some(search);
+            self.search_subscription = Some(subscription);
+        }
+        let search_input = self.search.clone().expect("搜索框已创建");
         let mut root = section_card("已安装技能", p)
             .id("settings-skills-panel")
             .test_support();
-        if self.skills.is_empty() {
-            root = root.child(empty_hint("skills-empty", "尚未发现技能（~/.omp/agent/skills 或项目 .omp/skills）", p));
+        root = root.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child("来源：项目 > 用户 > 自动习得 > agents 兼容目录 > 插件；同名副本只显示生效条目并标出遮蔽来源。"),
+        );
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .child(my_gpui_kit::MyInput::new(&search_input)),
+                )
+                .child(
+                    my_gpui_kit::MyButton::new("skill-new-toggle")
+                        .label(if self.form_open { "取消新建" } else { "新建技能" })
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.toggle_form(cx));
+                                }
+                            }
+                        }),
+                ),
+        );
+        if self.install_input.is_none() {
+            let input = input_state::input(
+                window,
+                cx,
+                &self.install_spec,
+                "Skillshare 技能包名（如 @alice/pdf-tools）或本地路径",
+            );
+            let subscription =
+                cx.subscribe(&input, |this: &mut Self, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    this.install_spec = input_state::value(&input, cx);
+                    cx.notify();
+                });
+            self.install_input = Some(input);
+            self.install_subscription = Some(subscription);
         }
-        for skill in self.skills.clone() {
-            let scope = skill.source.clone();
-            let name = skill.name.clone();
+        let install_input = self.install_input.clone().expect("技能安装输入框已创建");
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(my_gpui_kit::MyInput::new(&install_input)))
+                .child(
+                    my_gpui_kit::MyButton::new("skill-install")
+                        .label(if self.busy { "安装中…" } else { "从注册表安装" })
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.start_install(cx));
+                                }
+                            }
+                        }),
+                ),
+        );
+        if self.form_open {
+            let name_input = self
+                .form
+                .input(window, cx, "skill-name", "", "技能名（ASCII 字母、数字、-、_、.）");
+            let desc_input = self.form.input(window, cx, "skill-desc", "", "描述");
+            let body_area = self
+                .form
+                .textarea(window, cx, "skill-body", "", "技能正文（Markdown）");
             root = root.child(
                 div()
-                    .id(format!("skill-row-{}", skill.name))
-                    .test_support()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap_2()
                     .p_2()
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(p.border_subtle)
+                    .child(my_gpui_kit::MyInput::new(&name_input).label("技能名"))
+                    .child(my_gpui_kit::MyInput::new(&desc_input).label("描述"))
+                    .child(my_gpui_kit::MyTextArea::new(&body_area).rows(5).label("正文"))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().truncate().child(skill.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_tertiary)
-                                    .truncate()
-                                    .child(skill.description.clone()),
-                            ),
+                        my_gpui_kit::MySelect::new("skill-form-scope")
+                            .option("user", "用户（~/.omp/agent/skills）")
+                            .option("project", "项目（当前工作区 .omp/skills）")
+                            .selected(Some(if self.form_scope == "project" { 1 } else { 0 }))
+                            .on_change({
+                                let weak = weak.clone();
+                                move |index, _, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.form_scope =
+                                                if index == 1 { "project".into() } else { "user".into() };
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }),
                     )
                     .child(
-                        my_gpui_kit::MyTag::new(if scope == "project" { "项目" } else { "用户" })
-                            .outline(),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new(format!("skill-delete-{}", skill.name))
-                            .label("删除")
-                            .small()
-                            .danger()
+                        my_gpui_kit::MyButton::new("skill-form-save")
+                            .label("保存技能")
+                            .primary()
                             .on_click({
                                 let weak = weak.clone();
-                                let scope = scope.clone();
-                                let name = name.clone();
                                 move |_, cx| {
                                     if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| panel.delete(&scope, &name, cx));
+                                        panel.update(cx, |panel, cx| panel.save_form(cx));
                                     }
                                 }
                             }),
                     ),
             );
+        }
+        let query = self.query.trim().to_lowercase();
+        let visible: Vec<skill_market::SkillEntry> = self
+            .skills
+            .iter()
+            .filter(|skill| {
+                query.is_empty()
+                    || skill.name.to_lowercase().contains(&query)
+                    || skill.description.to_lowercase().contains(&query)
+                    || Self::source_label(skill).to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+        if self.skills.is_empty() {
+            root = root.child(empty_hint(
+                "skills-empty",
+                "尚未发现技能（项目 .omp/skills、~/.omp/agent/skills、managed-skills、.agent(s)/skills 或插件）",
+                p,
+            ));
+        } else if visible.is_empty() {
+            root = root.child(empty_hint("skills-no-match", "没有匹配搜索条件的技能", p));
+        }
+        for skill in visible {
+            let name = skill.name.clone();
+            let source = skill.source.clone();
+            let deletable = matches!(source.as_str(), "user" | "managed");
+            let mut row = div()
+                .id(format!("skill-row-{}", skill.name))
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_2()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_sm().truncate().child(skill.name.clone()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .truncate()
+                                .child(skill.description.clone()),
+                        ),
+                )
+                .child(my_gpui_kit::MyTag::new(Self::source_label(&skill)).outline())
+                .when_some(skill.shadowed_by.clone(), |row, shadow| {
+                    let labels = shadow
+                        .split(", ")
+                        .map(visibility_label)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    row.child(
+                        my_gpui_kit::MyTag::new(format!("被遮蔽：{labels}")).outline(),
+                    )
+                })
+                .when(skill.disabled, |row| {
+                    row.child(
+                        my_gpui_kit::MyTag::new("已禁用")
+                            .tone(my_gpui_kit::MyTone::Warning),
+                    )
+                })
+                .child(
+                    my_gpui_kit::MyToggle::new(format!("skill-toggle-{}", skill.name))
+                        .label("启用")
+                        .checked(!skill.disabled)
+                        .on_change({
+                            let weak = weak.clone();
+                            let name = name.clone();
+                            move |checked, _, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.toggle(&name, checked, cx));
+                                }
+                            }
+                        }),
+                );
+            if deletable {
+                row = row.child(
+                    my_gpui_kit::MyButton::new(format!("skill-delete-{}", skill.name))
+                        .label("删除")
+                        .small()
+                        .danger()
+                        .on_click({
+                            let weak = weak.clone();
+                            let name = name.clone();
+                            let source = source.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.request_delete(&name, &source, cx)
+                                    });
+                                }
+                            }
+                        }),
+                );
+            }
+            root = root.child(row);
+            if self
+                .confirm_delete
+                .as_ref()
+                .is_some_and(|(confirm, scope)| confirm == &name && scope == &source)
+            {
+                root = root.child(
+                    div()
+                        .id(format!("skill-confirm-row-{name}"))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(format!("确认删除技能 {name}？此操作不可撤销。"))
+                        .child(
+                            my_gpui_kit::MyButton::new(format!("skill-confirm-delete-{name}"))
+                                .label("确认删除")
+                                .small()
+                                .danger()
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_, cx| {
+                                        if let Some(panel) = weak.upgrade() {
+                                            panel.update(cx, |panel, cx| panel.confirm_delete(cx));
+                                        }
+                                    }
+                                }),
+                        )
+                        .child(
+                            my_gpui_kit::MyButton::new(format!("skill-cancel-delete-{name}"))
+                                .label("取消")
+                                .small()
+                                .on_click({
+                                    let weak = weak.clone();
+                                    move |_, cx| {
+                                        if let Some(panel) = weak.upgrade() {
+                                            panel.update(cx, |panel, cx| panel.cancel_delete(cx));
+                                        }
+                                    }
+                                }),
+                        ),
+                );
+            }
         }
         let mut market = section_card("技能市场（缓存）", p)
             .id("settings-skill-market")
@@ -969,7 +1394,7 @@ impl Render for SkillsPanel {
             div()
                 .text_xs()
                 .text_color(p.text_tertiary)
-                .child("SkillMarketPanel 的安装/刷新动作由 omp CLI 完成，GPUI 仅展示缓存与本地技能（降级登记）。"),
+                .child("支持从注册表安装（omp skill install -g）；市场缓存刷新仍由 omp CLI 负责。"),
         );
         root = root.child(market);
         root = root.when_some(self.error.clone(), |root, error| {
@@ -994,6 +1419,13 @@ pub struct PluginsPanel {
     error: Option<String>,
     notice: Option<String>,
     loaded: bool,
+    /// 插件安装输入（`omp plugin install`）。
+    install_spec: String,
+    install_input: Option<Entity<InputState>>,
+    install_subscription: Option<Subscription>,
+    busy: bool,
+    /// 待确认卸载的插件名。
+    confirm_uninstall: Option<String>,
 }
 
 impl PluginsPanel {
@@ -1008,6 +1440,11 @@ impl PluginsPanel {
             error: None,
             notice: None,
             loaded: false,
+            install_spec: String::new(),
+            install_input: None,
+            install_subscription: None,
+            busy: false,
+            confirm_uninstall: None,
         }
     }
 
@@ -1045,6 +1482,120 @@ impl PluginsPanel {
             }
         };
         self.teams = expert_teams::list_expert_teams(&self.dirs, None);
+    }
+
+    /// 安装插件：后台跑 `omp plugin install <spec>`，完成后刷新本地清单。
+    fn start_install(&mut self, cx: &mut Context<Self>) {
+        let args = match plugin_install_args(&self.install_spec) {
+            Ok(args) => args,
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        let spec = self.install_spec.trim().to_string();
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(300),
+                        None,
+                        "插件安装",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.error = None;
+                        panel.notice = Some(format!("已安装插件：{spec}"));
+                    }
+                    Ok(out) => {
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                panel.reload();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn request_uninstall(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.confirm_uninstall = Some(name.to_string());
+        cx.notify();
+    }
+
+    fn cancel_uninstall(&mut self, cx: &mut Context<Self>) {
+        self.confirm_uninstall = None;
+        cx.notify();
+    }
+
+    /// 确认后卸载：后台跑 `omp plugin uninstall <name>`，完成后刷新本地清单。
+    fn confirm_uninstall(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.confirm_uninstall.take() else {
+            return;
+        };
+        let args = match plugin_uninstall_args(&name) {
+            Ok(args) => args,
+            Err(error) => {
+                self.error = Some(error);
+                self.notice = None;
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(300),
+                        None,
+                        "插件卸载",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.error = None;
+                        panel.notice = Some(format!("已卸载插件：{name}"));
+                    }
+                    Ok(out) => {
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                panel.reload();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn toggle(&mut self, plugin: &plugin_market::InstalledPlugin, enabled: bool, cx: &mut Context<Self>) {
@@ -1099,12 +1650,50 @@ impl PluginsPanel {
 }
 
 impl Render for PluginsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let mut root = section_card("已安装插件", p)
             .id("settings-plugins-panel")
             .test_support();
+        if self.install_input.is_none() {
+            let input = input_state::input(
+                window,
+                cx,
+                &self.install_spec,
+                "插件包名 / 路径 / 市场插件名（omp plugin install）",
+            );
+            let subscription =
+                cx.subscribe(&input, |this: &mut Self, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    this.install_spec = input_state::value(&input, cx);
+                    cx.notify();
+                });
+            self.install_input = Some(input);
+            self.install_subscription = Some(subscription);
+        }
+        let install_input = self.install_input.clone().expect("插件安装输入框已创建");
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(my_gpui_kit::MyInput::new(&install_input)))
+                .child(
+                    my_gpui_kit::MyButton::new("plugin-install")
+                        .label(if self.busy { "处理中…" } else { "安装插件" })
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.start_install(cx));
+                                }
+                            }
+                        }),
+                ),
+        );
         if self.installed.is_empty() {
             root = root.child(empty_hint("plugins-empty", "尚未安装插件（~/.omp/plugins/installed_plugins.json）", p));
         }
@@ -1182,6 +1771,23 @@ impl Render for PluginsPanel {
                                         }
                                     }
                                 }),
+                        )
+                        .child(
+                            my_gpui_kit::MyButton::new(format!("plugin-uninstall-{}", plugin.key))
+                                .label("卸载")
+                                .small()
+                                .danger()
+                                .on_click({
+                                    let weak = weak.clone();
+                                    let name = plugin.name.clone();
+                                    move |_, cx| {
+                                        if let Some(panel) = weak.upgrade() {
+                                            panel.update(cx, |panel, cx| {
+                                                panel.request_uninstall(&name, cx)
+                                            });
+                                        }
+                                    }
+                                }),
                         ),
                 );
             if selected {
@@ -1199,6 +1805,51 @@ impl Render for PluginsPanel {
                 );
             }
             root = root.child(row);
+            if self.confirm_uninstall.as_deref() == Some(plugin.name.as_str()) {
+                root = root.child(
+                    div()
+                        .id(format!("plugin-confirm-uninstall-{}", plugin.key))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .child(format!("确认卸载插件 {}？此操作不可撤销。", plugin.name))
+                        .child(
+                            my_gpui_kit::MyButton::new(format!(
+                                "plugin-confirm-uninstall-btn-{}",
+                                plugin.key
+                            ))
+                            .label("确认卸载")
+                            .small()
+                            .danger()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.confirm_uninstall(cx));
+                                    }
+                                }
+                            }),
+                        )
+                        .child(
+                            my_gpui_kit::MyButton::new(format!(
+                                "plugin-cancel-uninstall-{}",
+                                plugin.key
+                            ))
+                            .label("取消")
+                            .small()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.cancel_uninstall(cx));
+                                    }
+                                }
+                            }),
+                        ),
+                );
+            }
         }
         let mut market = section_card("插件市场（缓存）", p)
             .id("settings-plugin-market")
@@ -1422,7 +2073,7 @@ impl CommandsPanel {
 
 impl Render for CommandsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let mut root = section_card("斜杠命令", p)
             .id("settings-commands-panel")
             .test_support();
@@ -1545,7 +2196,7 @@ impl ToolsPanel {
 
 impl Render for ToolsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let mut root = section_card("自定义工具", p)
             .id("settings-tools-panel")
             .test_support();
@@ -1643,7 +2294,7 @@ impl SubagentsPanel {
 
 impl Render for SubagentsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let mut root = section_card("子智能体", p)
             .id("settings-subagents-panel")
             .test_support();
@@ -1818,10 +2469,95 @@ mod tests {
     }
 
     #[test]
+    fn cli_arg_builders_reject_empty_and_keep_spec_single_arg() {
+        assert_eq!(
+            plugin_install_args("  @scope/pkg  ").unwrap(),
+            vec!["plugin", "install", "@scope/pkg"]
+        );
+        assert_eq!(
+            plugin_uninstall_args("my-plugin").unwrap(),
+            vec!["plugin", "uninstall", "my-plugin"]
+        );
+        assert_eq!(
+            skill_install_args("@alice/pdf-tools  local").unwrap(),
+            vec!["skill", "install", "-g", "-y", "@alice/pdf-tools  local"]
+        );
+        assert!(plugin_install_args("   ").is_err());
+        assert!(plugin_uninstall_args("").is_err());
+        assert!(skill_install_args("").is_err());
+    }
+
+    #[test]
     fn mcp_panel_starts_unloaded() {
         let temp = tempfile::tempdir().unwrap();
         let panel = McpPanel::new(&dirs(temp.path()));
         assert!(!panel.is_loaded());
         assert!(panel.cwd().is_empty());
+    }
+
+    #[my_gpui_kit::test]
+    fn skills_panel_renders_sources_search_form_and_confirm_delete(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let user_skill = temp.path().join(".omp/agent/skills/alpha");
+        fs::create_dir_all(&user_skill).unwrap();
+        fs::write(
+            user_skill.join("SKILL.md"),
+            "---\nname: alpha\ndescription: 用户技能\n---\n",
+        )
+        .unwrap();
+        let managed = temp.path().join(".omp/agent/managed-skills/beta");
+        fs::create_dir_all(&managed).unwrap();
+        fs::write(
+            managed.join("SKILL.md"),
+            "---\nname: beta\ndescription: 自动习得\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join(".omp/agent/config.yml"),
+            "disabledExtensions:\n  - skill:beta\n",
+        )
+        .unwrap();
+        cx.update(|app| my_gpui_kit::init(app));
+        let panel = cx.new(|_| SkillsPanel::new(&dirs));
+        let window = cx
+            .open_window(
+                my_gpui_kit::size(my_gpui_kit::px(900.0), my_gpui_kit::px(700.0)),
+                |window, cx| my_gpui_kit::component::Root::new(panel.clone(), window, cx),
+            )
+            .into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+            window.render_frame(cx);
+            assert!(window.try_find("skill-row-alpha").is_some());
+            assert!(window.try_find("skill-row-beta").is_some());
+            assert!(panel
+                .read(cx)
+                .skills
+                .iter()
+                .any(|skill| skill.name == "alpha" && !skill.disabled));
+            assert!(panel
+                .read(cx)
+                .skills
+                .iter()
+                .any(|skill| skill.name == "beta" && skill.disabled));
+
+            window.click("skill-new-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("skill-form-save").is_some());
+
+            window.click("skill-delete-alpha", cx);
+            window.render_frame(cx);
+            assert!(panel.read(cx).confirm_delete.is_some());
+            assert!(window.try_find("skill-confirm-delete-alpha").is_some());
+            window.click("skill-cancel-delete-alpha", cx);
+            window.render_frame(cx);
+            assert!(panel.read(cx).confirm_delete.is_none());
+        })
+        .unwrap();
     }
 }

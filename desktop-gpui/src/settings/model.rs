@@ -28,6 +28,8 @@ pub struct Label {
 pub struct Domain {
     pub id: String,
     pub label: Label,
+    #[serde(default)]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -35,6 +37,8 @@ pub struct Page {
     pub id: String,
     pub domain: String,
     pub label: Label,
+    #[serde(default)]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -73,7 +77,7 @@ impl Catalog {
         let table: Table = serde_json::from_str(text).expect("settings metadata must parse");
         assert_eq!(table.domains.len(), 6);
         assert_eq!(table.pages.len(), 35);
-        assert_eq!(table.fields.len(), 149);
+        assert_eq!(table.fields.len(), 151);
         assert!(table.fields.iter().all(|field| {
             table
                 .pages
@@ -188,7 +192,7 @@ mod tests {
         assert!(!catalog.search("自动重试", Language::Zh).is_empty());
         assert!(!catalog.search("界面字号", Language::Zh).is_empty());
         assert!(!catalog.search("proxy port", Language::En).is_empty());
-        assert!(catalog.search("", Language::Zh).len() == 149);
+        assert!(catalog.search("", Language::Zh).len() == 151);
     }
 
     #[test]

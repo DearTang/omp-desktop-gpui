@@ -1,15 +1,17 @@
 //! 紧凑右键菜单：固定 188px 宽、28px 行高、分组分隔线、二级色板与键盘导航。
 //! 取代上游 PopupMenu 在侧栏里偏宽偏高的默认形态，数据模型沿用 [`MyMenuItem`]。
 
+use std::cell::Cell;
 use std::rc::Rc;
 
+use my_gpui_kit::base::ElementExt as _;
 use my_gpui_kit::prelude::FluentBuilder as _;
 use my_gpui_kit::services::{clear_escape_handler, register_escape_handler};
 use my_gpui_kit::{
-    anchored, deferred, div, point, px, AnyElement, App, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KitConfig, MyIcon, MyMenuItem,
-    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    anchored, deferred, div, point, px, AnyElement, App, Bounds, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, MyIcon,
+    MyMenuItem, ParentElement as _, Pixels, RenderOnce, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 
 const DEFAULT_WIDTH: f32 = 188.0;
@@ -310,7 +312,7 @@ impl CompactMenu {
 
 impl RenderOnce for CompactMenu {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let p = cx.global::<KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let menu_id = self.id.to_string();
         let escape_id = format!("{menu_id}-menu");
         let state_key = self
@@ -376,6 +378,24 @@ impl RenderOnce for CompactMenu {
         let sub_active = state.read(cx).sub_active;
         let viewport = window.viewport_size();
         let max_height = (viewport.height.as_f32() - 24.0).max(96.0);
+        let (x, y) = self.position;
+        let main_width = self.width;
+        let x_snap = x
+            .min((viewport.width.as_f32() - main_width - 8.0).max(8.0))
+            .max(8.0);
+        let main_scroll: ScrollHandle = window
+            .use_keyed_state(format!("{menu_id}-main-scroll"), cx, |_, _| {
+                ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let sub_scroll: ScrollHandle = window
+            .use_keyed_state(format!("{menu_id}-sub-scroll"), cx, |_, _| {
+                ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        let submenu_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
 
         let rows = self.items.iter().enumerate().map(|(index, item)| {
             if item.separator {
@@ -556,31 +576,75 @@ impl RenderOnce for CompactMenu {
                     others.push(row.into_any_element());
                 }
             }
+            let others_len = others.len();
+            let chips_len = chips.len();
+            let chip_rows = if chips_len == 0 { 0 } else { (chips_len + 1) / 2 };
+            let est_h = PANEL_PADDING * 2.0
+                + others_len as f32 * (ROW_HEIGHT + ROW_GAP)
+                + chip_rows as f32 * (SUBMENU_CHIP_HEIGHT + 2.0);
+            let sub_max_h = est_h
+                .min(viewport.height.as_f32() - 16.0)
+                .max(96.0);
+            let sub_y = (y + offset)
+                .min((viewport.height.as_f32() - 8.0 - sub_max_h).max(8.0))
+                .max(8.0);
+            let right = x_snap + main_width + 4.0;
+            let sub_x = if right + SUBMENU_WIDTH <= viewport.width.as_f32() - 8.0 {
+                right
+            } else {
+                (x_snap - SUBMENU_WIDTH - 4.0).max(8.0)
+            };
+            let sub_scroll = sub_scroll.clone();
+            let sub_bounds = submenu_bounds.clone();
             Some(
-                div()
-                    .id(format!("{menu_id}-submenu"))
-                    .test_support()
-                    .role(Role::Menu)
-                    .flex()
-                    .flex_col()
-                    .gap(px(ROW_GAP))
-                    .p(px(PANEL_PADDING))
-                    .mt(px(offset))
-                    .w(px(SUBMENU_WIDTH))
-                    .rounded(px(PANEL_RADIUS))
-                    .bg(p.bg_overlay)
-                    .border_1()
-                    .border_color(p.border_base)
-                    .when(palette_children && !chips.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(2.0))
-                                .children(chips),
-                        )
-                    })
-                    .children(others),
+                anchored()
+                    .position(point(px(sub_x), px(sub_y)))
+                    .snap_to_window()
+                    .child(
+                        div()
+                            .on_prepaint(move |bounds, _, _| sub_bounds.set(Some(bounds)))
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id(format!("{menu_id}-submenu"))
+                                    .test_support()
+                                    .role(Role::Menu)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(ROW_GAP))
+                                    .p(px(PANEL_PADDING))
+                                    .w(px(SUBMENU_WIDTH))
+                                    .max_h(px(sub_max_h))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&sub_scroll)
+                                    .rounded(px(PANEL_RADIUS))
+                                    .bg(p.bg_overlay)
+                                    .border_1()
+                                    .border_color(p.border_base)
+                                    .when(palette_children && !chips.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(2.0))
+                                                .children(chips),
+                                        )
+                                    })
+                                    .children(others),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(
+                                        my_gpui_kit::ext::thin_scrollbar(&sub_scroll)
+                                            .mode(my_gpui_kit::ScrollbarMode::Always)
+                                            .viewport_from_layout(),
+                                    ),
+                            ),
+                    ),
             )
         });
 
@@ -598,30 +662,51 @@ impl RenderOnce for CompactMenu {
             .flex_col()
             .gap(px(ROW_GAP))
             .p(px(PANEL_PADDING))
-            .w(px(self.width))
+            .w(px(main_width))
             .max_h(px(max_height))
             .overflow_y_scroll()
+            .track_scroll(&main_scroll)
             .rounded(px(PANEL_RADIUS))
             .bg(p.bg_overlay)
             .border_1()
             .border_color(p.border_base)
             .children(rows);
+        let main_panel = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(main_panel)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(
+                        my_gpui_kit::ext::thin_scrollbar(&main_scroll)
+                            .mode(my_gpui_kit::ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+            );
 
         let out_state = state.clone();
         let out_escape = escape_id.clone();
+        let out_submenu_bounds = submenu_bounds.clone();
         let wrapper = div()
             .id(format!("{menu_id}-wrap"))
+            .relative()
             .flex()
-            .items_start()
-            .gap(px(4.0))
+            .flex_col()
             .occlude()
-            .on_mouse_down_out(move |_, window, cx| {
+            .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
+                if let Some(bounds) = out_submenu_bounds.get() {
+                    if bounds.contains(&event.position) {
+                        return;
+                    }
+                }
                 close_menu(&out_state, &out_escape, window, cx);
             })
             .child(main_panel)
             .when_some(submenu_panel, |this, panel| this.child(panel));
 
-        let (x, y) = self.position;
         deferred(
             anchored()
                 .position(point(px(x), px(y)))

@@ -31,7 +31,7 @@ impl SessionInfoBar {
 
 impl Render for SessionInfoBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let workbench = self.workbench.clone();
         let view = cx.entity();
         let (session, persona, running, display_title) = {
@@ -63,9 +63,9 @@ impl Render for SessionInfoBar {
         };
         let weak = workbench.clone();
         let editing = self.editing;
-        let name_input: Entity<gpui_component::input::InputState> =
+        let name_input: Entity<my_gpui_kit::InputState> =
             window.use_keyed_state("session-info-name", cx, |window, cx| {
-                gpui_component::input::InputState::new(window, cx)
+                my_gpui_kit::InputState::new(window, cx)
             });
         if !editing && name_input.read(cx).value() != display_title {
             name_input.update(cx, |input, cx| {
@@ -210,7 +210,7 @@ impl Render for SessionInfoBar {
                                 // 否则目录扫描会把名字冲回「未命名会话」。
                                 let workbench = this.workbench.clone();
                                 workbench.update(cx, |wb, cx| {
-                                    wb.rename(id.clone(), name);
+                                    wb.rename(id.clone(), name, cx);
                                     cx.notify();
                                 });
                                 cx.notify();
@@ -290,9 +290,7 @@ impl Render for SessionInfoBar {
                                 move |_, cx| {
                                     let id = id.clone();
                                     weak_confirm.update(cx, |wb, cx| {
-                                        wb.actor.send(crate::session_actor::Command::Shutdown {
-                                            task_id: id,
-                                        });
+                                        wb.shutdown_session(&id);
                                         wb.active_id = None;
                                         wb.active_cwd = None;
                                         wb.show_welcome(None, cx);

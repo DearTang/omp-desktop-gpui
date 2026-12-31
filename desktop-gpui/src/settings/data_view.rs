@@ -1,6 +1,5 @@
 //! 数据与系统：回收站、配置目录、应用控制、关于与配额。
 
-use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 
 use my_gpui_kit::{
@@ -9,9 +8,7 @@ use my_gpui_kit::{
 };
 use omp_core::app_control::{self, AppControlSettings};
 use omp_core::host::AppDirs;
-use omp_core::quota::{self, QuotaQueryTrace, QuotaSource};
 use omp_core::sidebar_state::ProjectsState;
-use serde_json::Value;
 
 use crate::StatusSnapshot;
 
@@ -225,7 +222,8 @@ impl RecyclePanel {
             cx.notify();
             return;
         }
-        let values = self.values.clone();
+        // 只写 ProjectsState 自己的字段；settings 用磁盘最新值，避免旧快照把主题等覆盖回去。
+        let values = store::load(&self.dirs).unwrap_or_else(|_| self.values.clone());
         match state
             .save(&self.dirs)
             .and_then(|_| store::save(&self.dirs, &values))
@@ -253,7 +251,7 @@ impl RecyclePanel {
 impl Render for RecyclePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_gc(cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let state = self.state.clone();
         let retention = self.form.input(
@@ -594,7 +592,7 @@ impl Render for ConfigDirPanel {
         if !self.loaded {
             self.load();
         }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let omp_dir = self
             .dirs
             .omp_dir()
@@ -806,7 +804,7 @@ impl AppControlPanel {
 
 impl Render for AppControlPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let mut root = div()
             .id("settings-app-control-panel")
@@ -1034,7 +1032,7 @@ impl AboutPanel {
 impl Render for AboutPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll(cx);
-        let pal = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let pal = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let omp_version = crate::home_dialogs::about_omp_version(&self.status);
         let mut root = div()
@@ -1283,477 +1281,6 @@ impl Render for AboutPanel {
     }
 }
 
-/// 配额源管理与试查询（不联网）。
-pub struct QuotaPanel {
-    dirs: AppDirs,
-    sources: Vec<QuotaSource>,
-    selected: Option<String>,
-    draft: QuotaSource,
-    is_new: bool,
-    form: FormState,
-    trace: Option<QuotaQueryTrace>,
-    vars_text: String,
-    error: Option<String>,
-    notice: Option<String>,
-    loaded: bool,
-}
-
-impl QuotaPanel {
-    pub fn new(dirs: &AppDirs) -> Self {
-        Self {
-            dirs: dirs.clone(),
-            sources: Vec::new(),
-            selected: None,
-            draft: QuotaSource::default(),
-            is_new: false,
-            form: FormState::default(),
-            trace: None,
-            vars_text: String::new(),
-            error: None,
-            notice: None,
-            loaded: false,
-        }
-    }
-
-    pub fn is_loaded(&self) -> bool {
-        self.loaded
-    }
-
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.loaded = true;
-        self.error = None;
-        self.notice = None;
-        self.form.forget("quota-");
-        self.trace = None;
-        match quota::load_sources(&self.dirs) {
-            Ok(sources) => self.sources = sources,
-            Err(error) => {
-                self.error = Some(error);
-                self.sources.clear();
-            }
-        }
-        self.selected = self.sources.first().map(|source| source.provider_id.clone());
-        self.draft = self
-            .selected
-            .as_ref()
-            .and_then(|id| {
-                self.sources
-                    .iter()
-                    .find(|source| &source.provider_id == id)
-                    .cloned()
-            })
-            .unwrap_or_default();
-        self.is_new = self.selected.is_none();
-        cx.notify();
-    }
-
-    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.selected = Some(id.to_string());
-        self.draft = self
-            .sources
-            .iter()
-            .find(|source| source.provider_id == id)
-            .cloned()
-            .unwrap_or_default();
-        self.is_new = false;
-        self.form.forget("quota-");
-        self.trace = None;
-        self.vars_text.clear();
-        cx.notify();
-    }
-
-    fn start_new(&mut self, cx: &mut Context<Self>) {
-        self.selected = None;
-        self.draft = QuotaSource::default();
-        self.is_new = true;
-        self.form.forget("quota-");
-        self.trace = None;
-        self.vars_text.clear();
-        cx.notify();
-    }
-
-    fn sync_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.draft.clone();
-        let extra = draft
-            .extra_vars
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let request = draft
-            .request
-            .as_ref()
-            .map(|value| serde_json::to_string_pretty(value).unwrap_or_default())
-            .unwrap_or_default();
-        let values = [
-            ("quota-provider-id", draft.provider_id.clone()),
-            ("quota-provider-name", draft.provider_name.clone()),
-            ("quota-preset", draft.preset.clone()),
-            ("quota-base-url", draft.base_url.clone()),
-            ("quota-extractor", draft.extractor.clone()),
-            ("quota-credential", draft.credential.clone()),
-            ("quota-custom-credential", draft.custom_credential.clone()),
-            (
-                "quota-username",
-                draft.account_username.clone().unwrap_or_default(),
-            ),
-            (
-                "quota-password",
-                draft.account_password.clone().unwrap_or_default(),
-            ),
-        ];
-        for (id, value) in values {
-            self.form.input(window, cx, id, &value, "");
-        }
-        self.form
-            .textarea(window, cx, "quota-extra-vars", &extra, "key=value");
-        self.form
-            .textarea(window, cx, "quota-request", &request, "请求模板 JSON");
-    }
-
-    fn collect(&self, cx: &Context<Self>) -> Result<QuotaSource, String> {
-        let mut source = self.draft.clone();
-        source.provider_id = self.form.input_value(cx, "quota-provider-id").trim().into();
-        source.provider_name = self.form.input_value(cx, "quota-provider-name").trim().into();
-        source.preset = self.form.input_value(cx, "quota-preset").trim().into();
-        source.base_url = self.form.input_value(cx, "quota-base-url").trim().into();
-        source.extractor = self.form.input_value(cx, "quota-extractor").trim().into();
-        source.credential = self.form.input_value(cx, "quota-credential").trim().into();
-        source.custom_credential = self.form.input_value(cx, "quota-custom-credential").trim().into();
-        let username = self.form.input_value(cx, "quota-username").trim().to_string();
-        let password = self.form.input_value(cx, "quota-password").trim().to_string();
-        source.account_username = (!username.is_empty()).then_some(username);
-        source.account_password = (!password.is_empty()).then_some(password);
-        source.extra_vars = BTreeMap::new();
-        for line in self
-            .form
-            .textarea_value(cx, "quota-extra-vars")
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-        {
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(format!("附加变量格式应为 key=value：{line}"));
-            };
-            source
-                .extra_vars
-                .insert(key.trim().to_string(), value.trim().to_string());
-        }
-        let request = self.form.textarea_value(cx, "quota-request");
-        source.request = if request.trim().is_empty() {
-            None
-        } else {
-            Some(
-                serde_json::from_str::<Value>(&request)
-                    .map_err(|error| format!("请求模板不是有效 JSON：{error}"))?,
-            )
-        };
-        Ok(source)
-    }
-
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let source = match self.collect(cx) {
-            Ok(source) => source,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        let mut sources = self.sources.clone();
-        if let Some(existing) = sources
-            .iter_mut()
-            .find(|item| item.provider_id == source.provider_id)
-        {
-            *existing = source.clone();
-        } else {
-            sources.push(source.clone());
-        }
-        match quota::save_sources(&self.dirs, &sources) {
-            Ok(()) => {
-                self.sources = sources;
-                self.selected = Some(source.provider_id.clone());
-                self.draft = source;
-                self.is_new = false;
-                self.error = None;
-                self.notice = Some("配额源已保存到 quota-sources.json".into());
-            }
-            Err(error) => {
-                self.error = Some(error);
-                self.notice = None;
-            }
-        }
-        cx.notify();
-    }
-
-    fn test_query(&mut self, cx: &mut Context<Self>) {
-        let source = match self.collect(cx) {
-            Ok(source) => source,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        match quota::query_test(&self.dirs, &source, true) {
-            Ok(trace) => {
-                self.error = None;
-                self.notice = Some("已生成配额请求预览；GPUI 未内置适配器，未发起网络请求".into());
-                self.trace = Some(trace);
-            }
-            Err(error) => {
-                self.error = Some(error);
-                self.notice = None;
-            }
-        }
-        cx.notify();
-    }
-
-    fn show_vars(&mut self, cx: &mut Context<Self>) {
-        let source = match self.collect(cx) {
-            Ok(source) => source,
-            Err(error) => {
-                self.error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        match quota::script_vars(&self.dirs, &source.preset, &source) {
-            Ok(vars) => {
-                self.vars_text = vars
-                    .vars
-                    .iter()
-                    .map(|item| {
-                        format!(
-                            "{} = {}（{}）",
-                            item.name,
-                            if item.secret { "<secret>" } else { &item.value },
-                            item.origin
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        cx.notify();
-    }
-}
-
-impl Render for QuotaPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
-        let weak = cx.weak_entity();
-        self.sync_form(window, cx);
-        let mut root = div()
-            .id("settings-quota-panel")
-            .test_support()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                            .child(format!("配额源（{}）", self.sources.len())),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new("quota-new")
-                            .label("新增配额源")
-                            .primary()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| panel.start_new(cx));
-                                    }
-                                }
-                            }),
-                    ),
-            );
-        for source in self.sources.clone() {
-            let selected = self.selected.as_deref() == Some(source.provider_id.as_str());
-            let id = source.provider_id.clone();
-            root = root.child(
-                my_gpui_kit::MyListRow::new(format!("quota-row-{}", source.provider_id))
-                    .aria_label(source.provider_id.clone())
-                    .selected(selected)
-                    .child(format!(
-                        "{}（{}）· {}",
-                        if source.provider_name.is_empty() {
-                            source.provider_id.clone()
-                        } else {
-                            source.provider_name.clone()
-                        },
-                        source.provider_id,
-                        source.preset
-                    ))
-                    .on_click({
-                        let weak = weak.clone();
-                        move |_, cx| {
-                            if let Some(panel) = weak.upgrade() {
-                                panel.update(cx, |panel, cx| panel.select(&id, cx));
-                            }
-                        }
-                    }),
-            );
-        }
-        let fields = [
-            ("quota-provider-id", "供应商 ID"),
-            ("quota-provider-name", "显示名称"),
-            ("quota-preset", "预设（generic-http 等）"),
-            ("quota-base-url", "Base URL"),
-            ("quota-extractor", "提取器"),
-            ("quota-credential", "凭据来源"),
-            ("quota-custom-credential", "自定义凭据"),
-            ("quota-username", "账号用户名"),
-            ("quota-password", "账号密码"),
-        ];
-        for (id, label) in fields {
-            if let Some(input) = self.form.input_entity(id) {
-                root = root.child(input_row(label, &input));
-            }
-        }
-        root = root.child(
-            my_gpui_kit::MyToggle::new("quota-enabled")
-                .label("启用配额源")
-                .checked(self.draft.enabled)
-                .on_change({
-                    let weak = weak.clone();
-                    move |checked, _, cx| {
-                        if let Some(panel) = weak.upgrade() {
-                            panel.update(cx, |panel, cx| {
-                                panel.draft.enabled = checked;
-                                cx.notify();
-                            });
-                        }
-                    }
-                }),
-        );
-        root = root.child(
-            my_gpui_kit::MyToggle::new("quota-international")
-                .label("国际版")
-                .checked(self.draft.international)
-                .on_change({
-                    let weak = weak.clone();
-                    move |checked, _, cx| {
-                        if let Some(panel) = weak.upgrade() {
-                            panel.update(cx, |panel, cx| {
-                                panel.draft.international = checked;
-                                cx.notify();
-                            });
-                        }
-                    }
-                }),
-        );
-        if let Some(area) = self.form.textarea_entity("quota-extra-vars") {
-            root = root.child(my_gpui_kit::MyTextArea::new(&area).rows(3).label("附加变量（key=value）"));
-        }
-        if let Some(area) = self.form.textarea_entity("quota-request") {
-            root = root.child(my_gpui_kit::MyTextArea::new(&area).rows(4).label("请求模板 JSON（可空）"));
-        }
-        root = root.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(
-                    my_gpui_kit::MyButton::new("quota-save")
-                        .label("保存配额源")
-                        .primary()
-                        .on_click({
-                            let weak = weak.clone();
-                            move |_, cx| {
-                                if let Some(panel) = weak.upgrade() {
-                                    panel.update(cx, |panel, cx| panel.save(cx));
-                                }
-                            }
-                        }),
-                )
-                .child(
-                    my_gpui_kit::MyButton::new("quota-test")
-                        .label("试查询")
-                        .on_click({
-                            let weak = weak.clone();
-                            move |_, cx| {
-                                if let Some(panel) = weak.upgrade() {
-                                    panel.update(cx, |panel, cx| panel.test_query(cx));
-                                }
-                            }
-                        }),
-                )
-                .child(
-                    my_gpui_kit::MyButton::new("quota-vars")
-                        .label("查看脚本变量")
-                        .on_click({
-                            let weak = weak.clone();
-                            move |_, cx| {
-                                if let Some(panel) = weak.upgrade() {
-                                    panel.update(cx, |panel, cx| panel.show_vars(cx));
-                                }
-                            }
-                        }),
-                ),
-        );
-        if !self.vars_text.is_empty() {
-            root = root.child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(self.vars_text.clone()),
-            );
-        }
-        if let Some(trace) = self.trace.clone() {
-            root = root.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .child(
-                        div()
-                            .text_xs()
-                            .child(format!("配额快照错误：{}", trace.snapshot.error)),
-                    )
-                    .children(trace.requests.iter().map(|request| {
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!(
-                                "{} {} {}",
-                                request.name, request.method, request.url
-                            ))
-                    })),
-            );
-        }
-        root = root.when_some(self.error.clone(), |root, error| {
-            root.child(
-                my_gpui_kit::MyAlert::new("quota-error", error)
-                    .title("配额错误")
-                    .tone(my_gpui_kit::MyTone::Danger),
-            )
-        });
-        root = root.when_some(self.notice.clone(), |root, notice| {
-            root.child(
-                my_gpui_kit::MyAlert::new("quota-notice", notice)
-                    .title("配额")
-                    .tone(my_gpui_kit::MyTone::Success),
-            )
-        });
-        root
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,30 +1296,6 @@ mod tests {
         );
         assert!(omp_core::app_state::initialize(&dirs));
         dirs
-    }
-
-    #[my_gpui_kit::test]
-    fn quota_panel_refresh_loads_saved_sources(cx: &mut my_gpui_kit::TestAppContext) {
-        let temp = tempfile::tempdir().unwrap();
-        let dirs = dirs(&temp);
-        let mut source = QuotaSource::default();
-        source.provider_id = "zai".into();
-        source.provider_name = "智谱".into();
-        quota::save_sources(&dirs, &[source]).unwrap();
-        let panel = cx.new(|_| QuotaPanel::new(&dirs));
-        panel.update(cx, |panel, cx| panel.refresh(cx));
-        let (loaded, source_count, selected, error) = panel.update(cx, |panel, _| {
-            (
-                panel.loaded,
-                panel.sources.len(),
-                panel.selected.clone(),
-                panel.error.clone(),
-            )
-        });
-        assert!(loaded);
-        assert_eq!(source_count, 1);
-        assert_eq!(selected.as_deref(), Some("zai"));
-        assert!(error.is_none());
     }
 
     #[my_gpui_kit::test]

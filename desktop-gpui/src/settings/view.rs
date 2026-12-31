@@ -25,8 +25,8 @@ pub fn apply_kit(values: &super::store::SettingsValues, cx: &mut App) {
 /// my-gpui-kit 把开关「未选中」轨道映射成主色（与选中同色），改回中性边框灰，
 /// 让开关的 开/关 一眼可分。必须在 set_theme_* 之后调用（它们会重建 Theme）。
 pub fn sync_switch_off_token(cx: &mut App) {
-    let off = cx.global::<my_gpui_kit::KitConfig>().theme.palette.border_strong;
-    gpui_component::theme::Theme::update(cx, |theme| {
+    let off = my_gpui_kit::palette(cx).border_strong;
+    my_gpui_kit::ComponentTheme::update(cx, |theme| {
         theme.colors.switch = off;
     });
 }
@@ -38,17 +38,13 @@ pub fn render_field(
     cx: &mut Context<SettingsState>,
 ) -> my_gpui_kit::AnyElement {
     let entity = cx.weak_entity();
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let label = field_label(state, id);
     let description = field_description(state, id);
     let selected = state.selected_field.as_deref() == Some(id);
     let body = match id {
         "appearance.theme.mode" => {
-            let mode = match state.values.theme.as_str() {
-                "light" => 0,
-                "system" => 2,
-                _ => 1,
-            };
+            let mode = theme_mode_index(&state.values.theme);
             my_gpui_kit::MySegmented::new("setting-theme-mode", ["深色", "浅色", "跟随系统"])
                 .selected(mode)
                 .on_change({
@@ -180,6 +176,38 @@ pub fn render_field(
                         if let Some(entity) = entity.upgrade() {
                             entity.update(cx, |this, cx| {
                                 this.on_event(SettingsEvent::UsageTheme(value.into()), cx)
+                            });
+                        }
+                    }
+                })
+                .into_any_element()
+        }
+        "appearance.layout.processDisplay" => {
+            use crate::process_display::ProcessDisplay;
+            let current = ProcessDisplay::parse(&state.values.process_display);
+            let index = ProcessDisplay::ALL
+                .iter()
+                .position(|mode| *mode == current)
+                .unwrap_or(1);
+            let mut select = my_gpui_kit::MySelect::new("setting-process-display");
+            for mode in ProcessDisplay::ALL {
+                select = select.option(mode.as_str(), mode.label());
+            }
+            select
+                .selected(Some(index))
+                .on_change({
+                    let entity = entity.clone();
+                    move |index, _, cx| {
+                        let value = ProcessDisplay::ALL[index].as_str();
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.on_event(
+                                    SettingsEvent::SetString(
+                                        "appearance.layout.processDisplay".into(),
+                                        value.into(),
+                                    ),
+                                    cx,
+                                )
                             });
                         }
                     }
@@ -555,7 +583,7 @@ pub fn render_field(
             &entity,
             id,
             state.values.startup_picker,
-            "启动时显示工作区选择",
+            "启动时询问打开哪个会话",
         ),
         "general.runtime.idleExit" => toggle_control(
             state,
@@ -580,6 +608,13 @@ pub fn render_field(
             id,
             state.values.cross_session,
             "允许跨会话协作",
+        ),
+        "general.runtime.untrustedProject" => toggle_control(
+            state,
+            &entity,
+            id,
+            state.values.untrusted_project,
+            "新开会话忽略项目提供的配置/提示词并禁用 LSP",
         ),
         "general.runtime.crossSessionMode" => select_control(
             state,
@@ -744,15 +779,72 @@ pub fn render_field(
             &state.values.background_mode,
             false,
         ),
-        "appearance.window.backgroundUrl" => state
-            .input("setting-background-url")
-            .map(|input| {
-                my_gpui_kit::MyInput::new(input)
-                    .id("setting-input-background-url")
-                    .accessibility_label(label.clone())
+        "appearance.window.backgroundUrl" => {
+            if state.values.background_mode == "image" {
+                let weak = entity.clone();
+                let current = state.values.background_url.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!current.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .max_w(px(360.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .child(current),
+                        )
+                    })
+                    .child(
+                        my_gpui_kit::MyButton::new("setting-background-url-pick")
+                            .label("选择图片…")
+                            .on_click(move |window: &mut Window, cx: &mut App| {
+                                let weak = weak.clone();
+                                my_gpui_kit::ext::file_dialog::open_file(
+                                    window,
+                                    cx,
+                                    my_gpui_kit::ext::OpenFileOptions::new()
+                                        .extensions(["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                                        .prompt("选择背景图片"),
+                                    move |outcome, _, cx| {
+                                        let my_gpui_kit::ext::FileDialogOutcome::Picked(paths) =
+                                            outcome
+                                        else {
+                                            return;
+                                        };
+                                        let Some(path) = paths.into_iter().next() else {
+                                            return;
+                                        };
+                                        if let Some(entity) = weak.upgrade() {
+                                            entity.update(cx, |this, cx| {
+                                                this.on_event(
+                                                    SettingsEvent::SetText(
+                                                        "appearance.window.backgroundUrl".into(),
+                                                        path.to_string_lossy().into_owned(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    },
+                                );
+                            }),
+                    )
                     .into_any_element()
-            })
-            .unwrap_or_else(|| div().into_any_element()),
+            } else {
+                state
+                    .input("setting-background-url")
+                    .map(|input| {
+                        my_gpui_kit::MyInput::new(input)
+                            .id("setting-input-background-url")
+                            .accessibility_label(label.clone())
+                            .into_any_element()
+                    })
+                    .unwrap_or_else(|| div().into_any_element())
+            }
+        }
         "appearance.window.backgroundIntensity" => slider_control(
             state,
             &entity,
@@ -1320,6 +1412,15 @@ pub(super) fn field_row(
         .into_any_element()
 }
 
+/// 主题分段控件索引，与 `["深色", "浅色", "跟随系统"]` 选项顺序一致。
+fn theme_mode_index(theme: &str) -> usize {
+    match theme {
+        "light" => 1,
+        "system" => 2,
+        _ => 0,
+    }
+}
+
 pub(super) fn unavailable(id: &str) -> impl IntoElement {
     div()
         .px_3()
@@ -1347,4 +1448,17 @@ pub(super) fn field<'a>(_state: &'a SettingsState, id: &'a str) -> &'a super::mo
         .iter()
         .find(|field| field.id == id)
         .expect("字段必须存在于元数据表")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::theme_mode_index;
+
+    #[test]
+    fn theme_mode_index_matches_segment_options() {
+        // 选项顺序：["深色", "浅色", "跟随系统"]
+        assert_eq!(theme_mode_index("dark"), 0);
+        assert_eq!(theme_mode_index("light"), 1);
+        assert_eq!(theme_mode_index("system"), 2);
+    }
 }

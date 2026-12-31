@@ -942,6 +942,12 @@ pub fn minimum_version() -> Option<String> {
     recommended_field("minimumOmpVersion")
 }
 
+/// 编译期内嵌的会话级 MCP 热重载门槛（`omp-recommended.json` 的 `liveMcpReloadMinVersion`）。
+/// 键缺席 = 引擎不支持 RPC 侧 `/mcp reload` 真实重连，调用方退回重启会话。
+pub fn live_mcp_reload_min_version() -> Option<String> {
+    recommended_field("liveMcpReloadMinVersion")
+}
+
 fn recommended_field(key: &str) -> Option<String> {
     let raw = include_str!("../../omp-recommended.json");
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -1280,6 +1286,31 @@ fn run_quiet(
     cwd: Option<&str>,
     label: &str,
 ) -> Result<(Option<i32>, String), String> {
+    let (code, stdout, stderr) = run_quiet_streams(argv, None, timeout, cwd, label)?;
+    Ok((code, merge_quiet_output(&stdout, &stderr)))
+}
+
+/// 把 stdout 与 stderr 按原 [`run_quiet`] 的口径合并并截断。
+fn merge_quiet_output(stdout: &str, stderr: &str) -> String {
+    let mut text = stdout.to_string();
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        if !text.trim().is_empty() {
+            text.push('\n');
+        }
+        text.push_str(trimmed);
+    }
+    truncate_output(text.trim())
+}
+
+/// 与 [`run_quiet`] 同源，但可选向子进程 stdin 写入数据，并把 stdout / stderr 分通道返回。
+fn run_quiet_streams(
+    argv: &[&str],
+    stdin_data: Option<&str>,
+    timeout: Duration,
+    cwd: Option<&str>,
+    label: &str,
+) -> Result<(Option<i32>, String, String), String> {
     if argv.is_empty() {
         return Err(format!("{label}命令为空"));
     }
@@ -1335,11 +1366,26 @@ fn run_quiet(
     }
 
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("启动{label}命令失败：{err}"))?;
+
+    let stdin_handle = match (stdin_data, child.stdin.take()) {
+        (Some(data), Some(mut pipe)) => {
+            let data = data.to_string();
+            Some(std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = pipe.write_all(data.as_bytes());
+            }))
+        }
+        _ => None,
+    };
 
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -1376,20 +1422,16 @@ fn run_quiet(
         }
     };
 
-    let mut text = stdout_handle
+    if let Some(handle) = stdin_handle {
+        let _ = handle.join();
+    }
+    let stdout = stdout_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    if let Some(stderr) = stderr_handle.and_then(|handle| handle.join().ok()) {
-        let trimmed = stderr.trim();
-        if !trimmed.is_empty() {
-            if !text.trim().is_empty() {
-                text.push('\n');
-            }
-            text.push_str(trimmed);
-        }
-    }
-
-    Ok((status.code(), truncate_output(text.trim())))
+    let stderr = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok((status.code(), stdout, stderr))
 }
 
 /// 一行输出像不像「失败原因」（中英文常见标记）。
@@ -2827,6 +2869,243 @@ pub fn omp_gc_apply_sync(flags: Vec<String>) -> Result<OmpGcResult, String> {
     run_gc(true, &flags)
 }
 
+/* ---------- 通用 omp CLI 子命令：插件/技能等由引擎维护的操作 ---------- */
+
+/// `omp <args...>` 的执行结果（`ok` 以退出码 0 为准，`output` 为合并后的原始输出）。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OmpCliResult {
+    pub ok: bool,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub error: String,
+}
+
+/// 把子进程两路输出归一为 [`OmpCliResult`]。
+fn cli_result_from_streams(
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    label: &str,
+) -> OmpCliResult {
+    let output = merge_quiet_output(&stdout, &stderr);
+    let ok = exit_code == Some(0);
+    let error = if ok {
+        String::new()
+    } else if exit_code.is_none() {
+        format!("{label}进程超时或被终止，已终止其进程树")
+    } else {
+        let summary = probe_detail(&output);
+        if summary.is_empty() {
+            format!("{label}失败（退出码 {}）", exit_code.unwrap_or(-1))
+        } else {
+            summary
+        }
+    };
+    OmpCliResult {
+        ok,
+        output,
+        exit_code,
+        error,
+    }
+}
+
+/// `omp <args...>` 的 argv 前置 `omp`，参数逐个独立传入（不经 shell 拼接）。
+fn omp_cli_argv(args: &[String], label: &str) -> Result<Vec<String>, String> {
+    if args.is_empty() {
+        return Err(format!("{label}参数为空"));
+    }
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push("omp".to_string());
+    argv.extend(args.iter().cloned());
+    Ok(argv)
+}
+
+/// 执行 `omp <args...>`（阻塞；供 GPUI 后台线程调用）。
+/// 参数由调用方按固定子命令构造，逐个作为独立 argv 传入，不经 shell 拼接。
+pub fn omp_cli_run_sync(
+    args: &[String],
+    timeout: Duration,
+    cwd: Option<&str>,
+    label: &str,
+) -> Result<OmpCliResult, String> {
+    let argv = omp_cli_argv(args, label)?;
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (exit_code, stdout, stderr) = run_quiet_streams(&argv_ref, None, timeout, cwd, label)?;
+    Ok(cli_result_from_streams(exit_code, stdout, stderr, label))
+}
+
+/// 执行 `omp <args...>` 并向 stdin 写入数据（`omp secrets add <name> --stdin` 等）。
+pub fn omp_cli_run_with_stdin_sync(
+    args: &[String],
+    stdin_data: &str,
+    timeout: Duration,
+    cwd: Option<&str>,
+    label: &str,
+) -> Result<OmpCliResult, String> {
+    let argv = omp_cli_argv(args, label)?;
+    let argv_ref: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let (exit_code, stdout, stderr) =
+        run_quiet_streams(&argv_ref, Some(stdin_data), timeout, cwd, label)?;
+    Ok(cli_result_from_streams(exit_code, stdout, stderr, label))
+}
+
+/* ---------- omp secrets / omp auth：加密密钥与凭据导入导出 ---------- */
+
+/// `omp secrets list` 的一行元数据（不含密钥值）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretMeta {
+    pub name: String,
+    pub updated_at: String,
+}
+
+/// `omp secrets list` 的解析结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretsSnapshot {
+    /// `OS keychain` 或 `agent.db (OS keychain unavailable)`。
+    pub storage: String,
+    pub encrypted: bool,
+    pub secrets: Vec<SecretMeta>,
+}
+
+/// 解析 `omp secrets list`：首行 `storage: ...`，其后每行 `name<TAB>时间`；其它行（告警等）忽略。
+pub fn parse_secrets_list(output: &str) -> SecretsSnapshot {
+    let mut snapshot = SecretsSnapshot::default();
+    for line in output.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("storage: ") {
+            snapshot.storage = rest.trim().to_string();
+            snapshot.encrypted = snapshot.storage == "OS keychain";
+            continue;
+        }
+        if let Some((name, updated_at)) = line.split_once('\t') {
+            let name = name.trim();
+            if !name.is_empty() {
+                snapshot.secrets.push(SecretMeta {
+                    name: name.to_string(),
+                    updated_at: updated_at.trim().to_string(),
+                });
+            }
+        }
+    }
+    snapshot
+}
+
+/// 读取本机加密密钥列表（`omp secrets list`，只有名称与更新时间）。
+pub fn omp_secrets_list_sync() -> Result<SecretsSnapshot, String> {
+    let args = vec!["secrets".to_string(), "list".to_string()];
+    let result = omp_cli_run_sync(&args, Duration::from_secs(30), None, "读取加密密钥")?;
+    if result.ok {
+        Ok(parse_secrets_list(&result.output))
+    } else {
+        Err(result.error)
+    }
+}
+
+/// 新增或覆盖一条加密密钥；值经 stdin 传给 `omp secrets add <name> --stdin`，不进命令行参数。
+pub fn omp_secrets_add_sync(name: &str, value: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("密钥名不能为空".into());
+    }
+    if value.is_empty() {
+        return Err("密钥值不能为空".into());
+    }
+    let args = vec![
+        "secrets".to_string(),
+        "add".to_string(),
+        name.to_string(),
+        "--stdin".to_string(),
+    ];
+    let result = omp_cli_run_with_stdin_sync(&args, value, Duration::from_secs(30), None, "保存加密密钥")?;
+    if result.ok {
+        Ok(result.output.trim().to_string())
+    } else {
+        Err(result.error)
+    }
+}
+
+/// 删除一条加密密钥。
+pub fn omp_secrets_remove_sync(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("密钥名不能为空".into());
+    }
+    let args = vec!["secrets".to_string(), "rm".to_string(), name.to_string()];
+    let result = omp_cli_run_sync(&args, Duration::from_secs(30), None, "删除加密密钥")?;
+    if result.ok {
+        Ok(result.output.trim().to_string())
+    } else {
+        Err(result.error)
+    }
+}
+
+/// 从 `omp auth export` 输出提取凭据 JSON：stderr 告警会与 stdout 合并，故截首 `{` 到末 `}` 再校验。
+pub fn parse_auth_export(output: &str) -> Result<serde_json::Value, String> {
+    let start = output
+        .find('{')
+        .ok_or_else(|| "omp auth export 未返回凭据 JSON".to_string())?;
+    let end = output
+        .rfind('}')
+        .ok_or_else(|| "omp auth export 输出不完整".to_string())?;
+    if end < start {
+        return Err("omp auth export 输出不是完整 JSON".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(&output[start..=end])
+        .map_err(|err| format!("解析凭据导出失败：{err}"))?;
+    if !value
+        .get("credentials")
+        .map(serde_json::Value::is_array)
+        .unwrap_or(false)
+    {
+        return Err("凭据导出缺少 credentials 数组".into());
+    }
+    Ok(value)
+}
+
+/// 导出本机凭据到指定文件（`omp auth export` → 校验 JSON → 写文件），返回导出条数。
+/// 文件内容含明文凭据（API Key / OAuth 令牌），调用方必须提醒用户妥善保管。
+pub fn omp_auth_export_to_file_sync(path: &str) -> Result<usize, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请填写导出文件路径".into());
+    }
+    let args = vec!["auth".to_string(), "export".to_string()];
+    let result = omp_cli_run_sync(&args, Duration::from_secs(30), None, "导出凭据")?;
+    if !result.ok {
+        return Err(result.error);
+    }
+    let payload = parse_auth_export(&result.output)?;
+    let count = payload
+        .get("credentials")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|err| format!("序列化凭据失败：{err}"))?;
+    std::fs::write(path, text).map_err(|err| format!("写入 {path} 失败：{err}"))?;
+    Ok(count)
+}
+
+/// 从指定文件导入凭据（`omp auth import <file>`，与已有凭据合并）。
+pub fn omp_auth_import_from_file_sync(path: &str) -> Result<String, String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请填写导入文件路径".into());
+    }
+    if !Path::new(path).is_file() {
+        return Err(format!("凭据文件不存在：{path}"));
+    }
+    let args = vec!["auth".to_string(), "import".to_string(), path.to_string()];
+    let result = omp_cli_run_sync(&args, Duration::from_secs(60), None, "导入凭据")?;
+    if result.ok {
+        Ok(result.output.trim().to_string())
+    } else {
+        Err(result.error)
+    }
+}
+
 /* ---------- omp commit：让引擎生成提交信息（只预览，绝不自动提交） ---------- */
 
 /// 生成提交信息的等待上限。
@@ -4139,6 +4418,8 @@ mod tests {
     fn embedded_version_bounds_are_present() {
         assert!(recommended_version().is_some());
         assert!(minimum_version().is_some());
+        assert!(live_mcp_reload_min_version().is_some());
+        assert!(version_tuple(live_mcp_reload_min_version().as_deref().unwrap_or_default()).is_some());
         assert_ne!(
             classify_version("omp/19.8.11"),
             OmpVersionSupport::Unknown
@@ -4270,6 +4551,31 @@ mod tests {
         }
         // 空/纯空白等价于不传
         assert_eq!(commit_argv(Some("  ")), vec!["omp", "commit", "--dry-run"]);
+    }
+
+    #[test]
+    fn parse_secrets_list_reads_storage_and_entries() {
+        let output = "storage: OS keychain\napi-token\t2026-12-31T01:02:03.000Z\ngitlab\t2026-12-30T05:06:07.000Z\n";
+        let snapshot = parse_secrets_list(output);
+        assert_eq!(snapshot.storage, "OS keychain");
+        assert!(snapshot.encrypted);
+        assert_eq!(snapshot.secrets.len(), 2);
+        assert_eq!(snapshot.secrets[0].name, "api-token");
+        assert_eq!(snapshot.secrets[1].updated_at, "2026-12-30T05:06:07.000Z");
+        let unencrypted = parse_secrets_list("storage: agent.db (OS keychain unavailable)\n");
+        assert!(!unencrypted.encrypted);
+        assert!(unencrypted.secrets.is_empty());
+    }
+
+    #[test]
+    fn extract_quiet_streams_stdin_returns_separated_output() {
+        // omp auth export 的 stderr 告警与 stdout JSON 分通道，JSON 提取不被告警污染。
+        let output = "{\n  \"version\": 1,\n  \"credentials\": []\n}\nwarning: holds live secrets\n";
+        let value = parse_auth_export(output).unwrap();
+        assert_eq!(value["version"], 1);
+        assert!(value["credentials"].as_array().unwrap().is_empty());
+        assert!(parse_auth_export("not json").is_err());
+        assert!(parse_auth_export("{ \"credentials\": 1 }").is_err());
     }
 
     /// 回归：`run_quiet` 的 argv[0] 是**程序名**，不能整体加引号。

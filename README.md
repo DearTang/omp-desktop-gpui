@@ -22,6 +22,7 @@ cargo test -p desktop-gpui --test status_window
 - 版本号唯一来源：`desktop-gpui/Cargo.toml`（`build.rs` 读取并注入 `OMP_APP_VERSION`）。
 - Windows 发布包默认不创建控制台窗口；本地调试可用 `--features console` 查看日志。
 - 打包隔离测试包：`pnpm gpui:build:test`（产物在 `artifacts/gpui-test/`，应用标识 `.test`）。
+- 打包测试渠道 NSIS 安装包：`pnpm gpui:build:installer`（先出测试包，再用 makensis 生成 `*-setup.exe`；makensis 取 `MAKENSIS` 环境变量或 tauri 缓存的 NSIS，图标用 `desktop-gpui/icons/icon.ico`）。
 - 真机测试台账：`pnpm test:manual -- --json`，记录用 `pnpm test:manual -- record ...`，改完 JSON 跑 `pnpm test:manual:sync` 重新生成 Markdown。
 - 脚本单测：`pnpm test:scripts`。
 

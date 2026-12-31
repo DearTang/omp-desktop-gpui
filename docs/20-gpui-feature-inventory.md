@@ -25,9 +25,9 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 
 | 状态 | 文件数 |
 | --- | ---: |
-| 已迁移（`migrated`） | 4 |
+| 已迁移（`migrated`） | 5 |
 | 部分（`partial`） | 197 |
-| 未核对/未迁移（`todo`） | 174 |
+| 未核对/未迁移（`todo`） | 173 |
 | 降级登记（`degraded`） | 28 |
 | 不适用（`not-applicable`） | 8 |
 
@@ -44,12 +44,12 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/components/AppFeedbackDialog/index.vue` | 388 | 10 | `app_log_dir` `app_log_tail` `diagnostics_preview` `export_diagnostics` `open_in_app` `open_url` | 13 | `desktop-gpui/src/dialogs.rs` | 部分 | DialogKind::Feedback 已实现；未影子验收 |
 | `src/components/AppImageViewer.vue` | 641 | 16 | — | 0 | `desktop-gpui/src/transcript_view.rs` | 部分 | 对话流图片灯箱已实现；欢迎态附件查看未核对；未影子验收 |
 | `src/components/RemoteAccessDialog/index.vue` | 770 | 20 | `app_log_tail` `remote_set_code` `remote_set_enabled` `remote_snapshot` `remote_update_config` | 10 | `desktop-gpui/src/remote_access.rs` | 部分 | 远程访问面板读取 relay 配置；未影子验收 |
-| `src/components/TelemetryConsentDialog.vue` | 107 | 2 | — | 6 | `desktop-gpui/src/home_dialogs.rs` `omp-core/src/telemetry.rs` | 部分 | GPUI 遥测同意弹窗（状态读取/同意/拒绝）已实现；未影子验收 |
+| `src/components/TelemetryConsentDialog.vue` | 107 | 2 | — | 6 | `desktop-gpui/src/home_dialogs.rs` `omp-core/src/telemetry.rs` `omp-core/src/telemetry_client.rs` | 已迁移 | 同意写 telemetry-consent.json 并接入遥测服务；无新增依赖；未影子验收 |
 | `src/components/workbench/SearchPalette.vue` | 215 | 3 | `list_session_prompts` `pick_directory` | 13 | `desktop-gpui/src/command_palette.rs` | 部分 | 改为 Ctrl+K 四档命令面板，搜索语义部分覆盖；未影子验收 |
 | `src/views/workbench/index.vue` | 2758 | 96 | — | 122 | `desktop-gpui/src/workbench.rs` `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/connection_banner.rs` | 部分 | GPUI 工作台总装已补提示词历史召回、远程项目菜单与远程附件拦截；本轮补连接告警条状态与断开 toast/文案（connection_banner.rs），告警条 UI 与重连/结束按钮未渲染；remoteControlled 受控提示未接；未影子验收 |
 | `src/views/workbench/components/QuickPromptBar.vue` | 637 | 7 | — | 14 | `desktop-gpui/src/welcome_view.rs` | 部分 | GPUI 欢迎态快捷提示条（管理提示词/点击填入）已实现；会话态快捷栏未核对；未影子验收 |
 | `src/views/workbench/components/LiveSessionsPanel.vue` | 474 | 3 | — | 11 | `desktop-gpui/src/live_sessions.rs` | 部分 | 运行中会话面板已有落点；未影子验收 |
-| `src/views/workbench/components/AbnormalSessionsDialog.vue` | 347 | 6 | — | 11 | `desktop-gpui/src/home_dialogs.rs` | 部分 | GPUI 异常会话弹窗（未读失败/崩溃会话选择与标记已读）已实现；未影子验收 |
+| `src/views/workbench/components/AbnormalSessionsDialog.vue` | 347 | 6 | — | 11 | `desktop-gpui/src/home_dialogs.rs` | 部分 | GPUI 复刻「打开哪个会话？」启动选择器（异常段置顶+最近 5 条、全选/全部取消/已选计数、取消不标已读、异常项打开后各发「继续」、24h TTL、排除归档、与侧栏红点同源 RunStateStore）；未影子验收 |
 | `src/views/workbench/components/ProjectMenu.vue` | 297 | 6 | — | 0 | `desktop-gpui/src/sidebar_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | GPUI 项目菜单已对齐并补「新建远程项目」；未影子验收 |
 | `src/views/workbench/components/RemoteProjectDialog.vue` | 222 | 7 | — | 30 | `desktop-gpui/src/home_dialogs.rs` `omp-core/src/sidebar_state.rs` | 部分 | GPUI 注册远程项目弹窗（远程项目键登记/选择/刷新侧栏）已实现；未影子验收 |
 | `src/views/workbench/components/RemoteDirPicker.vue` | 121 | 9 | — | 22 | `desktop-gpui/src/home_dialogs.rs` `omp-core/src/remote_host.rs` | 部分 | GPUI 远程目录选择器（列目录/进入上级/显示隐藏）已实现；未影子验收 |
@@ -67,7 +67,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/views/workbench/components/ComposerBar.vue` | 3339 | 48 | — | 55 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/welcome_state.rs` `desktop-gpui/src/workbench.rs` `desktop-gpui/src/queue_panel.rs` `desktop-gpui/src/queue_consolidation.rs` `desktop-gpui/src/oneshot.rs` `omp-core/src/queue_edit.rs` | 部分 | GPUI 欢迎态/会话态输入栏共用渲染（welcome_view.rs::toolbar/render_session_composer）。第 1 轮：队列面板/编辑弹窗/AI 合并迁出 queue_panel.rs 与 queue_consolidation.rs，队列校验抽到 omp-core/src/queue_edit.rs。第 4 轮：输入框 disabled（composer_disabled 接 Textarea::disabled）、发送键 sending 禁用+Loading 图标（send_button_state）、↑↓ 历史首末行/选区/修饰键门控与 Ctrl+↑ 历史选择器（history_key_action + history_picker）、斜杠 MAX_ITEMS=120、@ MAX_ITEMS=50 + 150ms 防抖 + 远程降级、补全底部计数、运行胶囊 TURN_HOLD_MS=5000（TurnHold/live_turn_active/live_turn_elapsed_ms）、GoalChip 6 状态+墙钟耗时+预算百分比+40 字摘要、低优先级模式（slow mode）开关（welcome_view mode_menu 与窄屏子菜单、workbench slow_modes/slow_supported/slow_scopes + active_slow_mode、session_actor SetSlowMode RPC、app SetSlowMode→Command）。未完成：planAutoEnter/Exit、approvePlanByTyping、保存为流程、规则角标、极速·思考不支持 toast、窄宽收纳分包、草稿快照含附件图片 20 份、选中文字拖入 6px、拖入草稿；exited 态门控暂未接。未影子验收。 |
 | `src/views/workbench/components/ComposerTextarea.vue` | 97 | 0 | — | 0 | `desktop-gpui/src/welcome_view.rs` | 部分 | 自适应行数、IME 守卫已实现；未影子验收 |
 | `src/views/workbench/components/ComposerMore.vue` | 211 | 3 | — | 0 | `desktop-gpui/src/compact_menu.rs` `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | more_menu 已常驻窄宽收纳（无分包折叠）；含费用上限/目标/上下文来源/记忆等入口；低优先级模式（slow mode）开关已接（welcome_view 模式菜单 + workbench active_slow_mode）；极速·思考不支持 toast 未实现。未影子验收。 |
-| `src/views/workbench/components/ModelPicker.vue` | 827 | 8 | — | 4 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/model_dialog.rs` | 部分 | 模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。 |
+| `src/views/workbench/components/ModelPicker.vue` | 827 | 8 | — | 4 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/settings/models_view.rs` | 部分 | 模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。 |
 | `src/views/workbench/components/PersonaChip.vue` | 235 | 3 | — | 11 | `desktop-gpui/src/session_prompt.rs` `desktop-gpui/src/settings/prompts_view.rs` `desktop-gpui/src/welcome_view.rs` | 部分 | 人格下拉可切换角色（welcome_view::persona_menu）；未实现搜索过滤（name/body）与 market 市场入口，chip 显示当前 persona 名称；选中后生效逻辑已接。未影子验收。 |
 | `src/views/workbench/components/GoalChip.vue` | 437 | 7 | — | 0 | `desktop-gpui/src/goal_dialog.rs` `desktop-gpui/src/session_actor.rs` `desktop-gpui/src/welcome_state.rs` `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | 欢迎态 Goal 草稿 chip（welcome-goal / welcome-goal-edit）与目标编辑 dialog（goal_dialog.rs）已有；第 4 轮：Update::Goal 保存原始状态 JSON；welcome_state 新增 goal_status_label（6 状态中文）/goal_elapsed_label（墙钟秒/分/小时）/goal_chip_summary（>40 字截断加 …）/goal_budget_percent（上限 100）；welcome_view 目标芯片显示摘要、预算%、状态、耗时，paused（enabled=false）降透明，无会话态显示「待创建」，含纯逻辑测试「目标芯片覆盖六种状态与时长预算摘要」。未完成：完整管理对话框（创建/编辑/暂停/完成/放弃/run 动作与 toast）、planAutoEnter/Exit。未影子验收。 |
 | `src/views/workbench/components/ExpertTeamPicker.vue` | 192 | 2 | `workflow_list_saved` | 1 | `desktop-gpui/src/sidebar_view.rs` `omp-core/src/expert_teams.rs` | 部分 | GPUI 项目抽屉专家团多选（读取/绑定/清除）已实现；未影子验收 |
@@ -96,7 +96,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | 文件 | 行数 | 交互点 | 直接命令 | 可达命令 | GPUI 落点 | 状态 | 说明 |
 | --- | ---: | ---: | --- | ---: | --- | --- | --- |
 | `src/layouts/WorkbenchSidebar.vue` | 4215 | 81 | `copy_session` `open_in_app` `pick_directory` | 31 | `desktop-gpui/src/sidebar_view.rs` `desktop-gpui/src/sidebar_model.rs` `desktop-gpui/src/sidebar_actions.rs` `omp-core/src/expert_teams.rs` | 部分 | GPUI 侧栏已对齐并补专家团绑定、关于/性能入口与重载；未影子验收 |
-| `src/layouts/components/SidebarSessionRow.vue` | 491 | 6 | — | 0 | `desktop-gpui/src/sidebar_view.rs` | 部分 | 会话行第二轮对齐；未影子验收 |
+| `src/layouts/components/SidebarSessionRow.vue` | 491 | 6 | — | 0 | `desktop-gpui/src/sidebar_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | 会话行第二轮对齐；待确认审批/计划判定、琥珀底、左竖条、呼吸指针与胶囊已实现；未影子验收 |
 | `src/layouts/components/SidebarLabelSubmenu.vue` | 145 | 1 | — | 0 | `desktop-gpui/src/sidebar_view.rs` | 部分 | 颜色标注二级菜单已对齐；未影子验收 |
 | `src/layouts/components/AppPerfPanel.vue` | 276 | 0 | — | 0 | `desktop-gpui/src/home_dialogs.rs` `omp-core/src/perf.rs` | 部分 | GPUI 性能读数弹层（CPU/内存采样）已实现；未影子验收 |
 | `src/views/workbench/components/TodayUsageWidget.vue` | 651 | 2 | `get_usage_stats` | 5 | `desktop-gpui/src/sidebar_view.rs` | 部分 | 用量卡第二轮对齐；未影子验收 |
@@ -164,7 +164,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/views/workbench/components/ComposerBar.vue` | 3339 | 48 | — | 55 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/welcome_state.rs` `desktop-gpui/src/workbench.rs` `desktop-gpui/src/queue_panel.rs` `desktop-gpui/src/queue_consolidation.rs` `desktop-gpui/src/oneshot.rs` `omp-core/src/queue_edit.rs` | 部分 | GPUI 欢迎态/会话态输入栏共用渲染（welcome_view.rs::toolbar/render_session_composer）。第 1 轮：队列面板/编辑弹窗/AI 合并迁出 queue_panel.rs 与 queue_consolidation.rs，队列校验抽到 omp-core/src/queue_edit.rs。第 4 轮：输入框 disabled（composer_disabled 接 Textarea::disabled）、发送键 sending 禁用+Loading 图标（send_button_state）、↑↓ 历史首末行/选区/修饰键门控与 Ctrl+↑ 历史选择器（history_key_action + history_picker）、斜杠 MAX_ITEMS=120、@ MAX_ITEMS=50 + 150ms 防抖 + 远程降级、补全底部计数、运行胶囊 TURN_HOLD_MS=5000（TurnHold/live_turn_active/live_turn_elapsed_ms）、GoalChip 6 状态+墙钟耗时+预算百分比+40 字摘要、低优先级模式（slow mode）开关（welcome_view mode_menu 与窄屏子菜单、workbench slow_modes/slow_supported/slow_scopes + active_slow_mode、session_actor SetSlowMode RPC、app SetSlowMode→Command）。未完成：planAutoEnter/Exit、approvePlanByTyping、保存为流程、规则角标、极速·思考不支持 toast、窄宽收纳分包、草稿快照含附件图片 20 份、选中文字拖入 6px、拖入草稿；exited 态门控暂未接。未影子验收。 |
 | `src/views/workbench/components/ComposerTextarea.vue` | 97 | 0 | — | 0 | `desktop-gpui/src/welcome_view.rs` | 部分 | 自适应行数、IME 守卫已实现；未影子验收 |
 | `src/views/workbench/components/ComposerMore.vue` | 211 | 3 | — | 0 | `desktop-gpui/src/compact_menu.rs` `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | more_menu 已常驻窄宽收纳（无分包折叠）；含费用上限/目标/上下文来源/记忆等入口；低优先级模式（slow mode）开关已接（welcome_view 模式菜单 + workbench active_slow_mode）；极速·思考不支持 toast 未实现。未影子验收。 |
-| `src/views/workbench/components/ModelPicker.vue` | 827 | 8 | — | 4 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/model_dialog.rs` | 部分 | 模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。 |
+| `src/views/workbench/components/ModelPicker.vue` | 827 | 8 | — | 4 | `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/settings/models_view.rs` | 部分 | 模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。 |
 | `src/views/workbench/components/PersonaChip.vue` | 235 | 3 | — | 11 | `desktop-gpui/src/session_prompt.rs` `desktop-gpui/src/settings/prompts_view.rs` `desktop-gpui/src/welcome_view.rs` | 部分 | 人格下拉可切换角色（welcome_view::persona_menu）；未实现搜索过滤（name/body）与 market 市场入口，chip 显示当前 persona 名称；选中后生效逻辑已接。未影子验收。 |
 | `src/views/workbench/components/GoalChip.vue` | 437 | 7 | — | 0 | `desktop-gpui/src/goal_dialog.rs` `desktop-gpui/src/session_actor.rs` `desktop-gpui/src/welcome_state.rs` `desktop-gpui/src/welcome_view.rs` `desktop-gpui/src/workbench.rs` | 部分 | 欢迎态 Goal 草稿 chip（welcome-goal / welcome-goal-edit）与目标编辑 dialog（goal_dialog.rs）已有；第 4 轮：Update::Goal 保存原始状态 JSON；welcome_state 新增 goal_status_label（6 状态中文）/goal_elapsed_label（墙钟秒/分/小时）/goal_chip_summary（>40 字截断加 …）/goal_budget_percent（上限 100）；welcome_view 目标芯片显示摘要、预算%、状态、耗时，paused（enabled=false）降透明，无会话态显示「待创建」，含纯逻辑测试「目标芯片覆盖六种状态与时长预算摘要」。未完成：完整管理对话框（创建/编辑/暂停/完成/放弃/run 动作与 toast）、planAutoEnter/Exit。未影子验收。 |
 | `src/views/workbench/components/ExpertTeamPicker.vue` | 192 | 2 | `workflow_list_saved` | 1 | `desktop-gpui/src/sidebar_view.rs` `omp-core/src/expert_teams.rs` | 部分 | GPUI 项目抽屉专家团多选（读取/绑定/清除）已实现；未影子验收 |
@@ -205,7 +205,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | 文件 | 行数 | 交互点 | 直接命令 | 可达命令 | GPUI 落点 | 状态 | 说明 |
 | --- | ---: | ---: | --- | ---: | --- | --- | --- |
 | `src/views/settings/index.vue` | 2379 | 30 | `app_log_dir` `app_log_settings` `app_restart` `autostart_enabled` `autostart_set` `get_omp_config_dir_status` `pick_directory` `proxy_settings_get` `proxy_settings_set` `proxy_test_connection` `set_log_retention` | 205 | `desktop-gpui/src/settings/view.rs` `desktop-gpui/src/settings/state.rs` `desktop-gpui/src/settings/models_view.rs` `desktop-gpui/src/settings/workspace_view.rs` `desktop-gpui/src/settings/data_view.rs` `desktop-gpui/src/settings/general_view.rs` `desktop-gpui/src/settings/appearance_view.rs` `desktop-gpui/src/settings/extensions_view.rs` | 部分 | 设置中心 6 域 35 页 148 字段；GPUI 已实现全部 35 页（通用、外观、模型与对话、扩展、工作区、数据与系统）；未影子验收 |
-| `src/views/settings/components/AppControlPanel.vue` | 257 | 4 | `app_control_audit_clear` `app_control_audit_tail` `app_control_settings_get` `app_control_settings_set` `app_state_status` | 21 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/app_control.rs` | 部分 | GPUI 应用控制与审计已实现；未影子验收 |
+| `src/views/settings/components/AppControlPanel.vue` | 257 | 4 | `app_control_audit_clear` `app_control_audit_tail` `app_control_settings_get` `app_control_settings_set` `app_state_status` | 21 | `desktop-gpui/src/settings/data_view.rs` `desktop-gpui/src/control.rs` `omp-core/src/control.rs` `omp-core/src/control_http.rs` `omp-core/src/control_store.rs` `omp-core/src/app_control.rs` | 部分 | GPUI 应用控制设置与审计已实现，能力目录/作业/回收站/批量事务由统一控制层承载；未影子验收 |
 | `src/views/settings/components/AppearanceThemePanel.vue` | 230 | 5 | — | 4 | `desktop-gpui/src/settings/view.rs` `desktop-gpui/src/settings/appearance_view.rs` | 部分 | GPUI 外观页主题/强调色/字号/动效/正文主题/布局/窗口/悬浮球已实现；未影子验收 |
 | `src/views/settings/components/AutoFallbackSection.vue` | 72 | 0 | — | 12 | `desktop-gpui/src/settings/reliability.rs` `desktop-gpui/src/reliability.rs` | 部分 | GPUI 可靠性页降级链区块已实现；未影子验收 |
 | `src/views/settings/components/AutoRetryPanel.vue` | 485 | 8 | `list_omp_config_entries` | 14 | `desktop-gpui/src/settings/reliability.rs` `desktop-gpui/src/reliability.rs` | 部分 | GPUI 可靠性页自动重试配置已实现；未影子验收 |
@@ -241,9 +241,9 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/views/settings/components/ProviderLoginDialog.vue` | 29 | 2 | — | 14 | `desktop-gpui/src/settings/models_view.rs` | 部分 | GPUI 供应商登录入口已接入 RPC；未影子验收 |
 | `src/views/settings/components/ProviderLoginPanel.vue` | 360 | 5 | — | 14 | `desktop-gpui/src/settings/models_view.rs` | 部分 | GPUI 供应商登录面板已接入 RPC；未影子验收 |
 | `src/views/settings/components/ProviderLogoutDialog.vue` | 232 | 1 | — | 0 | `desktop-gpui/src/settings/models_view.rs` | 部分 | GPUI 供应商登出已接入 RPC；未影子验收 |
-| `src/views/settings/components/QuotaQueryDialog.vue` | 1025 | 12 | `account_token_status` `open_login_capture` `quota_auth_session_clear` `quota_auth_session_status` `quota_default_script` `quota_login_profile` `quota_script_vars` | 22 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota.rs` | 部分 | GPUI 配额试查询已实现（不联网，展示请求预览与变量）；未影子验收 |
-| `src/views/settings/components/QuotaSpecEditor.vue` | 478 | 8 | — | 0 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota.rs` | 部分 | GPUI 配额源编辑已实现；未影子验收 |
-| `src/views/settings/components/QuotaVarsDialog.vue` | 483 | 7 | — | 0 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota.rs` | 部分 | GPUI 配额脚本变量查看已实现；未影子验收 |
+| `src/views/settings/components/QuotaQueryDialog.vue` | 1025 | 12 | `account_token_status` `open_login_capture` `quota_auth_session_clear` `quota_auth_session_status` `quota_default_script` `quota_login_profile` `quota_script_vars` | 22 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota/mod.rs` | 部分 | GPUI 配额试查询已实现（不联网，展示请求预览与变量）；未影子验收 |
+| `src/views/settings/components/QuotaSpecEditor.vue` | 478 | 8 | — | 0 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota/mod.rs` | 部分 | GPUI 配额源编辑已实现；未影子验收 |
+| `src/views/settings/components/QuotaVarsDialog.vue` | 483 | 7 | — | 0 | `desktop-gpui/src/settings/data_view.rs` `omp-core/src/quota/mod.rs` | 部分 | GPUI 配额脚本变量查看已实现；未影子验收 |
 | `src/views/settings/components/RemoteControlPanel.vue` | 1096 | 30 | `remote_set_code` `remote_set_enabled` `remote_set_models_sync_enabled` `remote_set_models_sync_key` `remote_set_session_sync_enabled` `remote_set_session_sync_key` `remote_snapshot` `remote_update_config` | 28 | `desktop-gpui/src/settings/workspace_view.rs` `omp-core/src/session_sync.rs` | 部分 | GPUI 远程访问配置读写已实现；relay/同步服务未接通，未影子验收 |
 | `src/views/settings/components/RemoteHostsPanel.vue` | 302 | 12 | — | 30 | `desktop-gpui/src/settings/workspace_view.rs` `omp-core/src/remote_host.rs` | 部分 | GPUI 远程主机管理与 SSH 配置导入已实现；未影子验收 |
 | `src/views/settings/components/ResourceListPanel.vue` | 288 | 5 | — | 0 | — | 未核对/未迁移 | — |
@@ -251,7 +251,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/views/settings/components/SkillMarketPanel.vue` | 584 | 10 | `market_skill_deep_scan` `market_skill_install` `market_skill_preview` `market_skill_search` `market_sources_get` `open_url` | 7 | `desktop-gpui/src/settings/extensions_view.rs` `omp-core/src/skill_market.rs` | 部分 | GPUI 技能市场缓存列表已实现；未影子验收 |
 | `src/views/settings/components/SkillsPanel.vue` | 468 | 8 | `delete_skill` `list_capabilities` `save_skill` `set_skill_enabled` `skill_security_state` | 16 | `desktop-gpui/src/settings/extensions_view.rs` `omp-core/src/skill_market.rs` | 部分 | GPUI 技能列表与删除已实现；未影子验收 |
 | `src/views/settings/components/SubagentsPanel.vue` | 777 | 12 | `delete_subagent` `list_capabilities` `list_omp_models` `save_subagent` `set_subagent_enabled` `set_subagent_model_override` | 18 | `desktop-gpui/src/settings/extensions_view.rs` `omp-core/src/expert_teams.rs` | 部分 | GPUI 子智能体只读列表已实现；未影子验收 |
-| `src/views/settings/components/TelemetrySettings.vue` | 74 | 1 | — | 6 | `desktop-gpui/src/settings/general_view.rs` `omp-core/src/telemetry.rs` | 部分 | GPUI 遥测同意开关与状态摘要已实现；未影子验收 |
+| `src/views/settings/components/TelemetrySettings.vue` | 74 | 1 | — | 6 | `desktop-gpui/src/settings/general_view.rs` `omp-core/src/telemetry.rs` `omp-core/src/telemetry_client.rs` | 部分 | GPUI 遥测开关、配置/队列/最近发送/错误状态摘要已接入唯一同意真值；未影子验收 |
 | `src/views/settings/components/TerminalPanel.vue` | 360 | 1 | — | 4 | `desktop-gpui/src/settings/workspace_view.rs` `desktop-gpui/src/terminal_dock.rs` | 部分 | GPUI 终端偏好面板并应用于终端坞；未影子验收 |
 | `src/views/settings/components/TerminalThemePreview.vue` | 111 | 0 | — | 4 | `desktop-gpui/src/settings/workspace_view.rs` | 部分 | GPUI 终端主题预览已实现；未影子验收 |
 | `src/views/settings/components/ToolsPanel.vue` | 194 | 6 | `delete_resource` `list_capabilities` `save_tool` `set_resource_enabled` | 8 | `desktop-gpui/src/settings/extensions_view.rs` | 部分 | GPUI 自定义工具只读列表已实现；未影子验收 |
@@ -267,8 +267,8 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 
 | 文件 | 行数 | 交互点 | 直接命令 | 可达命令 | GPUI 落点 | 状态 | 说明 |
 | --- | ---: | ---: | --- | ---: | --- | --- | --- |
-| `src/views/float-ball/index.vue` | 334 | 6 | `ball_enter` `ball_leave` `float_open_menu` `float_panel_pinned` `show_float_panel` `show_main_window` `toggle_float_panel_pin` | 11 | `desktop-gpui/src/float_ball.rs` `desktop-gpui/src/app.rs` | 部分 | 独立悬浮球窗口已实现：64×64 透明置顶、拖拽落盘、悬停面板、单击固定、双击唤起主界面、右键菜单（显示主界面/固定/隐藏）；GPUI 端未接入配额查询适配器，球心显示脉冲点而非配额百分比，右键菜单无切换配额源 |
-| `src/views/float-panel/index.vue` | 1086 | 14 | `close_float_panel` `float_panel_pinned` `float_panel_reposition` `hide_float_panel` `minimax_credit_set_fallback` `minimax_credit_status` `minimax_reset_status` `minimax_reset_use` `open_login_capture` `zcode_reset_idempotency_key` `zcode_reset_status` `zcode_reset_use` | 16 | `desktop-gpui/src/float_ball.rs` | 部分 | 悬停配额面板已实现：列出启用配额源与「暂无配额数据」占位、已固定标记、打开配额设置；未接入实时配额查询与多源切换 |
+| `src/views/float-ball/index.vue` | 334 | 6 | `ball_enter` `ball_leave` `float_open_menu` `float_panel_pinned` `show_float_panel` `show_main_window` `toggle_float_panel_pin` | 11 | `desktop-gpui/src/float_ball.rs` `desktop-gpui/src/app.rs` | 部分 | 独立悬浮球窗口已实现：64×64 透明置顶、拖拽落盘、悬停面板、单击固定、双击唤起主界面、右键菜单（显示主界面/固定/隐藏）；已接入配额查询（每 30 秒刷新），球心双环展示主配额源前两档占比、无数据时显示脉冲点；未迁移重置券/积分/登录窗口 |
+| `src/views/float-panel/index.vue` | 1086 | 14 | `close_float_panel` `float_panel_pinned` `float_panel_reposition` `hide_float_panel` `minimax_credit_set_fallback` `minimax_credit_status` `minimax_reset_status` `minimax_reset_use` `open_login_capture` `zcode_reset_idempotency_key` `zcode_reset_status` `zcode_reset_use` | 16 | `desktop-gpui/src/float_ball.rs` | 部分 | 悬停配额面板已实现：多源标签切换、主配额环与用量/重置时间、补充指标、错误与空态、手动刷新、已固定标记、打开配额设置；未迁移重置券/积分/登录窗口 |
 | `src/views/desktop-pet/index.vue` | 476 | 1 | `pet_open_menu` `pet_set` `show_main_window` | 8 | — | 不适用 | 桌宠功能废弃，GPUI 版本不迁移；保留台账登记 |
 | `src/views/desktop-activity/index.vue` | 121 | 0 | `desktop_activity_latest` | 4 | — | 降级登记 | 独立窗口（桌面活动）：docs/23 §6 降级登记，后续专项；首轮不迁移 |
 
@@ -299,7 +299,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/services/omp/context-guard.ts` | 145 | 0 | — | 0 | `omp-core/src/context_guard.rs` `desktop-gpui/src/session_panels.rs` `desktop-gpui/src/workbench.rs` | 部分 | GPUI 上下文压缩/交接 RPC、越界守卫与 no-op 判定已实现；本轮未改该链路；未影子验收 |
 | `src/services/omp/context-optimizer.ts` | 349 | 0 | — | 14 | — | 未核对/未迁移 | — |
 | `src/services/omp/cron.ts` | 187 | 0 | — | 0 | — | 未核对/未迁移 | — |
-| `src/services/omp/cross-session.ts` | 156 | 0 | `cross_session_sync_config` | 20 | `omp-core/src/cross_session.rs` `desktop-gpui/src/session_actor.rs` `desktop-gpui/src/app.rs` | 部分 | GPUI 跨项目协作配置同步、started/awaiting-ui 事件与通知已实现；未影子验收 |
+| `src/services/omp/cross-session.ts` | 156 | 0 | `cross_session_sync_config` | 20 | `omp-core/src/cross_session.rs` `omp-core/src/cross_session_bridge.rs` `omp-core/src/ompdesktop_cross_session.js` `desktop-gpui/src/session_actor.rs` `desktop-gpui/src/workbench.rs` `desktop-gpui/src/app.rs` | 部分 | GPUI 跨项目 HTTP 桥、独占进程、started/awaiting-ui 事件与原会话点击复用已实现；未影子验收 |
 | `src/services/omp/desktop-activity.ts` | 154 | 0 | `desktop_activity_show` | 4 | — | 降级登记 | 桌面活动服务：docs/23 §6 降级登记，后续专项；首轮不迁移 |
 | `src/services/omp/desktop-sessions.ts` | 70 | 0 | `desktop_sessions_state` `enable_desktop_only` `mark_desktop_session` | 8 | — | 未核对/未迁移 | — |
 | `src/services/omp/desktop-transfer.ts` | 110 | 0 | — | 0 | — | 未核对/未迁移 | — |
@@ -388,7 +388,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/services/omp/sidebar-order.ts` | 169 | 0 | — | 0 | — | 未核对/未迁移 | — |
 | `src/services/omp/skill-commands.ts` | 56 | 0 | `list_capabilities` | 1 | — | 未核对/未迁移 | — |
 | `src/services/omp/status-semantics.ts` | 130 | 0 | — | 0 | — | 未核对/未迁移 | — |
-| `src/services/omp/telemetry-errors.ts` | 430 | 0 | `telemetry_health_note` `telemetry_record_error` | 3 | — | 未核对/未迁移 | — |
+| `src/services/omp/telemetry-errors.ts` | 430 | 0 | `telemetry_health_note` `telemetry_record_error` | 3 | `omp-core/src/telemetry_v2.rs` `omp-core/src/telemetry.rs` | 部分 | 错误分类映射为封闭枚举与指纹，不上报原始错误文本；未影子验收 |
 | `src/services/omp/terminal-font.ts` | 101 | 0 | `read_windows_terminal_font` | 1 | — | 未核对/未迁移 | — |
 | `src/services/omp/thinking-levels.ts` | 308 | 0 | — | 4 | — | 未核对/未迁移 | — |
 | `src/services/omp/tool-category.ts` | 35 | 0 | — | 0 | — | 未核对/未迁移 | — |
@@ -442,7 +442,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | `src/stores/modules/omp-settings.ts` | 819 | 0 | `read_models_config` | 4 | `desktop-gpui/src/settings/store.rs` `omp-core/src/omp_config.rs` | 部分 | GPUI 设置持久化与 config.yml 读写已实现；未影子验收 |
 | `src/stores/modules/omp-tasks.ts` | 244 | 0 | `list_sessions` | 11 | — | 未核对/未迁移 | — |
 | `src/stores/modules/omp-terminal.ts` | 166 | 0 | — | 0 | `desktop-gpui/src/settings/store.rs` `desktop-gpui/src/terminal_dock.rs` | 部分 | GPUI 终端偏好持久化并应用于终端坞；未影子验收 |
-| `src/stores/modules/quota.ts` | 477 | 0 | `broadcast_quota` `quota_login_profile` `quota_query_test` `quota_sources_get` `quota_sources_set` | 16 | `omp-core/src/quota.rs` `desktop-gpui/src/settings/data_view.rs` | 部分 | GPUI 配额源存储与试查询已实现（不发起网络请求）；未影子验收 |
+| `src/stores/modules/quota.ts` | 477 | 0 | `broadcast_quota` `quota_login_profile` `quota_query_test` `quota_sources_get` `quota_sources_set` | 16 | `omp-core/src/quota/mod.rs` `desktop-gpui/src/settings/data_view.rs` | 部分 | GPUI 配额源存储与试查询已实现（不发起网络请求）；未影子验收 |
 | `src/stores/modules/tabs.ts` | 44 | 0 | — | 0 | — | 未核对/未迁移 | — |
 | `src/composables/lib/useObjectUrl.ts` | 34 | 0 | — | 0 | — | 未核对/未迁移 | — |
 | `src/composables/useAccountLogin.ts` | 129 | 0 | `account_token_status` `open_login_capture` `quota_login_profile` | 6 | `desktop-gpui/src/settings/models_view.rs` | 部分 | GPUI 模型供应商登录/登出/登录捕获已实现；未影子验收 |
@@ -482,7 +482,7 @@ GPUI 覆盖登记（`docs/gpui-feature-status.json`）：
 | --- | ---: | ---: | --- | ---: | --- | --- | --- |
 | `src/App.vue` | 442 | 0 | — | 4 | — | 不适用 | Vue 应用入口/根组件；GPUI 由 desktop-gpui/src/main.rs 与 app.rs 承接 |
 | `src/main.ts` | 144 | 0 | — | 4 | — | 不适用 | Vue 前端启动入口（挂载/路由/全局插件）；GPUI 由 desktop-gpui/src/main.rs 承接 |
-| `src/components/AppControlDialog.vue` | 250 | 4 | `app_control_ui_cancel` `app_control_ui_resolve` | 23 | `desktop-gpui/src/app_control_dialog.rs` `omp-core/src/app_control.rs` `desktop-gpui/src/lib.rs` | 部分 | GPUI 主窗动作弹窗（confirm/secret/activeSessions/uiAction）与 SessionAttachments 已实现；未影子验收 |
+| `src/components/AppControlDialog.vue` | 250 | 4 | `app_control_ui_cancel` `app_control_ui_resolve` | 23 | `desktop-gpui/src/app_control_dialog.rs` `desktop-gpui/src/control.rs` `desktop-gpui/src/main.rs` `omp-core/src/control.rs` `omp-core/src/control_http.rs` `omp-core/src/control_store.rs` `omp-core/src/app_control.rs` | 部分 | 统一应用控制接口：127.0.0.1 HTTP + 隐藏 control 子命令、确认弹窗二次鉴权与超时、作业/批量回滚/回收站；契约见 docs/25-app-control-contract.md；未影子验收 |
 | `src/components/WindowControls/index.vue` | 174 | 3 | — | 3 | — | 未核对/未迁移 | — |
 | `src/components/ErrorMessage/403.vue` | 27 | 1 | — | 0 | — | 未核对/未迁移 | — |
 | `src/components/ErrorMessage/404.vue` | 27 | 1 | — | 0 | — | 未核对/未迁移 | — |

@@ -45,6 +45,8 @@ pub struct OmpConfigSnapshot {
     pub composer_prediction_alternatives: Option<bool>,
     pub update_auto: Option<bool>,
     pub compaction_thresholds: BTreeMap<String, String>,
+    pub ignored_skills: Vec<String>,
+    pub disabled_extensions: Vec<String>,
     pub project_path: String,
     pub project_exists: bool,
 }
@@ -256,9 +258,52 @@ fn build_snapshot(
         ]),
         update_auto: bool_at(doc, &["update", "auto"]),
         compaction_thresholds,
+        ignored_skills: string_list_at(doc, &["skills", "ignoredSkills"]),
+        disabled_extensions: string_list_at(doc, &["disabledExtensions"]),
         project_path,
         project_exists,
     }
+}
+
+fn string_list_at(doc: &Value, path: &[&str]) -> Vec<String> {
+    let mut node = doc;
+    for key in path {
+        node = match node.get(*key) {
+            Some(next) => next,
+            None => return Vec::new(),
+        };
+    }
+    node.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn string_list_in(root: &Map<String, Value>, path: &[&str]) -> Vec<String> {
+    let mut node: Option<&Value> = None;
+    for key in path {
+        node = match node {
+            None => root.get(*key),
+            Some(value) => value.get(*key),
+        };
+        if node.is_none() {
+            return Vec::new();
+        }
+    }
+    node.and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn read_config(dirs: &AppDirs, cwd: Option<&str>) -> Result<OmpConfigSnapshot, String> {
@@ -440,6 +485,56 @@ pub fn save_config_patch(
             Some(Value::Null) => remove_path(root, &["update", "auto"]),
             Some(Value::Bool(flag)) => set_path(root, &["update", "auto"], Value::Bool(*flag)),
             Some(_) => return Err("updateAuto 必须是布尔值或 null".into()),
+        }
+        Ok(())
+    })
+}
+
+/// 技能启停：写 `skills.ignoredSkills`（禁用加入、启用移除），并清理
+/// `disabledExtensions` 中对应的 `skill:<name>`；保留配置中其余未知字段。
+pub fn set_skill_enabled(
+    dirs: &AppDirs,
+    name: &str,
+    enabled: bool,
+) -> Result<OmpConfigSnapshot, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("技能名不能为空".into());
+    }
+    with_document(dirs, None, |root| {
+        let mut ignored = string_list_in(root, &["skills", "ignoredSkills"]);
+        let mut disabled = string_list_in(root, &["disabledExtensions"]);
+        let skill_id = format!("skill:{name}");
+        if enabled {
+            ignored.retain(|item| item != name);
+            disabled.retain(|item| item != &skill_id);
+        } else if !ignored.iter().any(|item| item == name) {
+            ignored.push(name.to_string());
+        }
+        if ignored.is_empty() {
+            remove_path(root, &["skills", "ignoredSkills"]);
+            if root
+                .get("skills")
+                .and_then(Value::as_object)
+                .is_some_and(|object| object.is_empty())
+            {
+                remove_path(root, &["skills"]);
+            }
+        } else {
+            set_path(
+                root,
+                &["skills", "ignoredSkills"],
+                Value::Array(ignored.into_iter().map(Value::String).collect()),
+            );
+        }
+        if disabled.is_empty() {
+            remove_path(root, &["disabledExtensions"]);
+        } else {
+            set_path(
+                root,
+                &["disabledExtensions"],
+                Value::Array(disabled.into_iter().map(Value::String).collect()),
+            );
         }
         Ok(())
     })

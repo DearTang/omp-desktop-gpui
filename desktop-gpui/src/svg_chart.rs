@@ -11,7 +11,7 @@ use my_gpui_kit::{
     div, px, App, AnyElement, Image, ImageFormat, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, SharedString, Styled as _, StyledImage as _,
 };
-use my_gpui_kit::services::{copy_text, toast, FeedbackKind, ToastOptions};
+use my_gpui_kit::services::copy_text;
 
 pub const MAX_CHART_BYTES: usize = 512 * 1024;
 const MAX_PREVIEW_CHARS: usize = 2000;
@@ -114,25 +114,11 @@ fn fnv1a(text: &str) -> u64 {
 }
 
 fn success_toast(cx: &mut App, text: impl Into<String>) {
-    toast(
-        cx,
-        text,
-        ToastOptions {
-            kind: Some(FeedbackKind::Success),
-            ..Default::default()
-        },
-    );
+    my_gpui_kit::services::toast_success(cx, text);
 }
 
 fn error_toast(cx: &mut App, text: impl Into<String>) {
-    toast(
-        cx,
-        text,
-        ToastOptions {
-            kind: Some(FeedbackKind::Error),
-            ..Default::default()
-        },
-    );
+    my_gpui_kit::services::toast_error(cx, text);
 }
 
 /// 渲染单个 SVG 图表卡片。
@@ -143,7 +129,7 @@ pub fn render_svg_card(
     export_dir: &Path,
     cx: &App,
 ) -> AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let preview = if block.code.chars().count() > MAX_PREVIEW_CHARS {
         let mut cut: String = block.code.chars().take(MAX_PREVIEW_CHARS).collect();
         cut.push_str("\n…（已截断）");

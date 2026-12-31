@@ -83,6 +83,8 @@ impl QuestionHistoryDialog {
             return;
         };
         self.loading = true;
+        // 优先走 RPC `get_tree`（结果写回 workbench.question_tree，render 优先使用）；失败再用本地文件。
+        self.workbench.update(cx, |wb, cx| wb.request_question_tree(cx));
         cx.spawn(async move |this, cx| {
             let result = crate::workbench::blocking_task(cx, move || {
                 omp_core::catalog::user_questions(&file, 2000)
@@ -130,9 +132,19 @@ impl Render for QuestionHistoryDialog {
         if open {
             self.load(cx);
         }
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let workbench = self.workbench.clone();
         let view = cx.entity();
+        // 会话树 RPC 优先（get_tree）：拿到就用它解析，失败/旧版本回退本地文件解析。
+        let tree_entries = self
+            .workbench
+            .read(cx)
+            .question_tree
+            .as_ref()
+            .map(parse_tree)
+            .filter(|entries| !entries.is_empty());
+        let from_tree = tree_entries.is_some();
+        let entries = tree_entries.unwrap_or_else(|| self.entries.clone());
         let mut body = div()
             .flex()
             .flex_col()
@@ -171,7 +183,7 @@ impl Render for QuestionHistoryDialog {
                     .child("历史未完整加载，对话可能不连续"),
             );
         }
-        if self.entries.is_empty() && !self.loading {
+        if entries.is_empty() && !self.loading {
             body = body.child(
                 div()
                     .text_xs()
@@ -179,13 +191,16 @@ impl Render for QuestionHistoryDialog {
                     .child("还没有历史提问。"),
             );
         }
-        for entry in self.entries.clone() {
+        for entry in entries.clone() {
             let view_jump = view.clone();
             let view_branch = view.clone();
             let text = entry.text.clone();
             let message_id = entry.message_id.clone();
             let created_at = entry.created_at;
             let branch_text = entry.text.clone();
+            // get_tree 条目的 message_id 即 tree entry id（可作 fork 的 entryId）；本地解析无此语义。
+            let fork_entry =
+                (from_tree && !entry.message_id.is_empty()).then(|| entry.message_id.clone());
             body = body.child(
                 div()
                     .id(SharedString::from(format!(
@@ -242,14 +257,7 @@ impl Render for QuestionHistoryDialog {
                                         .copied()
                                         .unwrap_or(false);
                                     if busy {
-                                        my_gpui_kit::services::toast(
-                                            cx,
-                                            "会话正在运行中，暂无法加载完整历史；本轮结束后再点重试",
-                                            my_gpui_kit::services::ToastOptions {
-                                                kind: Some(my_gpui_kit::services::FeedbackKind::Info),
-                                                ..Default::default()
-                                            },
-                                        );
+                                        my_gpui_kit::services::toast_info(cx, "会话正在运行中，暂无法加载完整历史；本轮结束后再点重试");
                                         return;
                                     }
                                     view_jump.update(cx, |this, cx| {
@@ -282,6 +290,24 @@ impl Render for QuestionHistoryDialog {
                             )
                             .child(
                                 my_gpui_kit::MyButton::new(SharedString::from(format!(
+                                    "history-idle-{}-{}",
+                                    entry.message_id, entry.created_at
+                                )))
+                                .label("保存为闲时")
+                                .ghost()
+                                .small()
+                                .on_click({
+                                    let workbench = workbench.clone();
+                                    let text = entry.text.clone();
+                                    move |_, cx| {
+                                        workbench.update(cx, |wb, cx| {
+                                            wb.request_save_idle(text.clone(), cx)
+                                        });
+                                    }
+                                }),
+                            )
+                            .child(
+                                my_gpui_kit::MyButton::new(SharedString::from(format!(
                                     "history-branch-{}-{}",
                                     entry.message_id, entry.created_at
                                 )))
@@ -289,6 +315,17 @@ impl Render for QuestionHistoryDialog {
                                 .ghost()
                                 .small()
                                 .on_click(move |_, cx| {
+                                    // 会话树条目带 entryId 时走 RPC `fork` 开分支；否则保留新建会话草稿降级。
+                                    if let Some(entry_id) = fork_entry.clone() {
+                                        view_branch.update(cx, |this, cx| {
+                                            this.workbench.update(cx, |wb, cx| {
+                                                wb.history_open = false;
+                                                wb.fork_from_entry(&entry_id, cx);
+                                            });
+                                            cx.notify();
+                                        });
+                                        return;
+                                    }
                                     let text = branch_text.clone();
                                     view_branch.update(cx, |this, cx| {
                                         let cwd =
@@ -322,7 +359,6 @@ impl Render for QuestionHistoryDialog {
             .size(my_gpui_kit::DialogSize::Lg)
             .hide_footer(true)
             .open(open)
-            .body_max_height(640.0)
             .on_close({
                 let workbench = workbench.clone();
                 move |_, cx| {
@@ -387,27 +423,31 @@ fn collect_raw_tree(nodes: &[Value], out: &mut Vec<QuestionEntry>) {
             let role = message
                 .and_then(|message| message.get("role"))
                 .and_then(Value::as_str);
-            if kind == "message" && role == Some("user") {
-                let text = message
+            let question = if kind == "message" && role == Some("user") {
+                message
                     .and_then(|message| message.get("content"))
                     .map(content_text)
-                    .unwrap_or_default();
-                let text = strip_mode_directives(&text).trim().to_owned();
-                if !text.is_empty() {
-                    out.push(QuestionEntry {
-                        message_id: entry
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        text,
-                        created_at: entry
-                            .get("timestamp")
-                            .map(parse_tree_timestamp)
-                            .unwrap_or_default(),
-                        branch: String::new(),
-                    });
-                }
+                    .unwrap_or_default()
+            } else if kind == "custom_message" {
+                omp_core::session_transcript::skill_prompt_text(entry).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let text = strip_mode_directives(&question).trim().to_owned();
+            if !text.is_empty() {
+                out.push(QuestionEntry {
+                    message_id: entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    text,
+                    created_at: entry
+                        .get("timestamp")
+                        .map(parse_tree_timestamp)
+                        .unwrap_or_default(),
+                    branch: String::new(),
+                });
             }
         }
         if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -591,6 +631,25 @@ mod tests {
     fn truncate_adds_ellipsis_only_when_needed() {
         assert_eq!(truncate("短", 10), "短");
         assert!(truncate(&"长".repeat(20), 5).ends_with('…'));
+    }
+
+    #[test]
+    fn tree_parses_skill_prompt_custom_message_as_question() {
+        let payload = json!({"leafId": "c1", "tree": [{
+            "entry": {
+                "type": "custom_message", "id": "c1", "parentId": null,
+                "timestamp": "2026-12-30T01:14:34.000Z",
+                "customType": "skill-prompt", "display": true, "attribution": "user",
+                "details": {"name": "review", "prompt": "[完全访问档：直接执行任务与必要命令，不再请求确认。]\n先判断任务复杂度；复杂任务先给出实施计划并等待确认，简单任务直接执行。\n检查这段代码", "args": "检查这段代码"},
+                "content": "[IMPORTANT: User invoked the \"review\" skill; follow its instructions. Full skill below.]\n# 整份技能"
+            },
+            "children": []
+        }]});
+        let entries = parse_tree(&payload);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message_id, "c1");
+        assert_eq!(entries[0].text, "检查这段代码");
+        assert!(entries[0].created_at > 0);
     }
 
     #[test]

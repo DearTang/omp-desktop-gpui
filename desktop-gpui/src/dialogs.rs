@@ -8,7 +8,7 @@ use std::thread;
 
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, AppContext as _, Context, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollableElement as _,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use omp_core::catalog::SessionMeta;
@@ -22,16 +22,24 @@ pub enum DialogKind {
     Terminal,
     Agents,
     History,
-    Models,
-    Settings,
     Diagnostics,
     Feedback,
 }
 
-#[path = "model_dialog.rs"]
-mod model_dialog;
-
-use model_dialog::ModelDialog;
+fn diagnostics_snapshot(dirs: &AppDirs, status: &StatusSnapshot) -> DiagnosticsSnapshot {
+    let writer_lock = omp_core::app_state::state_dir(dirs)
+        .map(|dir| dir.join("writer.lock"))
+        .ok();
+    let log_tail = crate::logging::tail_logs(&status.log_dir, 64 * 1024);
+    DiagnosticsSnapshot {
+        status: status.clone(),
+        writer_lock,
+        writer_read_only: omp_core::app_state::is_read_only(dirs),
+        log_tail,
+        rpc_protocol_version: None,
+        rpc_degraded: Vec::new(),
+    }
+}
 
 struct TerminalTab {
     title: String,
@@ -63,9 +71,6 @@ struct AgentEntry {
 pub struct Dialogs {
     dirs: AppDirs,
     _status: StatusSnapshot,
-    settings: Option<Entity<crate::settings::state::SettingsState>>,
-    models: Entity<ModelDialog>,
-    model_editor_open: bool,
     diagnostics: Option<DiagnosticsSnapshot>,
     active: Option<DialogKind>,
     project_cwd: Option<String>,
@@ -89,13 +94,9 @@ pub struct Dialogs {
 
 impl Dialogs {
     pub fn new(dirs: AppDirs, status: crate::app::StatusSnapshot, cx: &mut Context<Self>) -> Self {
-        let model_dirs = dirs.clone();
         Self {
             dirs,
             _status: status,
-            settings: None,
-            models: cx.new(|cx| ModelDialog::new(model_dirs, None, cx)),
-            model_editor_open: false,
             diagnostics: None,
             active: None,
             project_cwd: None,
@@ -119,7 +120,6 @@ impl Dialogs {
     }
 
     pub fn open(&mut self, kind: DialogKind, cx: &mut Context<Self>) {
-        self.model_editor_open = kind == DialogKind::Models;
         match kind {
             DialogKind::Terminal => {
                 if self.terminal.is_empty() {
@@ -128,29 +128,12 @@ impl Dialogs {
             }
             DialogKind::Agents => self.refresh_agents(),
             DialogKind::History => self.refresh_history(),
-            DialogKind::Models => {
-                let cwd = self.project_cwd.clone();
-                self.models.update(cx, |models, cx| {
-                    models.set_project(cwd);
-                    models.refresh(cx);
-                });
-            }
-            DialogKind::Settings => {}
             DialogKind::Diagnostics => self.refresh_diagnostics(),
             DialogKind::Feedback => self.refresh_diagnostics(),
         }
         self.active = Some(kind);
     }
 
-    /// The app owns the real settings entity; this dialog only mounts it.
-    pub fn set_settings(
-        &mut self,
-        settings: Entity<crate::settings::state::SettingsState>,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings = Some(settings);
-        cx.notify();
-    }
 
     /// Called after a successful omp probe so diagnostics always shows the latest snapshot.
     pub fn set_status(&mut self, status: StatusSnapshot, cx: &mut Context<Self>) {
@@ -178,7 +161,7 @@ impl Dialogs {
     }
 
     fn refresh_diagnostics(&mut self) {
-        let mut snapshot = model_dialog::diagnostics_snapshot(&self.dirs, &self._status);
+        let mut snapshot = diagnostics_snapshot(&self.dirs, &self._status);
         snapshot.rpc_protocol_version = self.rpc_protocol_version;
         snapshot.rpc_degraded = self.rpc_degraded.clone();
         self.diagnostics = Some(snapshot);
@@ -187,7 +170,6 @@ impl Dialogs {
     pub fn close(&mut self) {
         self.active = None;
         self.pending_close_session = None;
-        self.model_editor_open = false;
     }
 
     pub fn is_open(kind: DialogKind, cx: &Context<Self>) -> bool {
@@ -204,8 +186,6 @@ impl Dialogs {
             return;
         }
         self.project_cwd = cwd;
-        let cwd = self.project_cwd.clone();
-        self.models.update(cx, |models, _| models.set_project(cwd));
         self.terminal.clear();
         self.terminal_error = None;
         cx.notify();
@@ -394,16 +374,10 @@ impl Dialogs {
             .close_on_click_modal(true)
             .close_on_press_escape(true)
             .show_close(true)
-            .body_max_height(match kind {
-                DialogKind::Settings | DialogKind::Models => 680.0,
-                _ => 560.0,
-            })
             .on_close(move |_, cx| {
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, cx| {
                         this.active = None;
-                        this.model_editor_open = false;
-                        this.models.update(cx, |models, _| models.cancel_editor());
                     });
                 }
             })
@@ -524,7 +498,7 @@ impl Dialogs {
                     .test_support()
                     .h(px(330.0))
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .p_3()
                     .rounded(px(8.0))
                     .bg(my_gpui_kit::rgb(0x101419))
@@ -599,7 +573,7 @@ impl Dialogs {
         weak: &Rc<my_gpui_kit::WeakEntity<Self>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let root = self.dirs.omp_dir().map(|path| path.join("agents"));
         div()
             .id("dialog-agents")
@@ -733,7 +707,7 @@ impl Dialogs {
         weak: &Rc<my_gpui_kit::WeakEntity<Self>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let input = window.use_keyed_state("dialog-history-search", cx, |window, cx| {
             my_gpui_kit::component::input::InputState::new(window, cx)
         });
@@ -952,19 +926,6 @@ impl Render for Dialogs {
         let terminal = self.render_terminal(window, cx).into_any_element();
         let agents = self.render_agents(&weak, cx).into_any_element();
         let history = self.render_history(window, &weak, cx).into_any_element();
-        let models = if self.active == Some(DialogKind::Models) {
-            self.models.clone().into_any_element()
-        } else {
-            div().into_any_element()
-        };
-        let settings = if self.active == Some(DialogKind::Settings) {
-            self.settings
-                .clone()
-                .map(IntoElement::into_any_element)
-                .unwrap_or_else(|| div().child("设置尚未初始化").into_any_element())
-        } else {
-            div().into_any_element()
-        };
         let diagnostics = self.render_diagnostics(&weak, cx).into_any_element();
         let feedback = self.render_feedback(&weak, cx).into_any_element();
         div()
@@ -983,14 +944,6 @@ impl Render for Dialogs {
                 "历史会话",
                 DialogKind::History,
                 history,
-                cx,
-            ))
-            .child(self.dialog("dialog-models", "模型管理", DialogKind::Models, models, cx))
-            .child(self.dialog(
-                "dialog-settings",
-                "设置",
-                DialogKind::Settings,
-                settings,
                 cx,
             ))
             .child(self.dialog(
@@ -1021,13 +974,57 @@ pub struct DiagnosticsSnapshot {
 }
 
 impl Dialogs {
+    fn export_diagnostics(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let snapshot = self.diagnostics.clone();
+        let log_dir = snapshot
+            .as_ref()
+            .map(|value| value.status.log_dir.clone())
+            .unwrap_or_else(|| self.dirs.log_dir().to_path_buf());
+        my_gpui_kit::ext::file_dialog::save_file(
+            window,
+            cx,
+            my_gpui_kit::ext::SaveFileOptions::new()
+                .suggested_name(format!(
+                    "omp-diagnostics-{}.txt",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ))
+                .extensions(["txt"])
+                .prompt("导出诊断文件"),
+            move |outcome, _, cx| {
+                let my_gpui_kit::ext::FileDialogOutcome::Picked(path) = outcome else {
+                    return;
+                };
+                let result = crate::logging::write_diagnostics_report(
+                    &log_dir,
+                    &path,
+                    &feedback_summary(snapshot.as_ref()),
+                );
+                let message = match &result {
+                    Ok(()) => "诊断文件已导出".to_string(),
+                    Err(error) => format!("导出诊断文件失败：{error}"),
+                };
+                my_gpui_kit::services::toast(
+                    cx,
+                    message,
+                    my_gpui_kit::ToastOptions {
+                        kind: Some(match result {
+                            Ok(()) => my_gpui_kit::FeedbackKind::Success,
+                            Err(_) => my_gpui_kit::FeedbackKind::Error,
+                        }),
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+    }
+
     /// 反馈：诊断文本 + 日志尾，可一键复制或带日志复制。
     fn render_feedback(
         &self,
         weak: &Rc<my_gpui_kit::WeakEntity<Self>>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let snapshot = self.diagnostics.clone();
         let summary = feedback_summary(snapshot.as_ref());
         let with_logs = feedback_with_logs(snapshot.as_ref());
@@ -1093,6 +1090,21 @@ impl Dialogs {
                                             ..Default::default()
                                         },
                                     );
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("dialog-feedback-export")
+                            .label("导出诊断文件")
+                            .ghost()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |window, cx| {
+                                    if let Some(entity) = weak.upgrade() {
+                                        entity.update(cx, |this, cx| {
+                                            this.export_diagnostics(window, cx);
+                                        });
+                                    }
                                 }
                             }),
                     )
@@ -1310,7 +1322,6 @@ fn disabled_agents(dirs: &AppDirs) -> Vec<String> {
 mod tests {
     use super::*;
     use my_gpui_kit::AppContext as _;
-    use omp_core::model_catalog::{ModelEntry, ModelInfo, ProviderEntry};
 
     fn test_dirs(home: &std::path::Path) -> AppDirs {
         AppDirs::new(
@@ -1340,64 +1351,6 @@ mod tests {
     }
 
     #[test]
-    fn model_groups_preserve_provider_order_and_filter_by_capability() {
-        let providers = vec![
-            ProviderEntry {
-                id: "second".into(),
-                models: vec![ModelEntry {
-                    id: "vision".into(),
-                    name: "Vision".into(),
-                    context_window: 128_000,
-                    max_tokens: 8192,
-                    reasoning: true,
-                    input: vec!["text".into(), "image".into()],
-                    supports_tools: true,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-            ProviderEntry {
-                id: "first".into(),
-                models: vec![ModelEntry {
-                    id: "chat".into(),
-                    name: "Chat".into(),
-                    input: vec!["text".into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
-        ];
-        let groups = model_dialog::filter_models(&providers, &[], "");
-        assert_eq!(
-            groups.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
-            ["second", "first"]
-        );
-        assert_eq!(groups[0].1[0].id, "vision");
-        let image = model_dialog::filter_models(&providers, &[], "图像");
-        assert_eq!(image[0].1.len(), 1);
-        assert!(image[1].1.is_empty());
-        let tools = model_dialog::filter_models(&providers, &[], "工具");
-        assert_eq!(tools[0].1.len(), 1, "{tools:?}");
-        assert!(tools[1].1.is_empty());
-        assert!(model_dialog::capability_tags(&providers[0].models[0]).contains(&"推理"));
-    }
-
-    #[test]
-    fn api_key_redaction_never_exposes_short_or_long_secrets() {
-        assert_eq!(model_dialog::redact_key(""), "");
-        assert_eq!(model_dialog::redact_key("abc"), "•••");
-        assert_eq!(model_dialog::redact_key("abcd"), "••••");
-        assert_eq!(model_dialog::redact_key("sk-secret-value"), "s••••e");
-        let provider = ProviderEntry {
-            api_key: "sk-secret-value".into(),
-            ..Default::default()
-        };
-        let debug = format!("{provider:?}");
-        assert!(!debug.contains("sk-secret-value"));
-        assert!(debug.contains("<redacted>"));
-    }
-
-    #[test]
     fn diagnostics_missing_executable_lock_and_logs_are_explicit() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = test_dirs(temp.path());
@@ -1407,7 +1360,7 @@ mod tests {
             runtime_error: Some("omp missing".into()),
             ..test_status()
         };
-        let snapshot = model_dialog::diagnostics_snapshot(&dirs, &status);
+        let snapshot = diagnostics_snapshot(&dirs, &status);
         assert_eq!(snapshot.status.omp_executable, None);
         assert_eq!(
             snapshot.writer_lock,
@@ -1425,46 +1378,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn model_groups_merge_cli_models_without_losing_config_order() {
-        let providers = vec![ProviderEntry {
-            id: "p".into(),
-            models: vec![ModelEntry {
-                id: "local".into(),
-                name: "Local".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }];
-        let available = vec![ModelInfo {
-            id: "cli".into(),
-            provider: "p".into(),
-            name: "CLI".into(),
-            ..Default::default()
-        }];
-        let groups = model_dialog::filter_models(&providers, &available, "");
-        assert_eq!(
-            groups[0]
-                .1
-                .iter()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>(),
-            ["cli", "local"]
-        );
-        let filtered = model_dialog::filter_models(&providers, &available, "local");
-        assert_eq!(filtered[0].1.len(), 1);
-    }
-
     #[my_gpui_kit::test]
     fn dialog_kinds_are_mutually_exclusive(cx: &mut my_gpui_kit::TestAppContext) {
         cx.update(|app| my_gpui_kit::init(app));
         let temp = tempfile::tempdir().unwrap();
         let entity = cx.new(|cx| Dialogs::new(test_dirs(temp.path()), test_status(), cx));
-        let kinds = [
-            DialogKind::Terminal,
-            DialogKind::History,
-            DialogKind::Settings,
-        ];
+        let kinds = [DialogKind::Terminal, DialogKind::History];
         for kind in kinds {
             entity.update(cx, |dialogs, cx| dialogs.open(kind, cx));
             let active = entity.update(cx, |dialogs, _| dialogs.active);

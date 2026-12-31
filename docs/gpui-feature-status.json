@@ -10,10 +10,14 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/app_control_dialog.rs",
-        "omp-core/src/app_control.rs",
-        "desktop-gpui/src/lib.rs"
+        "desktop-gpui/src/control.rs",
+        "desktop-gpui/src/main.rs",
+        "omp-core/src/control.rs",
+        "omp-core/src/control_http.rs",
+        "omp-core/src/control_store.rs",
+        "omp-core/src/app_control.rs"
       ],
-      "note": "GPUI 主窗动作弹窗（confirm/secret/activeSessions/uiAction）与 SessionAttachments 已实现；未影子验收"
+      "note": "统一应用控制接口：127.0.0.1 HTTP + 隐藏 control 子命令、确认弹窗二次鉴权与超时、作业/批量回滚/回收站；契约见 docs/25-app-control-contract.md；未影子验收"
     },
     "src/components/AppFeedbackDialog/index.vue": {
       "status": "partial",
@@ -82,12 +86,13 @@
       "note": "GPUI 由 app.rs 事件循环与 home_dialogs 承接启动任务（更新/安装/遥测提示）；桌宠与悬浮球事件已废弃不迁移；未影子验收"
     },
     "src/components/TelemetryConsentDialog.vue": {
-      "status": "partial",
+      "status": "migrated",
       "gpui": [
         "desktop-gpui/src/home_dialogs.rs",
-        "omp-core/src/telemetry.rs"
+        "omp-core/src/telemetry.rs",
+        "omp-core/src/telemetry_client.rs"
       ],
-      "note": "GPUI 遥测同意弹窗（状态读取/同意/拒绝）已实现；未影子验收"
+      "note": "同意写 telemetry-consent.json 并接入遥测服务；无新增依赖；未影子验收"
     },
     "src/components/WindowControls/index.vue": {
       "status": "todo",
@@ -405,9 +410,10 @@
     "src/layouts/components/SidebarSessionRow.vue": {
       "status": "partial",
       "gpui": [
-        "desktop-gpui/src/sidebar_view.rs"
+        "desktop-gpui/src/sidebar_view.rs",
+        "desktop-gpui/src/workbench.rs"
       ],
-      "note": "会话行第二轮对齐；未影子验收"
+      "note": "会话行第二轮对齐；待确认审批/计划判定、琥珀底、左竖条、呼吸指针与胶囊已实现；未影子验收"
     },
     "src/layouts/components/TabsBar/components/TabsActions.vue": {
       "status": "todo",
@@ -679,10 +685,13 @@
       "status": "partial",
       "gpui": [
         "omp-core/src/cross_session.rs",
+        "omp-core/src/cross_session_bridge.rs",
+        "omp-core/src/ompdesktop_cross_session.js",
         "desktop-gpui/src/session_actor.rs",
+        "desktop-gpui/src/workbench.rs",
         "desktop-gpui/src/app.rs"
       ],
-      "note": "GPUI 跨项目协作配置同步、started/awaiting-ui 事件与通知已实现；未影子验收"
+      "note": "GPUI 跨项目 HTTP 桥、独占进程、started/awaiting-ui 事件与原会话点击复用已实现；未影子验收"
     },
     "src/services/omp/desktop-activity.ts": {
       "status": "degraded",
@@ -1151,9 +1160,12 @@
       "note": ""
     },
     "src/services/omp/telemetry-errors.ts": {
-      "status": "todo",
-      "gpui": [],
-      "note": ""
+      "status": "partial",
+      "gpui": [
+        "omp-core/src/telemetry_v2.rs",
+        "omp-core/src/telemetry.rs"
+      ],
+      "note": "错误分类映射为封闭枚举与指纹，不上报原始错误文本；未影子验收"
     },
     "src/services/omp/terminal-font.ts": {
       "status": "todo",
@@ -1361,7 +1373,7 @@
     "src/stores/modules/quota.ts": {
       "status": "partial",
       "gpui": [
-        "omp-core/src/quota.rs",
+        "omp-core/src/quota/mod.rs",
         "desktop-gpui/src/settings/data_view.rs"
       ],
       "note": "GPUI 配额源存储与试查询已实现（不发起网络请求）；未影子验收"
@@ -1387,22 +1399,26 @@
         "desktop-gpui/src/float_ball.rs",
         "desktop-gpui/src/app.rs"
       ],
-      "note": "独立悬浮球窗口已实现：64×64 透明置顶、拖拽落盘、悬停面板、单击固定、双击唤起主界面、右键菜单（显示主界面/固定/隐藏）；GPUI 端未接入配额查询适配器，球心显示脉冲点而非配额百分比，右键菜单无切换配额源"
+      "note": "独立悬浮球窗口已实现：64×64 透明置顶、拖拽落盘、悬停面板、单击固定、双击唤起主界面、右键菜单（显示主界面/固定/隐藏）；已接入配额查询（每 30 秒刷新），球心双环展示主配额源前两档占比、无数据时显示脉冲点；未迁移重置券/积分/登录窗口"
     },
     "src/views/float-panel/index.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/float_ball.rs"
       ],
-      "note": "悬停配额面板已实现：列出启用配额源与「暂无配额数据」占位、已固定标记、打开配额设置；未接入实时配额查询与多源切换"
+      "note": "悬停配额面板已实现：多源标签切换、主配额环与用量/重置时间、补充指标、错误与空态、手动刷新、已固定标记、打开配额设置；未迁移重置券/积分/登录窗口"
     },
     "src/views/settings/components/AppControlPanel.vue": {
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/settings/data_view.rs",
+        "desktop-gpui/src/control.rs",
+        "omp-core/src/control.rs",
+        "omp-core/src/control_http.rs",
+        "omp-core/src/control_store.rs",
         "omp-core/src/app_control.rs"
       ],
-      "note": "GPUI 应用控制与审计已实现；未影子验收"
+      "note": "GPUI 应用控制设置与审计已实现，能力目录/作业/回收站/批量事务由统一控制层承载；未影子验收"
     },
     "src/views/settings/components/AppearanceThemePanel.vue": {
       "status": "partial",
@@ -1688,7 +1704,7 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/settings/data_view.rs",
-        "omp-core/src/quota.rs"
+        "omp-core/src/quota/mod.rs"
       ],
       "note": "GPUI 配额试查询已实现（不联网，展示请求预览与变量）；未影子验收"
     },
@@ -1696,7 +1712,7 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/settings/data_view.rs",
-        "omp-core/src/quota.rs"
+        "omp-core/src/quota/mod.rs"
       ],
       "note": "GPUI 配额源编辑已实现；未影子验收"
     },
@@ -1704,7 +1720,7 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/settings/data_view.rs",
-        "omp-core/src/quota.rs"
+        "omp-core/src/quota/mod.rs"
       ],
       "note": "GPUI 配额脚本变量查看已实现；未影子验收"
     },
@@ -1765,9 +1781,10 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/settings/general_view.rs",
-        "omp-core/src/telemetry.rs"
+        "omp-core/src/telemetry.rs",
+        "omp-core/src/telemetry_client.rs"
       ],
-      "note": "GPUI 遥测同意开关与状态摘要已实现；未影子验收"
+      "note": "GPUI 遥测开关、配置/队列/最近发送/错误状态摘要已接入唯一同意真值；未影子验收"
     },
     "src/views/settings/components/TerminalPanel.vue": {
       "status": "partial",
@@ -1848,7 +1865,7 @@
       "gpui": [
         "desktop-gpui/src/home_dialogs.rs"
       ],
-      "note": "GPUI 异常会话弹窗（未读失败/崩溃会话选择与标记已读）已实现；未影子验收"
+      "note": "GPUI 复刻「打开哪个会话？」启动选择器（异常段置顶+最近 5 条、全选/全部取消/已选计数、取消不标已读、异常项打开后各发「继续」、24h TTL、排除归档、与侧栏红点同源 RunStateStore）；未影子验收"
     },
     "src/views/workbench/components/AboutDialog.vue": {
       "status": "partial",
@@ -2109,7 +2126,7 @@
       "status": "partial",
       "gpui": [
         "desktop-gpui/src/welcome_view.rs",
-        "desktop-gpui/src/model_dialog.rs"
+        "desktop-gpui/src/settings/models_view.rs"
       ],
       "note": "模型下拉含搜索、供应商分组、能力描述、管理模型入口；未实现基于 reliability.model_choice_stats 的常用前 3 与 MAX_VISIBLE_MODELS=12 上限，面板宽度未按 PANEL_MAX_WIDTH=340 对齐。未影子验收。"
     },

@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 
-use gpui_component::scroll::ScrollableElement as _;
+use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::{
     config, div, prelude::FluentBuilder as _, px, App, Context, DialogSize, Global,
     InteractiveElement as _, IntoElement, MyIcon, ParentElement as _, StatefulInteractiveElement as _,
@@ -287,7 +287,7 @@ pub fn render(wb: &Workbench, weak: &QueueWeak, cx: &Context<Workbench>) -> my_g
                 .child(
                     div()
                         .text_color(p.text_secondary)
-                        .child("OMP 侧队列（只读，引擎排的）"),
+                        .child("OMP 侧队列（引擎排的；可移除或提前）"),
                 )
                 .children(native.iter().enumerate().map(|(index, row)| {
                     div()
@@ -319,6 +319,43 @@ pub fn render(wb: &Workbench, weak: &QueueWeak, cx: &Context<Workbench>) -> my_g
                                     .test_support()
                                     .text_color(p.text_tertiary)
                                     .child("本轮已插入"),
+                            )
+                        })
+                        .when(!row.live, |this| {
+                            let weak_remove = weak.clone();
+                            let weak_promote = weak.clone();
+                            let kind = row.kind;
+                            let text_remove = row.text.clone();
+                            let text_promote = row.text.clone();
+                            this.child(
+                                my_gpui_kit::MyButton::new(format!(
+                                    "queue-native-remove-{index}"
+                                ))
+                                .label("移除")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, cx| {
+                                    if let Some(wb) = weak_remove.upgrade() {
+                                        let text = text_remove.clone();
+                                        wb.update(cx, |wb, cx| {
+                                            wb.remove_native_queued(kind, &text, cx)
+                                        });
+                                    }
+                                }),
+                            )
+                            .child(
+                                my_gpui_kit::MyButton::new(format!(
+                                    "queue-native-promote-{index}"
+                                ))
+                                .label("提前")
+                                .small()
+                                .ghost()
+                                .on_click(move |_, cx| {
+                                    if let Some(wb) = weak_promote.upgrade() {
+                                        let text = text_promote.clone();
+                                        wb.update(cx, |wb, cx| wb.promote_native_queued(&text, cx));
+                                    }
+                                }),
                             )
                         })
                 })),
@@ -600,7 +637,7 @@ pub fn render_edit_dialog(
     };
     let p = config(cx).theme.palette;
     let input = window.use_keyed_state("queue-edit-text", cx, |window, cx| {
-        gpui_component::input::TextareaState::new(window, cx)
+        my_gpui_kit::TextareaState::new(window, cx)
     });
     if wb.queue_edit_loaded_id != Some(id) {
         let raw = wb

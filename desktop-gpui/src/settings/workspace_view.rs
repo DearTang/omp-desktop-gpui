@@ -97,6 +97,7 @@ impl ProjectsPanel {
                 self.state = state;
                 self.notice = Some(format!("已添加项目 {path}"));
                 self.error = None;
+                crate::app_ui_actions::sync_cross_session_config_from_dirs(&self.dirs, None);
             }
             Err(error) => self.error = Some(error),
         }
@@ -112,6 +113,7 @@ impl ProjectsPanel {
                 self.state = state;
                 self.notice = Some(format!("已移除项目 {path}"));
                 self.error = None;
+                crate::app_ui_actions::sync_cross_session_config_from_dirs(&self.dirs, None);
             }
             Err(error) => self.error = Some(error),
         }
@@ -121,7 +123,7 @@ impl ProjectsPanel {
 
 impl Render for ProjectsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let input = self.form.input(window, cx, "projects-path", "", "输入项目绝对路径");
         let mut paths = self
@@ -276,7 +278,8 @@ impl TerminalPanel {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let mut values = self.values.clone();
+        // 只改终端字段；基线取磁盘最新值，避免旧快照把主题等覆盖回去。
+        let mut values = store::load(&self.dirs).unwrap_or_else(|_| self.values.clone());
         values.terminal_font_family = self.form.input_value(cx, "terminal-font-family").trim().into();
         let font_size = self.form.input_value(cx, "terminal-font-size");
         values.terminal_font_size = match parse_setting_number(&font_size, "终端字号") {
@@ -351,11 +354,11 @@ impl TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let v = self.values.clone();
         let fields = [
-            ("terminal-font-family", "字体（留空使用系统等宽）", v.terminal_font_family.clone()),
+            ("terminal-font-family", "字体（留空跟随系统终端字体）", v.terminal_font_family.clone()),
             ("terminal-font-size", "字号（10-20）", v.terminal_font_size.to_string()),
             ("terminal-line-height", "行高（1.0-2.0）", v.terminal_line_height.to_string()),
             ("terminal-letter-spacing", "字间距", v.terminal_letter_spacing.to_string()),
@@ -378,7 +381,7 @@ impl Render for TerminalPanel {
             )
             .child(
                 my_gpui_kit::MyToggle::new("terminal-font-auto")
-                    .label("自动选择等宽字体")
+                    .label("自动跟随系统终端字体")
                     .checked(v.terminal_font_auto)
                     .on_change({
                         let weak = weak.clone();
@@ -455,11 +458,7 @@ impl Render for TerminalPanel {
                         .bg(p.bg_base.opacity(v.terminal_bg_opacity))
                         .text_size(px(v.terminal_font_size))
                         .line_height(px(v.terminal_font_size * v.terminal_line_height))
-                        .font_family(if v.terminal_font_family.trim().is_empty() {
-                            "Consolas".to_string()
-                        } else {
-                            v.terminal_font_family.clone()
-                        })
+                        .font_family(crate::terminal_dock::terminal_font_family(&v))
                         .child(format!(
                             "PS F:\\workspace> omp --version {}",
                             match v.terminal_cursor_style.as_str() {
@@ -711,7 +710,7 @@ impl RemoteHostsPanel {
 
 impl Render for RemoteHostsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let hosts = self.hosts.hosts.clone();
         let mut root = div()
@@ -1143,7 +1142,7 @@ impl OmpConfigPanel {
 
 impl Render for OmpConfigPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let Some(snapshot) = self.snapshot.clone() else {
             return div()
@@ -1477,7 +1476,7 @@ impl RemoteControlPanel {
 
 impl Render for RemoteControlPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette.clone();
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let config = self.config.clone();
         self.sync_form(window, cx);

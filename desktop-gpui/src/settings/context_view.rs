@@ -329,7 +329,7 @@ impl ContextFilesPanel {
 impl Render for ContextFilesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_editor(window, cx);
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let weak = cx.weak_entity();
         let selected = self.selected_entry().cloned();
         let drafts = self.drafts.clone();

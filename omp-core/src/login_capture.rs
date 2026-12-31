@@ -14,7 +14,7 @@ use crate::file_storage;
 use crate::host::AppDirs;
 use crate::lock_util::lock;
 
-static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

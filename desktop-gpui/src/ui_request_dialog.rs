@@ -119,9 +119,9 @@ impl Workbench {
                     });
                 FormControl::Text(state)
             } else {
-                let state: Entity<gpui_component::input::TextareaState> =
+                let state: Entity<my_gpui_kit::TextareaState> =
                     window.use_keyed_state(key, cx, |window, cx| {
-                        gpui_component::input::TextareaState::new(window, cx)
+                        my_gpui_kit::TextareaState::new(window, cx)
                     });
                 FormControl::Multiline(state)
             };
@@ -152,7 +152,7 @@ impl Workbench {
                 self.approval_subscriptions.push(subscription);
             }
             let localized = crate::ui_request::localized_message(&message);
-            let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+            let p = my_gpui_kit::palette(cx);
             let input_body = div()
                 .flex()
                 .flex_col()
@@ -325,7 +325,7 @@ impl Workbench {
                             refresh_approval(weak_click.clone(), cx);
                         });
                     clicks.push(click.clone());
-                    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                    let p = my_gpui_kit::palette(cx);
                     options.push(ask_option_card(
                         format!("ask-{request_id}-{page_index}-{option_index}"),
                         option_index + 1,
@@ -406,7 +406,7 @@ impl Workbench {
                     },
                 );
                 self.approval_subscriptions.push(subscription);
-                let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+                let p = my_gpui_kit::palette(cx);
                 let custom_chosen = !custom.borrow().trim().is_empty();
                 let custom_row = div()
                     .id(SharedString::from(format!(
@@ -603,7 +603,7 @@ impl Workbench {
                     })
                     .into_any_element()
             });
-            let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+            let p = my_gpui_kit::palette(cx);
             let body = div()
                 .flex()
                 .flex_col()
@@ -714,9 +714,9 @@ impl Workbench {
                             let control = match &field.kind {
                                 FormKind::Text if !field.hidden && field.multiline => {
                                     let key = format!("form-textarea-{request_id}-{index}");
-                                    let state: Entity<gpui_component::input::TextareaState> =
+                                    let state: Entity<my_gpui_kit::TextareaState> =
                                         window.use_keyed_state(key, cx, |window, cx| {
-                                            gpui_component::input::TextareaState::new(window, cx)
+                                            my_gpui_kit::TextareaState::new(window, cx)
                                         });
                                     state.update(cx, |state, cx| {
                                         state.set_value(field.value.clone(), window, cx)
@@ -757,7 +757,7 @@ impl Workbench {
                     .child(error)
             });
             let localized = crate::ui_request::localized_message(&message);
-            let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+            let p = my_gpui_kit::palette(cx);
             // 自适应分页（对齐 Tauri paginateFormSections；GPUI 表单无分区，每个可见字段算一题）。
             let visible: Vec<usize> = fields
                 .iter()
@@ -1195,7 +1195,7 @@ impl Workbench {
                 .retain(|(key, _), _| !key.starts_with("select:") || key == &question_key);
             let cursor_key = (question_key.clone(), 0);
             let cursor = select_cursor(self.dialog_cursor.get(&cursor_key).copied(), initial, visible_count);
-            let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+            let p = my_gpui_kit::palette(cx);
             let mut body = div().flex().flex_col().gap_3().w_full().min_w_0();
             if is_approval && !info.tool.is_empty() {
                 body = body.child(approval_context_block(&info, p, context_max_height));
@@ -1470,7 +1470,7 @@ impl Workbench {
                 ],
                 cx,
             );
-            let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+            let p = my_gpui_kit::palette(cx);
             dialog
                 .custom_width(px(520.0))
                 .child(approval_message_block(&localized, context_max_height, p))
@@ -2114,7 +2114,7 @@ pub(crate) fn render_form_media(
     cx: &my_gpui_kit::App,
 ) -> my_gpui_kit::AnyElement {
     use my_gpui_kit::StyledImage as _;
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let resolved = resolved_form_media(media, cwd);
     div()
         .flex()
@@ -2216,7 +2216,7 @@ impl Workbench {
             .collect();
         let position = loaded.iter().position(|item| *item == index)?;
         let current = resolved.get(index)?;
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let fit = |image: my_gpui_kit::Img| {
             image
                 .object_fit(my_gpui_kit::ObjectFit::Contain)
@@ -2302,7 +2302,7 @@ pub(crate) fn dialog_footer_bar(
     actions: Vec<my_gpui_kit::AnyElement>,
     cx: &mut my_gpui_kit::App,
 ) -> my_gpui_kit::AnyElement {
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     div()
         .flex()
         .items_center()
@@ -3074,7 +3074,7 @@ impl FormField {
 #[derive(Clone)]
 pub(crate) enum FormControl {
     Text(Entity<my_gpui_kit::component::input::InputState>),
-    Multiline(Entity<gpui_component::input::TextareaState>),
+    Multiline(Entity<my_gpui_kit::TextareaState>),
     Hidden(String),
     Unsupported,
     Choice(Rc<FormChoiceState>),
@@ -4124,7 +4124,7 @@ pub(crate) fn choice_menu(
 ) -> impl IntoElement {
     let selected_label = selected.clone();
     let weak = weak.clone();
-    let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+    let p = my_gpui_kit::palette(cx);
     let mut menu = my_gpui_kit::MyDropdown::new(id, selected)
         .width(px(110.0))
         .trigger(

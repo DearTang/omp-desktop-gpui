@@ -146,9 +146,15 @@ pub struct AgentObservers {
 #[derive(Clone, Default)]
 pub struct AgentStartOptions {
     pub tab_id: String,
+    /// 跨项目会话：所有帧只交给桥 observer，不投普通全局 UI 通道。
+    pub suppress_ui_frames: bool,
     pub cwd: String,
     pub model: Option<String>,
     pub resume: Option<String>,
+    /// 用 `--restore` 恢复会话并继续上次中断的轮次（与 `resume` 同给时优先 `--restore`）。
+    pub restore: bool,
+    /// 不受信任项目安全模式：`--untrusted-project`，忽略项目提供的配置/提示词/LSP。
+    pub untrusted_project: bool,
     pub thinking: Option<String>,
     /// 本次会话的费用上限（USD）；None 表示不限制。
     pub max_cost: Option<f64>,
@@ -853,11 +859,25 @@ pub fn start_agent_process(
         .map(str::trim)
         .filter(|v| !v.is_empty())
     {
-        if supports_flag("--resume") {
+        if options.restore && local_caps && supports_flag("--restore") {
+            args.push("--restore".into());
+            args.push(r.into());
+        } else if supports_flag("--resume") {
+            if options.restore {
+                degraded.push("--restore 恢复未完成轮次（退回 --resume）");
+            }
             args.push("--resume".into());
             args.push(r.into());
         } else {
             degraded.push("--resume 恢复会话");
+        }
+    }
+    // 不受信任项目安全模式只对本地会话下发；远端 omp 版本未知，传未知参数会启动即退。
+    if options.untrusted_project && local_caps {
+        if supports_flag("--untrusted-project") {
+            args.push("--untrusted-project".into());
+        } else {
+            degraded.push("--untrusted-project 不受信任项目模式");
         }
     }
     if let Some(t) = options
@@ -1318,7 +1338,9 @@ pub fn start_agent_process(
     // 合流只影响 emit 给 UI 的帧；observer 仍拿完整逻辑流（用量/转录归并要全量）。
     // GUI 投递线程：读流线程只入队（见 spawn_frame_dispatcher 的注释）。workflow
     // actor 的帧不投 UI，不需要线程与队列。
-    let outgoing = (!workflow_actor).then(|| spawn_frame_dispatcher(tab_id.clone()));
+    let suppress_ui_frames = options.suppress_ui_frames && tab_id.starts_with("cross-");
+    let outgoing = (!workflow_actor && !suppress_ui_frames)
+        .then(|| spawn_frame_dispatcher(tab_id.clone()));
 
     let frame_tx = outgoing.clone();
     let ready_for_telemetry = Arc::new(AtomicBool::new(false));
@@ -1397,7 +1419,10 @@ pub fn start_agent_process(
                     observer(status.code);
                 }
             }
-            if removed.is_some() && !is_workflow_actor_tab_id(&watch_tab) {
+            if removed.is_some()
+                && !is_workflow_actor_tab_id(&watch_tab)
+                && !watch_tab.starts_with("cross-")
+            {
                 // 先读 CLI 的致命原因：stderr 的早期启动提示会把它淹没。
                 let detail = omp_cli_exit_detail(watch_pid);
                 // 等 stderr 读完后再判启动阶段，避免把尚未消费的 phase 当成未知。
@@ -1485,6 +1510,11 @@ fn cli_error_detail(text: &str) -> Option<String> {
             |error| format!("{message}: {error}"),
         ))
     })
+}
+
+/// 会话进程是否仍在注册表中（可以发送 RPC）。
+pub fn has_agent_process(registry: &AgentRegistry, tab_id: &str) -> bool {
+    registry.processes().contains_key(tab_id)
 }
 
 /// 同步向已注册 actor 写一行 NDJSON；调用方应在专用线程中执行。
@@ -1630,6 +1660,8 @@ pub async fn agent_start(
                 model,
                 telemetry_resumed: resume.is_some(),
                 resume,
+                restore: false,
+                untrusted_project: false,
                 thinking,
                 max_cost,
                 cli_flags,
@@ -1648,6 +1680,7 @@ pub async fn agent_start(
                 remote_workspace,
                 remote_force,
                 cross_session_depth: 0,
+                suppress_ui_frames: false,
                 disable_app_control: disable_app_control.unwrap_or(false),
             },
             observers,

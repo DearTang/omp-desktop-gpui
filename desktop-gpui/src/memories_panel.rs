@@ -251,7 +251,7 @@ impl MemoriesPanel {
 
 impl Render for MemoriesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<my_gpui_kit::KitConfig>().theme.palette;
+        let p = my_gpui_kit::palette(cx);
         let open = self.workbench.read(cx).memories_open;
         let session_bound = self.workbench.read(cx).memories_for_session;
         let entries = self.entries(cx);
@@ -423,16 +423,16 @@ impl Render for MemoriesPanel {
                     name: String::new(),
                     detail: String::new(),
                 });
-            let name_state: Entity<gpui_component::input::InputState> = window.use_keyed_state(
+            let name_state: Entity<my_gpui_kit::InputState> = window.use_keyed_state(
                 SharedString::from(format!("memories-name-{id}")),
                 cx,
-                |window, cx| gpui_component::input::InputState::new(window, cx),
+                |window, cx| my_gpui_kit::InputState::new(window, cx),
             );
-            let detail_state: Entity<gpui_component::input::TextareaState> = window
+            let detail_state: Entity<my_gpui_kit::TextareaState> = window
                 .use_keyed_state(
                     SharedString::from(format!("memories-detail-{id}")),
                     cx,
-                    |window, cx| gpui_component::input::TextareaState::new(window, cx),
+                    |window, cx| my_gpui_kit::TextareaState::new(window, cx),
                 );
             if name_state.read(cx).value().is_empty() && !current.name.is_empty() {
                 name_state.update(cx, |input, cx| {
@@ -511,7 +511,6 @@ impl Render for MemoriesPanel {
             .size(my_gpui_kit::DialogSize::Lg)
             .hide_footer(true)
             .open(open)
-            .body_max_height(620.0)
             .on_close({
                 let workbench = workbench.clone();
                 move |_, cx| {

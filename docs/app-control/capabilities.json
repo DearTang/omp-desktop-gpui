@@ -1,0 +1,1356 @@
+[
+  {
+    "name": "sessions.active.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.send",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "message",
+        "kind": "string",
+        "required": true,
+        "description": "发送给当前会话的消息",
+        "sensitive": false
+      },
+      {
+        "name": "tabId",
+        "kind": "string",
+        "required": false,
+        "description": "来源/目标会话 ID；省略时使用活动会话",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId），完成后通过 control.jobs.get 查询结果",
+    "example": {
+      "message": "总结当前进度"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "sessions.active.stop",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.set_model",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "selector",
+        "kind": "string",
+        "required": true,
+        "description": "模型选择器，如 provider/model",
+        "sensitive": false
+      },
+      {
+        "name": "tabId",
+        "kind": "string",
+        "required": false,
+        "description": "目标会话 ID；省略时使用活动会话",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId），等待会话回包后通过 control.jobs.get 查询真实结果",
+    "example": {
+      "selector": "openai/gpt-5"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "sessions.active.set_thinking",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.set_mode",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.rename",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "prompts.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "prompts.save",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "prompts.delete",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "personas.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "personas.save",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "personas.delete",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "personas.set_enabled",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "personas.set_active",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "memories.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "memories.save",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "memories.delete",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "guardrails.save",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "guardrails.delete",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.memories.bind",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "autoswitch.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "autoswitch.save",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "autoswitch.delete",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "autoswitch.set_enabled",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "autoswitch.clear_logs",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "settings.get",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "settings.patch",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.branch",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.fork",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.export_html",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.active.continue",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "message",
+        "kind": "string",
+        "required": true,
+        "description": "消息内容",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId）",
+    "example": {
+      "message": "继续执行"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "sessions.queue.list",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.queue.enqueue",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "message",
+        "kind": "string",
+        "required": true,
+        "description": "消息内容",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId）",
+    "example": {
+      "message": "继续执行"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "sessions.queue.update",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.queue.remove",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.queue.clear",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.sync.state",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.sync.configure",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.sync.remote_list",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.sync.push_project",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "sessions.sync.pull",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": false,
+    "unavailableReason": "当前 GPUI 版本尚未接通",
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "memories.clear_project",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "appearance.get",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "appearance.patch",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "shortcuts.get",
+    "summary": "主窗动作",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "shortcuts.set",
+    "summary": "主窗动作",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "动作执行结果（结构见 app_ui_actions）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "flows.run_entry",
+    "summary": "主窗动作",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "entryId",
+        "kind": "string",
+        "required": true,
+        "description": "流程库条目 ID（兼容 id）",
+        "sensitive": false
+      },
+      {
+        "name": "cwd",
+        "kind": "string",
+        "required": false,
+        "description": "项目目录",
+        "sensitive": false
+      },
+      {
+        "name": "mode",
+        "kind": "string",
+        "required": false,
+        "description": "send 或 prefill",
+        "sensitive": false
+      },
+      {
+        "name": "args",
+        "kind": "string",
+        "required": false,
+        "description": "附加参数文本",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId），任务在目标会话执行完成后可查询",
+    "example": {
+      "entryId": "skill:my-skill"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "control.capabilities",
+    "summary": "列出全部应用能力、权限、参数与可用状态",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "能力目录与协议版本",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "control.status",
+    "summary": "查询控制服务状态与安全设置",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "协议版本、当前权限设置与发现信息（不含令牌）",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "control.audit.list",
+    "summary": "查询最近的审计记录（参数已脱敏）",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "limit",
+        "kind": "number",
+        "required": false,
+        "description": "返回条数，最多 500，默认 50",
+        "sensitive": false
+      }
+    ],
+    "result": "审计记录数组",
+    "example": {
+      "limit": 20
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "control.jobs.list",
+    "summary": "列出控制作业及状态",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "作业记录数组",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "control.jobs.get",
+    "summary": "查询单个控制作业状态与结果",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "作业 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "作业记录",
+    "example": {
+      "id": "job-123"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "control.jobs.cancel",
+    "summary": "取消尚未开始的排队作业",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "作业 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "取消后的作业记录",
+    "example": {
+      "id": "job-123"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "control.batch",
+    "summary": "原子批量执行多个控制动作；任一失败则回滚数据文件",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "calls",
+        "kind": "array",
+        "required": true,
+        "description": "按顺序执行的请求数组，每项含 action 与 args",
+        "sensitive": false
+      }
+    ],
+    "result": "按顺序返回的每个动作结果；失败时返回出错索引与错误",
+    "example": {
+      "calls": [
+        {
+          "action": "models.providers.list",
+          "args": {}
+        }
+      ]
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "control.trash.list",
+    "summary": "列出回收站条目（不含恢复数据）",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "回收站条目数组，含过期时间",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "control.trash.restore",
+    "summary": "从回收站恢复已删除的资源",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "回收站条目 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "恢复结果",
+    "example": {
+      "id": "trash-123"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "control.trash.purge",
+    "summary": "永久清除指定回收站条目",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "回收站条目 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "清除结果",
+    "example": {
+      "id": "trash-123"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.list",
+    "summary": "列出供应商（凭据脱敏）",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "供应商数组，apiKey 移除并附带 hasApiKey",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.get",
+    "summary": "读取单个供应商（凭据脱敏）",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "供应商 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "供应商配置（凭据脱敏）",
+    "example": {
+      "id": "openai"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.save",
+    "summary": "新建或更新供应商配置；空 apiKey 保留旧值",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "provider",
+        "kind": "object",
+        "required": true,
+        "description": "供应商对象，apiKey 可经 stdin 传入且不会回显",
+        "sensitive": false
+      },
+      {
+        "name": "provider.apiKey",
+        "kind": "string",
+        "required": false,
+        "description": "供应商密钥；响应与审计中始终脱敏",
+        "sensitive": true
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "保存结果 {id, saved, revision}",
+    "example": {
+      "provider": {
+        "apiKey": "sk-...",
+        "id": "openai",
+        "name": "OpenAI"
+      }
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.delete",
+    "summary": "删除供应商配置（进入回收站，可限时恢复）",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "供应商 ID",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, removed, trashId, revision}",
+    "example": {
+      "id": "openai"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.set_enabled",
+    "summary": "启用或停用供应商",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "供应商 ID",
+        "sensitive": false
+      },
+      {
+        "name": "enabled",
+        "kind": "boolean",
+        "required": true,
+        "description": "是否启用",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, enabled, revision}",
+    "example": {
+      "enabled": true,
+      "id": "openai"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "models.providers.reorder",
+    "summary": "调整供应商顺序",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "ids",
+        "kind": "array",
+        "required": true,
+        "description": "按目标顺序排列的供应商 ID",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{ids, revision}",
+    "example": {
+      "ids": [
+        "openai",
+        "anthropic"
+      ]
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "schedules.list",
+    "summary": "列出定时任务及运行记录",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [],
+    "result": "定时任务状态",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "schedules.save",
+    "summary": "新建或更新定时任务",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "task",
+        "kind": "object",
+        "required": true,
+        "description": "定时任务对象，省略 id 时自动生成",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, saved, revision}",
+    "example": {
+      "task": {
+        "cron": "0 9 * * *",
+        "name": "每日总结",
+        "prompt": "总结昨天"
+      }
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "schedules.delete",
+    "summary": "删除定时任务及运行记录（进入回收站，可限时恢复）",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "定时任务 ID",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, removed, trashId, revision}",
+    "example": {
+      "id": "schedule-1"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "schedules.set_enabled",
+    "summary": "启用或停用定时任务",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "定时任务 ID",
+        "sensitive": false
+      },
+      {
+        "name": "enabled",
+        "kind": "boolean",
+        "required": true,
+        "description": "是否启用",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, enabled, revision}",
+    "example": {
+      "enabled": false,
+      "id": "schedule-1"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "schedules.run",
+    "summary": "立即运行定时任务",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "定时任务 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId）",
+    "example": {
+      "id": "schedule-1"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "idle_tasks.save",
+    "summary": "新建或更新闲时任务（含闲置开关与归档）",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "task",
+        "kind": "object",
+        "required": true,
+        "description": "闲时任务对象（name、cwd、prompt，可选 model、thinking、mode、paused、archived），省略 id 时自动生成",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, saved, revision}",
+    "example": {
+      "task": {
+        "name": "修复登录",
+        "cwd": "F:/demo",
+        "prompt": "修复登录问题"
+      }
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "idle_tasks.delete",
+    "summary": "删除闲时任务（进入回收站，可限时恢复）",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "闲时任务 ID",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{id, removed, trashId, revision}",
+    "example": {
+      "id": "idle-1"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "idle_tasks.run",
+    "summary": "立即运行闲时任务（启动会话并自动发送任务）",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "id",
+        "kind": "string",
+        "required": true,
+        "description": "闲时任务 ID",
+        "sensitive": false
+      }
+    ],
+    "result": "作业号（jobId）",
+    "example": {
+      "id": "idle-1"
+    },
+    "execution": "job"
+  },
+  {
+    "name": "flows.list",
+    "summary": "列出流程库与工作流定义",
+    "access": "read",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "cwd",
+        "kind": "string",
+        "required": false,
+        "description": "项目目录，省略时使用活动会话目录",
+        "sensitive": false
+      }
+    ],
+    "result": "{entries, workflows}",
+    "example": {},
+    "execution": "sync"
+  },
+  {
+    "name": "flows.save",
+    "summary": "保存工作流定义",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "name",
+        "kind": "string",
+        "required": true,
+        "description": "工作流名称",
+        "sensitive": false
+      },
+      {
+        "name": "scope",
+        "kind": "string",
+        "required": false,
+        "description": "user 或 project",
+        "sensitive": false
+      },
+      {
+        "name": "cwd",
+        "kind": "string",
+        "required": false,
+        "description": "项目目录",
+        "sensitive": false
+      },
+      {
+        "name": "definition",
+        "kind": "object",
+        "required": true,
+        "description": "工作流定义",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{name, path, revision}",
+    "example": {
+      "definition": {
+        "name": "release",
+        "steps": []
+      },
+      "name": "release",
+      "scope": "user"
+    },
+    "execution": "sync"
+  },
+  {
+    "name": "flows.delete",
+    "summary": "删除工作流定义（进入回收站，可限时恢复）",
+    "access": "admin",
+    "confirmation": true,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "name",
+        "kind": "string",
+        "required": true,
+        "description": "工作流名称",
+        "sensitive": false
+      },
+      {
+        "name": "scope",
+        "kind": "string",
+        "required": false,
+        "description": "user 或 project",
+        "sensitive": false
+      },
+      {
+        "name": "cwd",
+        "kind": "string",
+        "required": false,
+        "description": "项目目录",
+        "sensitive": false
+      },
+      {
+        "name": "expectedRevision",
+        "kind": "string",
+        "required": false,
+        "description": "读取时的 revision；不一致时拒绝写入",
+        "sensitive": false
+      }
+    ],
+    "result": "{name, removed, trashId}",
+    "example": {
+      "name": "release",
+      "scope": "user"
+    },
+    "execution": "sync"
+  }
+]
