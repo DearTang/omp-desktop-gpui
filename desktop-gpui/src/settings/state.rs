@@ -1687,7 +1687,6 @@ impl Render for SettingsState {
         let entity = cx.weak_entity();
         let current_domain = self.domain.clone();
         let current_page = self.page.clone();
-        let selected_page = current_page.clone();
         let query = self.query.clone();
         let back_entity = entity.clone();
         let mut nav = my_gpui_kit::div()
@@ -1777,107 +1776,114 @@ impl Render for SettingsState {
             } else {
                 domain.icon.as_str()
             };
-            nav = nav.child(
-                div()
-                    .id(format!("settings-domain-{}", domain.id))
-                    .test_support()
-                    .child(
-                        my_gpui_kit::MyListRow::new(format!("settings-domain-row-{}", domain.id))
-                            .aria_label(language.text(&domain.label))
-                            .selected(selected)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        my_gpui_kit::MyIcon::new(icon)
-                                            .size(px(crate::ui_metrics::icon::INLINE))
-                                            .color(if selected { p.accent } else { p.text_tertiary }),
-                                    )
+            let mut group = div()
+                .id(format!("settings-domain-{}", domain.id))
+                .test_support()
+                .flex_col()
+                .child(
+                    my_gpui_kit::MyListRow::new(format!("settings-domain-row-{}", domain.id))
+                        .aria_label(language.text(&domain.label))
+                        .selected(selected)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    my_gpui_kit::MyIcon::new(icon)
+                                        .size(px(crate::ui_metrics::icon::INLINE))
+                                        .color(if selected { p.accent } else { p.text_tertiary }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(language.text(&domain.label).to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(if selected {
+                                            p.accent
+                                        } else {
+                                            p.text_tertiary
+                                        })
+                                        .child(count.to_string()),
+                                )
+                                .child(
+                                    my_gpui_kit::MyIcon::new(if selected {
+                                        "ChevronDown"
+                                    } else {
+                                        "ChevronRight"
+                                    })
+                                    .size(px(crate::ui_metrics::icon::CHEVRON))
+                                    .color(if selected { p.accent } else { p.text_tertiary }),
+                                ),
+                        )
+                        .on_click(move |_, cx| {
+                            if let Some(entity) = domain_entity.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    this.on_event(SettingsEvent::Domain(id.clone()), cx)
+                                });
+                            }
+                        }),
+                );
+            if selected {
+                for page in catalog.domain_pages(&domain.id) {
+                    let page_entity = entity.clone();
+                    let page_id = page.id.clone();
+                    let label = language.text(&page.label).to_string();
+                    let selected = page.id == current_page;
+                    let icon = if page.icon.is_empty() {
+                        "FolderOpened"
+                    } else {
+                        page.icon.as_str()
+                    };
+                    group = group.child(
+                        div().pl_4().child(
+                            div()
+                                .id(format!("settings-page-{}", page.id))
+                                .test_support()
+                                .child(
+                                    my_gpui_kit::MyListRow::new(format!(
+                                        "settings-page-row-{}",
+                                        page.id
+                                    ))
+                                    .aria_label(label.clone())
+                                    .selected(selected)
                                     .child(
                                         div()
-                                            .flex_1()
-                                            .child(language.text(&domain.label).to_string()),
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                my_gpui_kit::MyIcon::new(icon)
+                                                    .size(px(crate::ui_metrics::icon::INLINE))
+                                                    .color(if selected {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_tertiary
+                                                    }),
+                                            )
+                                            .child(div().flex_1().child(label)),
                                     )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(if selected {
-                                                p.accent
-                                            } else {
-                                                p.text_tertiary
-                                            })
-                                            .child(count.to_string()),
-                                    ),
-                            )
-                            .on_click(move |_, cx| {
-                                if let Some(entity) = domain_entity.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.on_event(SettingsEvent::Domain(id.clone()), cx)
-                                    });
-                                }
-                            }),
-                    ),
-            );
-        }
-        nav = nav.child(
-            div()
-                .px_2()
-                .pt_4()
-                .pb_1()
-                .text_xs()
-                .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(p.text_tertiary)
-                .child("当前分区页面"),
-        );
-        let page_entity = entity.clone();
-        let selected_page = selected_page.clone();
-        for page in catalog.domain_pages(&current_domain) {
-            let entity = page_entity.clone();
-            let selected_page = selected_page.clone();
-            let page_id = page.id.clone();
-            let label = language.text(&page.label).to_string();
-            let selected = page.id == selected_page;
-            let icon = if page.icon.is_empty() {
-                "FolderOpened"
-            } else {
-                page.icon.as_str()
-            };
-            nav = nav.child(
-                div()
-                    .id(format!("settings-page-{}", page.id))
-                    .test_support()
-                    .child(
-                        my_gpui_kit::MyListRow::new(format!("settings-page-row-{}", page.id))
-                            .aria_label(label.clone())
-                            .selected(selected)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        my_gpui_kit::MyIcon::new(icon)
-                                            .size(px(crate::ui_metrics::icon::INLINE))
-                                            .color(if selected { p.accent } else { p.text_tertiary }),
-                                    )
-                                    .child(div().flex_1().child(label)),
-                            )
-                            .on_click(move |_, cx| {
-                                if let Some(entity) = entity.upgrade() {
-                                    entity.update(cx, |this, cx| {
-                                        this.on_event(
-                                            SettingsEvent::Page(page_id.clone()),
-                                            cx,
-                                        )
-                                    });
-                                }
-                            }),
-                    ),
-            );
+                                    .on_click(move |_, cx| {
+                                        if let Some(entity) = page_entity.upgrade() {
+                                            entity.update(cx, |this, cx| {
+                                                this.on_event(
+                                                    SettingsEvent::Page(page_id.clone()),
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                    }),
+                                ),
+                        ),
+                    );
+                }
+            }
+            nav = nav.child(group);
         }
         let error = self.error.clone();
         let notice = self.notice.clone();

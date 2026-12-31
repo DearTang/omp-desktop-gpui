@@ -34,6 +34,9 @@ const ALLOWED_DOWNLOAD_ROOTS: &[&str] = &["gitee.com", "giteeusercontent.com"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CheckCache {
+    /// 写缓存时的发布页地址（`RELEASES_URL`）；旧缓存没有该字段，视为来源不匹配。
+    #[serde(default)]
+    source: String,
     #[serde(default)]
     checked_at: i64,
     #[serde(default)]
@@ -115,65 +118,84 @@ fn cache_matches_current(cache: &CheckCache, current: &str) -> Option<AppRelease
     })
 }
 
-/// 返回比 `current` 更新的最新发布版本号；没有更新或拿不到时 `Ok(None)`。
-pub fn latest_version(dirs: &AppDirs, current: &str) -> Result<Option<String>, String> {
-    let path = cache_path(dirs)?;
-    let cache = read_cache(&path);
-    let now = now_secs();
-    if now - cache.checked_at < CACHE_TTL_SECS {
-        if let Some(release) = cache_matches_current(&cache, current) {
-            return Ok(Some(release.version));
-        }
-        if let Some(latest) = &cache.latest {
-            return Ok(is_newer(latest, current).then(|| latest.clone()));
-        }
-    }
-    let html = fetch_release_html()?;
-    let release = parse_release_page(&html, std::env::consts::OS);
-    let latest = release
-        .as_ref()
-        .map(|release| release.version.clone())
-        .or_else(|| parse_latest_tag(&html));
-    let record = CheckCache {
-        checked_at: now,
-        latest: latest.clone(),
-        release,
-        ignored_version: cache.ignored_version,
-    };
-    write_cache(&path, &record)?;
-    Ok(latest.filter(|latest| is_newer(latest, current)))
+/// 一次版本检查的结果：完整发布（有 release 块时）与最新版本号（可来自 tag）。
+struct ReleaseCheck {
+    release: Option<AppRelease>,
+    latest: Option<String>,
 }
 
-/// 返回比 `current` 更新的最新发布（含 changelog 与安装包地址）；无更新返回 `Ok(None)`。
-pub fn latest_release(dirs: &AppDirs, current: &str) -> Result<Option<AppRelease>, String> {
+/// 版本检查核心：缓存命中判定（force / TTL / 来源仓库一致）与解析，出网通过 `fetch` 注入。
+fn check_release(
+    dirs: &AppDirs,
+    current: &str,
+    force: bool,
+    fetch: impl FnOnce() -> Result<String, String>,
+) -> Result<ReleaseCheck, String> {
     let path = cache_path(dirs)?;
     let cache = read_cache(&path);
     let now = now_secs();
-    if now - cache.checked_at < CACHE_TTL_SECS {
+    if !force && now - cache.checked_at < CACHE_TTL_SECS && cache.source == RELEASES_URL {
         if let Some(release) = cache_matches_current(&cache, current) {
-            return Ok(Some(release));
+            return Ok(ReleaseCheck {
+                release: Some(release),
+                latest: cache.latest.clone(),
+            });
         }
         if cache.release.is_some() {
-            return Ok(None);
+            return Ok(ReleaseCheck {
+                release: None,
+                latest: cache.latest.clone(),
+            });
+        }
+        if let Some(latest) = &cache.latest {
+            return Ok(ReleaseCheck {
+                release: None,
+                latest: Some(latest.clone()),
+            });
         }
     }
-    let html = fetch_release_html()?;
+    let html = fetch()?;
     let release = parse_release_page(&html, std::env::consts::OS);
-    if release.is_none() && parse_latest_tag(&html).is_none() {
-        return Err("解析发布页失败：未找到发布信息".to_string());
-    }
     let latest = release
         .as_ref()
         .map(|release| release.version.clone())
         .or_else(|| parse_latest_tag(&html));
+    if release.is_none() && latest.is_none() {
+        return Err("解析发布页失败：未找到发布信息".to_string());
+    }
     let record = CheckCache {
+        source: RELEASES_URL.to_string(),
         checked_at: now,
-        latest,
+        latest: latest.clone(),
         release: release.clone(),
         ignored_version: cache.ignored_version,
     };
     write_cache(&path, &record)?;
-    Ok(release.filter(|release| is_newer(&release.version, current)))
+    Ok(ReleaseCheck { release, latest })
+}
+
+/// 返回比 `current` 更新的最新发布版本号；没有更新或拿不到时 `Ok(None)`。
+/// `force` 为 true 时跳过缓存重新出网。
+pub fn latest_version(
+    dirs: &AppDirs,
+    current: &str,
+    force: bool,
+) -> Result<Option<String>, String> {
+    let check = check_release(dirs, current, force, fetch_release_html)?;
+    Ok(check.latest.filter(|latest| is_newer(latest, current)))
+}
+
+/// 返回比 `current` 更新的最新发布（含 changelog 与安装包地址）；无更新返回 `Ok(None)`。
+/// `force` 为 true 时跳过缓存重新出网。
+pub fn latest_release(
+    dirs: &AppDirs,
+    current: &str,
+    force: bool,
+) -> Result<Option<AppRelease>, String> {
+    let check = check_release(dirs, current, force, fetch_release_html)?;
+    Ok(check
+        .release
+        .filter(|release| is_newer(&release.version, current)))
 }
 
 /// 用户忽略的版本号（去 `v` 前缀）；没有忽略记录或读盘失败返回 `None`。
@@ -890,6 +912,19 @@ mod tests {
         )
     }
 
+    const RELEASE_PAGE_2_21: &str = r#"<div class='release-tag-item' data-tag='v2.21.0' id='release-v2.21.0'>
+<div class='release-body'><a class="title" href="/argustang/omp-desktop-gpui/releases/tag/v2.21.0">v2.21.0</a>
+<div class='markdown-body'><textarea class='content' style='display:none;'>## 2.21.0 - 2026-12-31&#x000A;&#x000A;### Added&#x000A;&#x000A;- 测试</textarea></div>
+<a href="/argustang/omp-desktop-gpui/releases/download/v2.21.0/OMP-Desktop-GPUI-2.21.0-windows-x64-setup.exe">setup</a>
+<a href="/argustang/omp-desktop-gpui/releases/download/v2.21.0/SHA256SUMS">sums</a>
+</div></div>"#;
+
+    fn write_cache_json(dirs: &AppDirs, text: &str) {
+        let path = cache_path(dirs).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+    }
+
     const SAMPLE_PAGE: &str = r#"<div class='release-tag-item' data-tag='v2.18.0' id='release-v2.18.0'>
 <div class='release-body'><a class="title" href="/argustang/omp-desktop/releases/tag/v2.18.0">v2.18.0</a>
 <div class='markdown-body'><textarea class='content' style='display:none;'>## 2.18.0 - 2026-12-25&#x000A;&#x000A;### Added&#x000A;&#x000A;- &#x65B0;&#x589E;&#xFF1A;A &amp; B</textarea></div>
@@ -951,6 +986,75 @@ mod tests {
         assert_eq!(linux.asset_url, None, "本平台无资产时留空走降级提示");
         assert!(!linux.changelog.contains("v2.17.0"));
         assert_eq!(parse_release_page("<html></html>", "windows"), None);
+    }
+
+    #[test]
+    fn stale_source_cache_forces_refetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = release_dirs(temp.path());
+        let now = now_secs();
+        write_cache_json(
+            &dirs,
+            &format!(
+                r#"{{"source":"https://gitee.com/argustang/omp-desktop/releases","checked_at":{now},"latest":"2.19.2","release":{{"version":"2.19.2","tag":"v2.19.2","url":"https://gitee.com/argustang/omp-desktop/releases/tag/v2.19.2","changelog":""}}}}"#
+            ),
+        );
+        let check = check_release(&dirs, "2.20.0", false, || Ok(RELEASE_PAGE_2_21.to_string()))
+            .expect("旧来源缓存应重新出网并解析");
+        assert_eq!(
+            check.release.as_ref().map(|release| release.version.as_str()),
+            Some("2.21.0")
+        );
+        assert_eq!(check.latest.as_deref(), Some("2.21.0"));
+        let cache = read_cache(&cache_path(&dirs).unwrap());
+        assert_eq!(cache.source, RELEASES_URL);
+        assert_eq!(cache.latest.as_deref(), Some("2.21.0"));
+    }
+
+    #[test]
+    fn fresh_same_source_cache_skips_network() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = release_dirs(temp.path());
+        let now = now_secs();
+        write_cache_json(
+            &dirs,
+            &format!(
+                r#"{{"source":"{RELEASES_URL}","checked_at":{now},"latest":"2.19.2","release":{{"version":"2.19.2","tag":"v2.19.2","url":"https://gitee.com/argustang/omp-desktop-gpui/releases/tag/v2.19.2","changelog":""}}}}"#
+            ),
+        );
+        let check = check_release(&dirs, "2.20.0", false, || panic!("缓存有效时不应出网"))
+            .expect("应命中缓存");
+        assert!(check.release.is_none());
+        assert_eq!(check.latest.as_deref(), Some("2.19.2"));
+    }
+
+    #[test]
+    fn force_refresh_bypasses_fresh_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = release_dirs(temp.path());
+        let now = now_secs();
+        write_cache_json(
+            &dirs,
+            &format!(
+                r#"{{"source":"{RELEASES_URL}","checked_at":{now},"latest":"2.19.2","release":{{"version":"2.19.2","tag":"v2.19.2","url":"https://gitee.com/argustang/omp-desktop-gpui/releases/tag/v2.19.2","changelog":""}}}}"#
+            ),
+        );
+        let check = check_release(&dirs, "2.20.0", true, || Ok(RELEASE_PAGE_2_21.to_string()))
+            .expect("force 应跳过缓存重新出网");
+        assert_eq!(
+            check.release.as_ref().map(|release| release.version.as_str()),
+            Some("2.21.0")
+        );
+    }
+
+    #[test]
+    fn empty_release_page_returns_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = release_dirs(temp.path());
+        let error = check_release(&dirs, "2.20.0", false, || Ok("<html></html>".to_string()))
+            .err()
+            .expect("空页应报错");
+        assert_eq!(error, "解析发布页失败：未找到发布信息");
     }
 
     #[test]

@@ -1003,7 +1003,7 @@ impl AboutPanel {
         }
     }
 
-    fn check_update(&mut self, cx: &mut Context<Self>) {
+    fn check_update(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.checking {
             return;
         }
@@ -1016,7 +1016,7 @@ impl AboutPanel {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { omp_core::app_update::latest_version(&dirs, &current) })
+                .spawn(async move { omp_core::app_update::latest_version(&dirs, &current, force) })
                 .await;
             let _ = sender.send(result);
             let _ = this.update(cx, |panel, cx| {
@@ -1264,7 +1264,7 @@ impl Render for AboutPanel {
                         .loading(self.checking)
                         .on_click(move |_, cx| {
                             if let Some(panel) = check_weak.upgrade() {
-                                panel.update(cx, |panel, cx| panel.check_update(cx));
+                                panel.update(cx, |panel, cx| panel.check_update(true, cx));
                             }
                         }),
                 )

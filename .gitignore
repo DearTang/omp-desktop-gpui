@@ -14,3 +14,7 @@ node_modules
 
 # xrepo 自动化产物（部署私钥/应用私钥/令牌），不可上传
 .xrepo/
+
+# 发布令牌（本地文件，不可入库）
+.gitee-token
+.gitee-token.json

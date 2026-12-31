@@ -607,7 +607,7 @@ impl Render for OmpDesktopApp {
                     cx,
                 )
             });
-            home_dialogs.update(cx, |dialogs, cx| dialogs.check_app_update(cx));
+            home_dialogs.update(cx, |dialogs, cx| dialogs.check_app_update(false, cx));
             home_dialogs.update(cx, |dialogs, cx| dialogs.maybe_auto_update_omp(cx));
             self.home_dialogs = Some(home_dialogs);
             let goal_dialog =

@@ -745,7 +745,7 @@ impl HomeDialogs {
     }
 
     /// 后台检查应用更新：关于对话框与左下角更新提示共用同一结果。
-    pub fn check_app_update(&mut self, cx: &mut Context<Self>) {
+    pub fn check_app_update(&mut self, force: bool, cx: &mut Context<Self>) {
         if matches!(self.update_state, UpdateState::Checking) {
             return;
         }
@@ -756,7 +756,7 @@ impl HomeDialogs {
         cx.spawn(async move |this, cx| {
             let result =
                 crate::workbench::blocking_task(cx, move || {
-                    omp_core::app_update::latest_release(&dirs, current)
+                    omp_core::app_update::latest_release(&dirs, current, force)
                 })
                 .await;
             match &result {
@@ -796,7 +796,7 @@ impl HomeDialogs {
         self.about_open = true;
         cx.notify();
         if matches!(self.update_state, UpdateState::Idle) {
-            self.check_app_update(cx);
+            self.check_app_update(false, cx);
         }
     }
 
@@ -1741,7 +1741,7 @@ impl Render for HomeDialogs {
                     .loading(checking)
                     .on_click(move |_, cx| {
                         if let Some(entity) = check_weak.upgrade() {
-                            entity.update(cx, |this, cx| this.check_app_update(cx));
+                            entity.update(cx, |this, cx| this.check_app_update(true, cx));
                         }
                     }),
             )

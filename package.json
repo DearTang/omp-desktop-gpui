@@ -10,7 +10,7 @@
     "gpui:build:test": "node scripts/package-gpui-test.mjs",
     "gpui:build:installer": "node scripts/package-gpui-installer.mjs",
     "gpui:build:release": "node scripts/package-gpui-installer.mjs --release",
-    "test:scripts": "node --test scripts/package-gpui-test.test.mjs scripts/package-gpui-installer.test.mjs scripts/manual-qa.test.mjs scripts/gpui-shadow-verify.test.mjs scripts/gen-gpui-feature-inventory.test.mjs scripts/check-app-control.test.mjs scripts/check-ui-scroll.test.mjs",
+    "test:scripts": "node --test scripts/package-gpui-test.test.mjs scripts/package-gpui-installer.test.mjs scripts/manual-qa.test.mjs scripts/gpui-shadow-verify.test.mjs scripts/gen-gpui-feature-inventory.test.mjs scripts/check-app-control.test.mjs scripts/check-ui-scroll.test.mjs scripts/publish-gitee-release.test.mjs",
     "control:check": "node scripts/check-app-control.mjs",
     "control:test": "node --test scripts/check-app-control.test.mjs",
     "ui-scroll:check": "node scripts/check-ui-scroll.mjs",
