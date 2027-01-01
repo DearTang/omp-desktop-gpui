@@ -16,7 +16,7 @@ pub struct WelcomeDraft {
     pub max_cost: Option<f64>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WelcomeDrafts {
     #[serde(default)]

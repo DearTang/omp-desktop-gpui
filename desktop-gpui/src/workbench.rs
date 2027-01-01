@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -402,6 +402,15 @@ struct PendingPromptJump {
 
 const PROMPT_JUMP_TOLERANCE_MS: i64 = 1000;
 
+/// 按会话 id 打开但不在内存列表时的后台查盘状态：`ready` 置位后由 tick 取结果。
+struct PendingSessionLookup {
+    requested: String,
+    /// 发起查找时的激活会话：回填时若已切走就不再抢焦点。
+    base_active: Option<String>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    receiver: std::sync::mpsc::Receiver<(String, Option<SessionMeta>)>,
+}
+
 /// 欢迎页后台预热的新会话进程：用户点击发送时若条件未变就直接复用，
 /// 把 omp 的启动耗时藏到输入提示词的时间里。
 #[derive(Clone)]
@@ -411,6 +420,8 @@ struct PrewarmSession {
     cwd: String,
     lean: bool,
     approval_mode: Option<String>,
+    /// 预热进程启动时带的模型（与当前所选不一致时不能复用，否则引擎用旧模型跑）。
+    model: String,
     /// 预热期间若已收到 `SessionCreated`，暂存真实会话元数据，发送时再并入界面状态。
     session: Option<SessionMeta>,
 }
@@ -418,10 +429,11 @@ struct PrewarmSession {
 impl PrewarmSession {
     fn key(&self) -> String {
         format!(
-            "{}|{}|{}",
+            "{}|{}|{}|{}",
             self.cwd,
             self.lean,
-            self.approval_mode.as_deref().unwrap_or_default()
+            self.approval_mode.as_deref().unwrap_or_default(),
+            self.model
         )
     }
 }
@@ -473,6 +485,19 @@ struct PlanScanEntry {
     anchor: Option<String>,
 }
 
+/// 实时速度学习样本（magpie liveRates 口径）：按模型累计内容字节与真实输出 token。
+#[derive(Default)]
+struct TokenRateSample {
+    bytes: i64,
+    output: i64,
+    seen: u32,
+}
+
+/// 未学满回复时的默认换算：英文约 4 字节/token，中文约 1.5 字/token（≈0.22）。
+const DEFAULT_TOKENS_PER_BYTE: f64 = 0.25;
+/// 学满这么多条已完成回复才用学到的比例（magpie liveRateMin）。
+const TOKEN_RATE_MIN_REPLIES: u32 = 3;
+
 pub struct Workbench {
     pub dirs: omp_core::host::AppDirs,
     pub status: StatusSnapshot,
@@ -498,6 +523,8 @@ pub struct Workbench {
     pub queues: HashMap<String, Vec<QueuedPrompt>>,
     next_queue_id: u64,
     pub failures: HashMap<String, String>,
+    /// 已弹过右上角卡片的会话报错：同一文案不重复弹，错误清空或换新后重置。
+    notified_errors: HashMap<String, String>,
     /// 会话运行状态持久化：启动选择器异常段、侧栏红点与已读水位同源。
     pub run_state: omp_core::session_run_state::RunStateStore,
     /// 远程会话进程退出后标记连接丢失（保留会话条目与历史）。
@@ -572,6 +599,8 @@ pub struct Workbench {
     pub diagnostics: bool,
     pub sidebar_open: bool,
     pub composer: Option<Entity<my_gpui_kit::TextareaState>>,
+    /// 当前已应用到 composer 的 auto_grow 行数范围 (min_rows, max_rows)。
+    composer_rows: Option<(usize, usize)>,
     pub composer_subscription: Option<Subscription>,
     pub model_search_subscription: Option<Subscription>,
     pub approval_subscriptions: Vec<Subscription>,
@@ -635,6 +664,8 @@ pub struct Workbench {
     pub session_font_size: f32,
     /// 会话执行过程展示模式，来自设置。
     pub process_display: crate::process_display::ProcessDisplay,
+    /// 详情块默认收起（设置默认 true）。
+    pub details_default_collapsed: bool,
     /// 当前归属会话下「我的终端」标签快照：(标题, 是否仍在运行)，终端坞渲染时刷新。
     pub my_terminal_tabs: Vec<(String, bool)>,
     /// 任务 HUD 最近选中的 shell 运行 id / 子智能体 id。
@@ -689,7 +720,12 @@ pub struct Workbench {
     ledger_file: String,
     ledger_completed_usage: usize,
     speed_session: String,
+    /// 实时速度样本：(时刻, 当前流式消息内容字节)。
     speed_samples: VecDeque<(i64, i64)>,
+    /// 按模型累计的 token/内容字节学习样本。
+    speed_rates: HashMap<String, TokenRateSample>,
+    /// 已学习过的消息 id（避免重复累计）。
+    learned_messages: HashSet<String>,
     stats_epoch: u64,
     ledger_epoch: u64,
     auto_compaction_request: u64,
@@ -742,6 +778,16 @@ pub struct Workbench {
     last_idle_badge_refresh: Instant,
     /// 「保存为闲时」等待确认是否同步停止当前会话。
     idle_save_confirm: Option<IdleSaveConfirm>,
+    /// 按会话 id 打开时不在内存列表：后台查盘的结果回填状态。
+    pending_session_lookup: Option<PendingSessionLookup>,
+    /// git 探测按 cwd 缓存：切回同一工作区时不重复跑 git 子进程。
+    git_cache: Option<(String, crate::project_ops::GitInspection)>,
+    /// 后台 git 探测进行中的 cwd 与结果通道（open_session 热路径不阻塞界面）。
+    git_pending: Option<(String, std::sync::mpsc::Receiver<crate::project_ops::GitInspection>)>,
+    /// 上次成功写入 settings.json 的工作区（相同则不重复写盘）。
+    last_persisted_workspace: Option<String>,
+    /// 上次成功写入 settings.json 的欢迎草稿（相同则不重复写盘）。
+    last_persisted_drafts: Option<crate::welcome_state::WelcomeDrafts>,
 }
 
 /// 「保存为闲时」弹窗载荷：问题文本与归属项目。
@@ -843,12 +889,12 @@ impl Workbench {
             .and_then(|profile| profile.thinking_level.as_deref())
             .unwrap_or(&shared.default_thinking);
         let default_thinking = normalize_thinking_setting(&shared.default_thinking);
-        // 首屏只读索引（毫秒级），全量扫描交给 actor 在后台补一次。
+        // 首屏读索引（无变化直接复用，部分过期只重读变化文件）；actor 启动时自带的
+        // LoadCatalog 走同一增量路径，不再额外发一次全量 RescanCatalog。
         let (sessions, catalog_error) = match omp_core::catalog::list_sessions(&dirs, 1000, false) {
             Ok(sessions) => (sessions, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        actor.send(Command::RescanCatalog);
         let projects = omp_core::sidebar_state::ProjectsState::load(&dirs).unwrap_or_default();
         let workspace_settings = omp_core::app_state::read_data_or_default(&dirs, "settings").ok();
         let active_cwd = workspace_settings
@@ -908,6 +954,7 @@ impl Workbench {
             queues: HashMap::new(),
             next_queue_id: 1,
             failures: HashMap::new(),
+            notified_errors: HashMap::new(),
             run_state,
             connection_lost: std::collections::HashSet::new(),
             mcp_pending: crate::mcp_pending::PendingMcpApply::default(),
@@ -969,6 +1016,7 @@ impl Workbench {
             diagnostics: false,
             sidebar_open: false,
             composer: None,
+            composer_rows: None,
             composer_subscription: None,
             model_search_subscription: None,
             approval_subscriptions: Vec::new(),
@@ -1029,6 +1077,10 @@ impl Workbench {
                 .as_ref()
                 .map(|values| crate::process_display::ProcessDisplay::parse(&values.process_display))
                 .unwrap_or_default(),
+            details_default_collapsed: settings
+                .as_ref()
+                .map(|values| values.details_default != "expanded")
+                .unwrap_or(true),
             my_terminal_tabs: Vec::new(),
             focused_hud_run: None,
             focused_hud_agent: None,
@@ -1066,6 +1118,8 @@ impl Workbench {
             ledger_completed_usage: 0,
             speed_session: String::new(),
             speed_samples: VecDeque::new(),
+            speed_rates: HashMap::new(),
+            learned_messages: HashSet::new(),
             stats_epoch: 0,
             ledger_epoch: 0,
             auto_compaction_request: 0,
@@ -1101,6 +1155,11 @@ impl Workbench {
             idle_badges,
             last_idle_badge_refresh: Instant::now(),
             idle_save_confirm: None,
+            pending_session_lookup: None,
+            git_cache: None,
+            git_pending: None,
+            last_persisted_workspace: None,
+            last_persisted_drafts: None,
         };
         workbench.refresh_quick_prompts();
         workbench.restore_project_draft();
@@ -1126,13 +1185,22 @@ impl Workbench {
     }
 
     pub fn persist_welcome_drafts(&mut self) {
-        let dirs = self.dirs.clone();
         let saved = self.saved_drafts.clone();
+        // 草稿未变化时跳过整份 settings.json 的读改写。
+        if self.last_persisted_drafts.as_ref() == Some(&saved) {
+            return;
+        }
+        let dirs = self.dirs.clone();
+        let stored = saved.clone();
         // 草稿自动保存失败不打断输入：只读态由启动提示与显式操作失败承担。
-        let _ = omp_core::app_state::update_data(&dirs, "settings", move |data| {
+        if omp_core::app_state::update_data(&dirs, "settings", move |data| {
             saved.write_data(data);
             Ok(())
-        });
+        })
+        .is_ok()
+        {
+            self.last_persisted_drafts = Some(stored);
+        }
     }
 
     pub fn load_model_catalog(&mut self, cx: &mut Context<Self>) {
@@ -1715,16 +1783,82 @@ impl Workbench {
         })
     }
 
+    /// 同步刷新当前工作区的 git 探测；同一工作区命中缓存时不重复跑 git 子进程。
     pub fn refresh_git(&mut self) {
+        if !self.is_remote_active() {
+            if let (Some(cwd), Some((cached_cwd, cached))) =
+                (&self.active_cwd, &self.git_cache)
+            {
+                if cached_cwd == cwd {
+                    let inspection = cached.clone();
+                    self.git_pending = None;
+                    self.apply_git_inspection(inspection);
+                    return;
+                }
+            }
+        }
+        self.refresh_git_force();
+    }
+
+    /// 强制重跑 git 探测并更新缓存（分支操作/工作树变更后调用）。
+    pub fn refresh_git_force(&mut self) {
+        let cwd = self.active_cwd.clone();
         // 远程项目的工作区不在本机，跳过本地 git 探测避免把无效路径当本机仓库。
-        self.git = if self.is_remote_active() {
+        let inspection = if self.is_remote_active() {
             Default::default()
         } else {
-            self.active_cwd
-                .as_deref()
+            cwd.as_deref()
                 .map(crate::project_ops::inspect_git)
                 .unwrap_or_default()
         };
+        if let Some(cwd) = cwd {
+            self.git_cache = Some((cwd, inspection.clone()));
+        }
+        self.git_pending = None;
+        self.apply_git_inspection(inspection);
+    }
+
+    /// 会话切换热路径：命中缓存立即应用，未命中交给后台线程，tick 回填后刷新界面。
+    fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
+        if self.is_remote_active() {
+            self.git_pending = None;
+            self.apply_git_inspection(Default::default());
+            return;
+        }
+        let Some(cwd) = self.active_cwd.clone() else {
+            self.git_pending = None;
+            self.apply_git_inspection(Default::default());
+            return;
+        };
+        if let Some((cached_cwd, cached)) = &self.git_cache {
+            if cached_cwd == &cwd {
+                let inspection = cached.clone();
+                self.git_pending = None;
+                self.apply_git_inspection(inspection);
+                return;
+            }
+        }
+        if self
+            .git_pending
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == &cwd)
+        {
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe_cwd = cwd.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(crate::project_ops::inspect_git(&probe_cwd));
+        });
+        self.git_pending = Some((cwd, receiver));
+        // 未命中缓存时先清空旧工作区的分支，避免把上一个项目的分支显示成当前会话的。
+        self.apply_git_inspection(Default::default());
+        cx.notify();
+    }
+
+    /// 把探测结果落到 git / selected_branch（同步、缓存与后台回填共用）。
+    fn apply_git_inspection(&mut self, inspection: crate::project_ops::GitInspection) {
+        self.git = inspection;
         let current = self
             .git
             .current_branch
@@ -2030,6 +2164,7 @@ impl Workbench {
             self.starting_sessions.remove(&session.id);
             self.transcripts.remove(&session.id);
             self.failures.remove(&session.id);
+            self.notified_errors.remove(&session.id);
             self.model_options.remove(&session.id);
             self.pending_sessions.remove(&session.id);
             return false;
@@ -2126,6 +2261,9 @@ impl Workbench {
         }
         if let Some(error) = self.failures.remove(task_id) {
             self.failures.insert(real_id.clone(), error);
+        }
+        if let Some(error) = self.notified_errors.remove(task_id) {
+            self.notified_errors.insert(real_id.clone(), error);
         }
         if let Some(running) = self.running.remove(task_id) {
             self.running.insert(real_id.clone(), running);
@@ -2527,6 +2665,38 @@ impl Workbench {
         }
     }
 
+    /// 会话报错改走右上角卡片（替代原本常驻对话流顶部的红色横幅）：
+    /// 仅当前会话弹出、同文案只弹一次、10 秒自动关闭；错误清空后允许再次弹出。
+    fn notify_session_error(
+        &mut self,
+        task_id: &str,
+        error: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(error) = error else {
+            self.notified_errors.remove(task_id);
+            return;
+        };
+        if self.active_id.as_deref() != Some(task_id) {
+            return;
+        }
+        if self.notified_errors.get(task_id).map(String::as_str) == Some(error) {
+            return;
+        }
+        self.notified_errors
+            .insert(task_id.to_owned(), error.to_owned());
+        my_gpui_kit::services::toast(
+            cx,
+            error.to_owned(),
+            my_gpui_kit::services::ToastOptions {
+                kind: Some(my_gpui_kit::services::FeedbackKind::Error),
+                dedupe_key: Some("session-error".into()),
+                duration_ms: Some(10_000),
+                ..Default::default()
+            },
+        );
+    }
+
     pub fn drain_updates(&mut self, cx: &mut Context<Self>) -> bool {
         let updates = self.actor.drain();
         if updates.is_empty() {
@@ -2601,6 +2771,17 @@ impl Workbench {
                     }
                     self.selected_model = selector;
                 }
+                Update::ModelSwitched { task_id, selector } => {
+                    let id = self.resolve_session_id(&task_id).to_owned();
+                    changed |= self.session_selected_models.get(&id) != Some(&selector);
+                    self.session_selected_models.insert(id.clone(), selector.clone());
+                    if self.active_id.as_deref() == Some(id.as_str()) {
+                        changed |= self.selected_model != selector;
+                        self.thinking =
+                            self.normalize_thinking_for(&selector, &self.thinking);
+                        self.selected_model = selector;
+                    }
+                }
                 Update::Models {
                     task_id,
                     models,
@@ -2638,12 +2819,17 @@ impl Workbench {
                     {
                         changed |= self.starting_sessions.remove(&task_id);
                     }
-                    changed |= self.transcripts.get(&task_id) != Some(&transcript);
+                    // revision 只在转录实际变化时递增：不再对整份消息做深比较。
+                    changed |= self
+                        .transcripts
+                        .get(&task_id)
+                        .is_none_or(|previous| previous.revision != transcript.revision);
                     if let Some(error) = &transcript.last_error {
                         self.failures.insert(task_id.clone(), error.clone());
                     } else {
                         self.failures.remove(&task_id);
                     }
+                    self.notify_session_error(&task_id, transcript.last_error.as_deref(), cx);
                     let watched_id = self
                         .active_id
                         .clone()
@@ -2662,8 +2848,9 @@ impl Workbench {
                     let live = transcript.busy
                         || transcript.awaiting_response
                         || transcript.retrying;
-                    let pending =
-                        omp_core::plan_detect::pending_plan(&transcript.messages, live).is_some();
+                    // `pending_plan` 只在会话空闲（!live）时可能为真，流式期间跳过全量消息扫描。
+                    let pending = !live
+                        && omp_core::plan_detect::pending_plan(&transcript.messages, live).is_some();
                     if pending {
                         if !self.plan_prev_modes.contains_key(&task_id) {
                             let current = self
@@ -2673,7 +2860,7 @@ impl Workbench {
                                 .unwrap_or_else(|| self.default_mode.clone());
                             if mode_code(&current) != "plan" {
                                 self.plan_prev_modes.insert(task_id.clone(), current);
-                                self.session_modes.insert(task_id.clone(), "规划".into());
+                                self.session_modes.insert(task_id.clone(), "plan".into());
                                 if self.active_id.as_ref() == Some(&task_id) {
                                     self.mode = "规划".into();
                                     if let Some(overlay) = approval_mode("规划") {
@@ -2682,6 +2869,7 @@ impl Workbench {
                                             mode: overlay.into(),
                                         });
                                     }
+                                    self.sync_engine_plan_mode(task_id.as_str(), true);
                                 }
                                 my_gpui_kit::services::toast_info(cx, crate::welcome_state::PLAN_AUTO_ENTER_TOAST);
                                 changed = true;
@@ -2689,15 +2877,17 @@ impl Workbench {
                         }
                     } else if let Some(previous) = self.plan_prev_modes.remove(&task_id) {
                         self.session_modes
-                            .insert(task_id.clone(), previous.clone());
+                            .insert(task_id.clone(), mode_code(&previous).into());
                         if self.active_id.as_ref() == Some(&task_id) {
-                            self.mode = previous.clone();
-                            if let Some(overlay) = approval_mode(&previous) {
+                            let label = default_mode_label(mode_code(&previous));
+                            self.mode = label.into();
+                            if let Some(overlay) = approval_mode(label) {
                                 self.actor.send(Command::SetMode {
                                     task_id: task_id.clone(),
                                     mode: overlay.into(),
                                 });
                             }
+                            self.sync_engine_plan_mode(task_id.as_str(), false);
                         }
                         my_gpui_kit::services::toast_info(cx, crate::welcome_state::plan_auto_exit_toast(mode_code(&previous)));
                         changed = true;
@@ -3175,7 +3365,7 @@ impl Workbench {
             .unwrap_or_default()
     }
 
-    /// 按会话 id 打开会话；不在当前目录列表里时用磁盘索引补一条。
+    /// 按会话 id 打开会话；不在当前目录列表里时用磁盘索引补一条且不阻塞界面。
     pub fn open_session_by_id(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if let Some(session) = self
             .sessions
@@ -3186,27 +3376,36 @@ impl Workbench {
             self.open_session(&session, cx);
             return;
         }
+        if self.is_looking_up_session(session_id) {
+            // 同一个 id 的后台查找仍在飞行中：等 tick 回填后再打开。
+            return;
+        }
         let dirs = self.dirs.clone();
+        let wanted = session_id.to_owned();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_ready = ready.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(omp_core::catalog::list_sessions(&dirs, 500, false));
+            let found = omp_core::catalog::list_sessions(&dirs, 500, false)
+                .ok()
+                .and_then(|sessions| sessions.into_iter().find(|session| session.id == wanted));
+            let _ = sender.send((wanted, found));
+            worker_ready.store(true, std::sync::atomic::Ordering::SeqCst);
         });
-        let found = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|sessions| {
-                sessions
-                    .into_iter()
-                    .find(|session| session.id == session_id)
-            });
-        match found {
-            Some(session) => self.open_session(&session, cx),
-            None => {
-                self.error = Some(format!("找不到会话 {session_id}"));
-                cx.notify();
-            }
-        }
+        self.pending_session_lookup = Some(PendingSessionLookup {
+            requested: session_id.to_owned(),
+            base_active: self.active_id.clone(),
+            ready,
+            receiver,
+        });
+    }
+
+    /// 是否正在后台查找某个会话 id（用于调用方区分「找不到」与「还在查」）。
+    pub fn is_looking_up_session(&self, session_id: &str) -> bool {
+        self.pending_session_lookup.as_ref().is_some_and(|pending| {
+            pending.requested == session_id
+                && !pending.ready.load(std::sync::atomic::Ordering::SeqCst)
+        })
     }
 
     /// 启动选择器确认：依次打开选中会话，异常项各补发一条「继续」，最后激活第一条打开的会话。
@@ -3215,6 +3414,10 @@ impl Workbench {
         for (id, abnormal) in picks {
             self.open_session_by_id(id, cx);
             if self.active_id.as_deref() != Some(id.as_str()) {
+                // 后台查盘还没回来：不算失败，等回填后打开。
+                if self.is_looking_up_session(id) {
+                    continue;
+                }
                 my_gpui_kit::services::toast_warning(cx, format!("打开会话失败：{id}"));
                 continue;
             }
@@ -3246,6 +3449,10 @@ impl Workbench {
             self.open_session_by_id(&session_id, cx);
         }
         if self.active_id.as_deref() != Some(session_id.as_str()) {
+            // 目标会话还在后台查盘：保留定位请求，打开后的转录更新会继续解析。
+            if self.is_looking_up_session(&session_id) {
+                return;
+            }
             self.pending_prompt_jump = None;
             my_gpui_kit::services::toast_warning(cx, "未能在当前消息流里定位该提问");
             return;
@@ -3370,8 +3577,13 @@ impl Workbench {
     }
 
     fn persist_workspace(&mut self, cwd: &str) {
-        let dirs = self.dirs.clone();
         let cwd = self.project_home(cwd);
+        // 同工作区重复切换不重写 settings.json。
+        if self.last_persisted_workspace.as_deref() == Some(cwd.as_str()) {
+            return;
+        }
+        let dirs = self.dirs.clone();
+        let stored = cwd.clone();
         if let Err(error) = omp_core::app_state::update_data(&dirs, "settings", move |data| {
             let object = data
                 .as_object_mut()
@@ -3390,6 +3602,8 @@ impl Workbench {
             Ok(())
         }) {
             log::warn!("保存当前项目失败：{error}");
+        } else {
+            self.last_persisted_workspace = Some(stored);
         }
     }
 
@@ -3535,6 +3749,7 @@ impl Workbench {
             self.starting_sessions.remove(&session.id);
             self.transcripts.remove(&session.id);
             self.failures.remove(&session.id);
+            self.notified_errors.remove(&session.id);
             self.model_options.remove(&session.id);
         }
         if shutdown {
@@ -3564,6 +3779,16 @@ impl Workbench {
     /// 关掉欢迎页后台预热进程（离开欢迎页、切换项目/人格或参数不再匹配时调用）。
     pub fn invalidate_prewarm(&mut self) {
         self.discard_prewarm(true);
+    }
+
+    /// 欢迎页当前所选的模型选择器；占位符「默认模型」与空串表示交给引擎默认。
+    fn welcome_model_choice(&self) -> String {
+        let model = self.selected_model.trim();
+        if model.is_empty() || model == "默认模型" {
+            String::new()
+        } else {
+            model.to_owned()
+        }
     }
 
     /// 欢迎页空闲时后台启动一个新会话进程，用户发送时直接复用，缩短等待。
@@ -3606,8 +3831,9 @@ impl Workbench {
         let mode_label = self.mode_label().to_string();
         let approval = approval_mode(&mode_label).map(str::to_owned);
         let lean = self.lean;
+        let model = self.welcome_model_choice();
         let key = format!(
-            "{cwd}|{lean}|{}",
+            "{cwd}|{lean}|{}|{model}",
             approval.as_deref().unwrap_or_default()
         );
         if let Some(current) = &self.prewarm {
@@ -3629,12 +3855,15 @@ impl Workbench {
             run_id: None,
             lean,
             max_cost: None,
+            model: (!model.is_empty()).then_some(model.clone()),
+            resume_model: None,
         });
         self.prewarm = Some(PrewarmSession {
             id: temp_id,
             cwd,
             lean,
             approval_mode: approval,
+            model,
             session: None,
         });
         cx.notify();
@@ -3652,6 +3881,11 @@ impl Workbench {
         self.persist_workspace(&session.cwd);
         self.mark_current_plan_viewed(&session.id);
         self.active_id = Some(session.id.clone());
+        let session_error = self
+            .transcripts
+            .get(&session.id)
+            .and_then(|transcript| transcript.last_error.clone());
+        self.notify_session_error(&session.id, session_error.as_deref(), cx);
         self.acknowledge_session(&session.id);
         self.stats_project = None;
         self.sync_side_ui();
@@ -3684,12 +3918,12 @@ impl Workbench {
         self.thinking = self.normalize_thinking_for(&stored_model, &stored_thinking);
         self.selected_model = stored_model;
         self.rebuild_models();
+        // 从欢迎页切换过来时先记下欢迎页草稿（active_id 尚未赋值，仅此一次有效）。
         self.save_welcome_draft(cx);
         self.active_cwd = Some(session.cwd.clone());
-        self.refresh_git();
+        self.refresh_git_async(cx);
         self.pending_draft = Some(self.drafts.get(&session.id).cloned().unwrap_or_default());
         self.error = None;
-        self.save_welcome_draft(cx);
         self.persist_welcome_drafts();
         // 需要 resume（非 live）或新会话时记入启动中，避免后续 submit_message 再发一次 resume；
         // 已 live 的会话只是切标签，不标启动中。
@@ -3697,6 +3931,7 @@ impl Workbench {
             self.starting_sessions.insert(session.id.clone());
         }
         let approval = approval_mode(self.mode_label()).map(str::to_owned);
+        let open_model = self.session_selected_models.get(&session.id).cloned();
         self.actor.send(Command::Open {
             task_id: session.id.clone(),
             cwd: session.cwd.clone(),
@@ -3706,6 +3941,8 @@ impl Workbench {
             run_id: None,
             lean: session.lean,
             max_cost: None,
+            model: open_model,
+            resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
         cx.notify();
     }
@@ -3795,21 +4032,26 @@ impl Workbench {
             run_id: (!run_id.is_empty()).then_some(run_id),
             lean: false,
             max_cost: None,
+            model: (!model.is_empty()).then_some(model.clone()),
+            resume_model: None,
         });
+        if mode_code(&mode) == "plan" {
+            self.sync_engine_plan_mode(&task_id, true);
+        }
         self.actor.send(Command::Prompt {
             task_id: task_id.clone(),
-            message: plan_prompt(&mode, self.smart_plan_enabled, &message),
+            message: plan_prompt(&mode, self.smart_plan_enabled, self.engine_plan_supported(), &message),
             model: (!model.is_empty()).then_some(model),
             thinking: (!thinking.is_empty()).then_some(thinking),
             images: Vec::new(),
             max_cost: None,
             steer: false,
         });
-        self.session_modes.insert(task_id.clone(), mode.clone());
+        self.session_modes.insert(task_id.clone(), mode_code(&mode).into());
         if focus {
             self.active_id = Some(task_id.clone());
             self.active_cwd = Some(cwd);
-            self.mode = default_mode_label(&mode).into();
+            self.mode = default_mode_label(mode_code(&mode)).into();
             self.sync_side_ui();
         }
         self.running.insert(task_id.clone(), true);
@@ -3861,6 +4103,7 @@ impl Workbench {
         self.running.entry(id.clone()).or_insert(false);
         self.starting_sessions.insert(id.clone());
         let approval = approval_mode(self.mode_label()).map(str::to_owned);
+        let open_model = self.session_selected_models.get(&id).cloned();
         self.actor.send(Command::Open {
             task_id: id,
             cwd,
@@ -3870,6 +4113,8 @@ impl Workbench {
             run_id: None,
             lean: self.launch_lean,
             max_cost: self.launch_cost,
+            model: open_model,
+            resume_model: None,
         });
         self.launch_lean = false;
         self.launch_cost = None;
@@ -3960,6 +4205,7 @@ impl Workbench {
                 prewarm.cwd == launch_cwd
                     && prewarm.lean == lean
                     && prewarm.approval_mode == approval
+                    && prewarm.model == self.welcome_model_choice()
                     && self.draft_goal.is_none()
                     && self.draft_persona.trim().is_empty()
                     && !self.pending_bindings_present()
@@ -4023,6 +4269,7 @@ impl Workbench {
                 let cwd = session.cwd.clone();
                 let resume = session.id.clone();
                 let lean = session.lean;
+                let resume_model = (!session.model.trim().is_empty()).then(|| session.model.clone());
                 let approval = approval_mode(self.mode_label()).map(str::to_owned);
                 self.starting_sessions.insert(id.clone());
                 self.actor.send(Command::Open {
@@ -4034,6 +4281,8 @@ impl Workbench {
                     run_id: None,
                     lean,
                     max_cost: self.max_cost,
+                    model: self.session_selected_models.get(&id).cloned(),
+                    resume_model,
                 });
             }
         }
@@ -4049,12 +4298,7 @@ impl Workbench {
             self.is_remote_active(),
             &message,
         ) {
-            if let Some(previous) = self.plan_prev_modes.remove(&id) {
-                self.session_modes.insert(id.clone(), previous.clone());
-                if self.active_id.as_ref() == Some(&id) {
-                    self.mode = previous;
-                }
-            }
+            self.leave_plan_mode(&id, true);
         }
         let history_key = self.history_key();
         self.prompt_history.push(&history_key, &message);
@@ -4079,6 +4323,15 @@ impl Workbench {
         if from_composer {
             // 已发出的内容不能留在草稿里，否则切走再切回会被回填进输入框。
             self.drafts.insert(id.clone(), String::new());
+        }
+        // 新会话选了「规划」档：首条消息前先下发 `/plan on`（未就绪时会排在提示词之前）。
+        let fresh_plan = id.starts_with("gpui-new-")
+            && !self
+                .transcripts
+                .get(&id)
+                .is_some_and(|transcript| transcript.plan_mode_enabled);
+        if fresh_plan && self.mode_label() == "规划" {
+            self.sync_engine_plan_mode(&id, true);
         }
         let images = self.collect_prompt_images();
         let image_count = self.images.len();
@@ -4131,6 +4384,15 @@ impl Workbench {
         let message = message.trim().to_string();
         if message.is_empty() {
             return;
+        }
+        // 斜杠切换模型 / 模型预设由引擎执行，交还帧同步：清掉该会话的显式选择，界面跟随引擎。
+        if message == "/model"
+            || message.starts_with("/model ")
+            || message.starts_with("/modelpreset switch")
+        {
+            if let Some(task_id) = self.active_id.clone() {
+                self.session_selected_models.remove(&task_id);
+            }
         }
         self.submit_message(message, false, cx);
     }
@@ -4222,6 +4484,7 @@ impl Workbench {
         self.auto_send_prompt = values.auto_send_prompt;
         self.session_font_size = values.session_font_size;
         self.process_display = crate::process_display::ProcessDisplay::parse(&values.process_display);
+        self.details_default_collapsed = values.details_default != "expanded";
         // 「会话信息栏默认展开」：只影响还没手动切过的会话（对齐 Tauri 的
         // `infoBarExpanded ?? settings.sessionInfoBarExpanded`）。
         self.info_bar_default_expanded = values.info_bar;
@@ -4479,6 +4742,21 @@ impl Workbench {
         request_id: String,
         fields: serde_json::Value,
     ) {
+        // 引擎 plan mode 审批弹窗选「按计划执行」：引擎已自行退出 plan，这里恢复客户端原档位。
+        let plan_approved = self
+            .approvals
+            .iter()
+            .find(|approval| approval_id(approval) == request_id)
+            .is_some_and(|approval| {
+                crate::ui_request::is_plan_approval_request(&approval.request)
+                    && fields
+                        .get("value")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(crate::ui_request::is_plan_approve_choice)
+            });
+        if plan_approved {
+            self.leave_plan_mode(&task_id, false);
+        }
         self.cross_session_awaiting_edges
             .retain(|(tab, req, _)| !(tab == &task_id && req == &request_id));
         self.ask_timeouts.remove(&request_id);
@@ -4504,8 +4782,8 @@ impl Workbench {
 
     pub fn mode_label(&self) -> &str {
         match &self.active_id {
-            Some(id) => default_mode_label(self.mode_for(id)),
-            None => default_mode_label(&self.default_mode),
+            Some(id) => default_mode_label(mode_code(self.mode_for(id))),
+            None => default_mode_label(mode_code(&self.default_mode)),
         }
     }
 
@@ -4515,18 +4793,72 @@ impl Workbench {
             Some(task_id) => {
                 if let Some(overlay) = approval_mode(&mode) {
                     self.plan_prev_modes.remove(task_id);
-                    self.session_modes
-                        .insert(task_id.clone(), mode_code(&mode).into());
+                    let code: String = mode_code(&mode).into();
+                    let previous = self
+                        .session_modes
+                        .insert(task_id.clone(), code.clone());
                     self.actor.send(Command::SetMode {
                         task_id: task_id.clone(),
                         mode: overlay.into(),
                     });
+                    let next_is_plan = code == "plan";
+                    let prev_is_plan = previous
+                        .as_deref()
+                        .is_some_and(|value| mode_code(value) == "plan");
+                    if next_is_plan != prev_is_plan {
+                        self.sync_engine_plan_mode(task_id, next_is_plan);
+                    }
                 }
             }
             // 欢迎态没有会话可挂模式：选中的模式就是新会话的默认模式。
             None => self.default_mode = mode_code(&mode).into(),
         }
         cx.notify();
+    }
+
+    /// 引擎是否支持 `/plan`（19.8.3+）：支持时「规划」档即引擎 plan mode。
+    fn engine_plan_supported(&self) -> bool {
+        omp_core::omp_env::plan_mode_supported(self.status.omp_version.as_str())
+    }
+
+    /// 档位与引擎 plan mode 联动：进规划档发 `/plan on`，离开发 `/plan off`；旧引擎静默跳过。
+    fn sync_engine_plan_mode(&self, task_id: &str, enabled: bool) {
+        if self.engine_plan_supported() {
+            self.actor.send(Command::SetPlanMode {
+                task_id: task_id.to_string(),
+                enabled,
+            });
+        }
+    }
+
+    /// 结束规划档：恢复自动进入前记录的档位（手动停在规划档则回到编辑），
+    /// 并同步审批 overlay 与引擎 plan mode。`send_engine_off` 为 false 表示引擎已自行退出。
+    fn leave_plan_mode(&mut self, task_id: &str, send_engine_off: bool) -> bool {
+        let recorded = self.plan_prev_modes.remove(task_id);
+        let previous = match recorded {
+            Some(value) => Some(value),
+            None if mode_code(self.mode_for(task_id)) == "plan" => Some("edit".to_string()),
+            None => None,
+        };
+        let Some(previous) = previous else {
+            return false;
+        };
+        let label = default_mode_label(mode_code(&previous));
+        self.session_modes
+            .insert(task_id.to_string(), mode_code(&previous).into());
+        if self.active_id.as_deref() == Some(task_id) {
+            self.mode = label.to_string();
+        }
+        if let Some(overlay) = approval_mode(label) {
+            self.actor.send(Command::SetMode {
+                task_id: task_id.to_string(),
+                mode: overlay.into(),
+            });
+        }
+        if send_engine_off {
+            self.sync_engine_plan_mode(task_id, false);
+        }
+        true
     }
 
     /// prompt 历史按 tab 隔离：会话态用会话 id，欢迎态用 `welcome:<cwd>`。
@@ -4706,17 +5038,7 @@ impl Workbench {
     /// 计划卡「确认执行」：写入输入框并走正常发送链路。
     pub fn confirm_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(task_id) = self.active_id.clone() {
-            if let Some(previous) = self.plan_prev_modes.remove(&task_id) {
-                self.session_modes
-                    .insert(task_id.clone(), previous.clone());
-                self.mode = previous.clone();
-                if let Some(overlay) = approval_mode(&previous) {
-                    self.actor.send(Command::SetMode {
-                        task_id,
-                        mode: overlay.into(),
-                    });
-                }
-            }
+            self.leave_plan_mode(&task_id, true);
         }
         self.send_text("按计划执行", window, cx);
     }
@@ -5041,7 +5363,7 @@ impl Workbench {
     /// 按给定附件路径拼最终提示词（队列条目编辑后重新拼装用）。
     pub fn compose_prompt_with(&self, message: &str, attachments: &[String]) -> String {
         let mode = self.mode_label();
-        let mut prompt = plan_prompt(&mode, self.smart_plan_enabled, message);
+        let mut prompt = plan_prompt(&mode, self.smart_plan_enabled, self.engine_plan_supported(), message);
         if !attachments.is_empty() {
             prompt.push_str("\n\n附件：\n");
             for path in attachments {
@@ -5208,18 +5530,7 @@ impl Workbench {
         self.schedule_context_refresh(cx);
     }
 
-    /// 计划模式开关：透传 `/plan on|off`，真实状态由 `get_state.planModeEnabled` 回填。
-    pub fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
-        let enabled = self
-            .active_id
-            .as_ref()
-            .and_then(|id| self.transcripts.get(id))
-            .is_some_and(|transcript| transcript.plan_mode_enabled);
-        self.submit_text(if enabled { "/plan off" } else { "/plan on" }, cx);
-        self.schedule_context_refresh(cx);
-    }
-
-    /// 斜杠命令（/plan、/modelpreset）不改实时帧推送状态：稍后补一次 get_state 回填。
+    /// 斜杠命令（/modelpreset）不改实时帧推送状态：稍后补一次 get_state 回填。
     fn schedule_context_refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
@@ -5295,6 +5606,7 @@ impl Workbench {
         }
         self.starting_sessions.insert(session.id.clone());
         let approval = approval_mode(self.mode_label()).map(str::to_owned);
+        let open_model = self.session_selected_models.get(&session.id).cloned();
         self.actor.send(Command::Open {
             task_id: session.id.clone(),
             cwd: session.cwd.clone(),
@@ -5304,6 +5616,8 @@ impl Workbench {
             run_id: None,
             lean: session.lean,
             max_cost: None,
+            model: open_model,
+            resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
         my_gpui_kit::services::toast_info(cx, "正在恢复上次中断的会话…");
         cx.notify();
@@ -5438,20 +5752,12 @@ impl Workbench {
         let mut changed = false;
 
         if let Some(model) = transcript.model.as_deref().filter(|model| !model.is_empty()) {
-            let first_snapshot = previous.is_none_or(|entry| entry.model.is_none());
+            // 用户在该会话里显式选过模型时以用户选择为准：切会话、重连恢复、在途旧快照
+            // 都不能把选择拖回旧值；用户没选过才跟随引擎帧（/model 等外部切换会清掉选择）。
             let has_choice = self.session_selected_models.contains_key(task_id);
-            if model_changed && (!first_snapshot || !has_choice) {
-                changed |= self
-                    .session_selected_models
-                    .get(task_id)
-                    .map(String::as_str)
-                    != Some(model);
-                self.session_selected_models
-                    .insert(task_id.to_owned(), model.to_owned());
-                if active {
-                    changed |= self.selected_model != model;
-                    self.selected_model = model.to_owned();
-                }
+            if model_changed && !has_choice && active {
+                changed |= self.selected_model != model;
+                self.selected_model = model.to_owned();
             }
         }
 
@@ -5517,36 +5823,65 @@ impl Workbench {
             }
         }
         let mut completed_usage = 0usize;
-        let mut output_tokens = 0i64;
         for message in &transcript.messages {
             if message.role == "assistant" && message.usage.is_some() && !message.streaming {
                 completed_usage += 1;
             }
-            if let Some(output) = message.output_usage {
-                output_tokens = output_tokens.saturating_add(output);
-            }
         }
-        output_tokens = output_tokens.saturating_add(transcript.live_output_tokens.unwrap_or(0));
         if file_changed {
             self.ledger_completed_usage = completed_usage;
         } else if completed_usage != self.ledger_completed_usage {
             self.ledger_completed_usage = completed_usage;
             self.refresh_session_ledger(cx);
         }
+        // magpie liveRates 口径：用已完成回复的真实 usage.output 与内容字节学习
+        // token/字节比例；usage.output 只在流末尾一次性到位，不能拿它做实时增量。
+        let model_key = transcript.model.clone().unwrap_or_default();
+        for message in &transcript.messages {
+            if message.role != "assistant"
+                || message.streaming
+                || message.output_usage.is_none_or(|output| output <= 0)
+                || message.content_bytes <= 0
+                || !self.learned_messages.insert(message.id.clone())
+            {
+                continue;
+            }
+            let sample = self.speed_rates.entry(model_key.clone()).or_default();
+            sample.bytes = sample.bytes.saturating_add(message.content_bytes);
+            sample.output = sample
+                .output
+                .saturating_add(message.output_usage.unwrap_or(0));
+            sample.seen = sample.seen.saturating_add(1);
+        }
+        // 实时速度样本：当前流式消息的内容字节（正文 + 思考 + 工具参数）。
+        let streamed_bytes = transcript
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "assistant" && message.streaming)
+            .map_or(0, |message| message.content_bytes);
         if self.speed_session != task_id {
             self.speed_session = task_id.to_owned();
             self.speed_samples.clear();
         }
+        if self
+            .speed_samples
+            .back()
+            .is_some_and(|&(_, bytes)| streamed_bytes < bytes)
+        {
+            // 新一条流式消息开始：窗口重新起算，不沿用上一条的基数。
+            self.speed_samples.clear();
+        }
         let now = now_unix_ms();
-        let push = self.speed_samples.back().is_none_or(|(at, tokens)| {
-            now - *at >= 100 || *tokens != output_tokens
+        let push = self.speed_samples.back().is_none_or(|&(at, bytes)| {
+            now - at >= 100 || streamed_bytes != bytes
         });
         if push {
-            self.speed_samples.push_back((now, output_tokens));
+            self.speed_samples.push_back((now, streamed_bytes));
             while self
                 .speed_samples
                 .front()
-                .is_some_and(|(at, _)| now - *at > 4_000)
+                .is_some_and(|&(at, _)| now - at > 4_000)
             {
                 self.speed_samples.pop_front();
             }
@@ -5560,7 +5895,7 @@ impl Workbench {
         }
     }
 
-    /// 最近约 3 秒的输出 token 增量速度；超过 1.5 秒没有新增输出按 0 处理。
+    /// 最近约 3 秒的输出速度（内容字节/秒 × token/字节比例）；超过 1.5 秒没有新增输出按 0 处理。
     pub fn token_speed_now(&self, now_ms: i64) -> Option<f64> {
         if let Some(active) = self.active_id.as_deref() {
             if self.speed_session != active {
@@ -5571,7 +5906,7 @@ impl Workbench {
             .speed_samples
             .iter()
             .find(|(at, _)| now_ms - *at <= 3_000)?;
-        let &(last_at, last_tokens) = self.speed_samples.back()?;
+        let &(last_at, last_bytes) = self.speed_samples.back()?;
         if now_ms - last_at > 1_500 {
             return Some(0.0);
         }
@@ -5579,8 +5914,26 @@ impl Workbench {
         if dt < 200 {
             return None;
         }
-        let delta = (last_tokens - first.1).max(0) as f64;
-        Some(delta / (dt as f64 / 1000.0))
+        let bytes = (last_bytes - first.1).max(0) as f64;
+        Some(bytes / (dt as f64 / 1000.0) * self.token_rate())
+    }
+
+    /// 当前模型的 token/内容字节比例：学满 3 条用实测比例（magpie liveRates），否则用默认换算。
+    fn token_rate(&self) -> f64 {
+        let model = self
+            .active_id
+            .as_deref()
+            .and_then(|id| self.transcripts.get(id))
+            .and_then(|transcript| transcript.model.as_deref())
+            .unwrap_or_default();
+        self.speed_rates
+            .get(model)
+            .filter(|sample| {
+                sample.seen >= TOKEN_RATE_MIN_REPLIES && sample.bytes > 0 && sample.output > 0
+            })
+            .map_or(DEFAULT_TOKENS_PER_BYTE, |sample| {
+                sample.output as f64 / sample.bytes as f64
+            })
     }
 
     /// 回合结束 omp 已落盘用量：与 Tauri agent_end 一样 400ms 防抖后补拉统计与账本，
@@ -5844,6 +6197,8 @@ impl Workbench {
             run_id: None,
             lean: session.lean,
             max_cost: None,
+            model: self.session_selected_models.get(task_id).cloned(),
+            resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
         my_gpui_kit::services::toast_success(cx, notice);
     }
@@ -6793,6 +7148,8 @@ impl Workbench {
             my_gpui_kit::services::toast_warning(cx, "当前没有可用项目目录");
             return;
         };
+        // 从历史问题面板触发时先收起面板，确认弹窗才能显示在最上层。
+        self.history_open = false;
         let busy = self
             .active_id
             .as_deref()
@@ -7088,6 +7445,43 @@ impl Workbench {
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0);
         let mut changed = self.drain_updates(cx);
+        // 按 id 打开会话的后台查盘回填：找到就打开，找不到报错。
+        let lookup_done = self
+            .pending_session_lookup
+            .as_ref()
+            .is_some_and(|pending| pending.ready.load(std::sync::atomic::Ordering::SeqCst));
+        if lookup_done {
+            if let Some(pending) = self.pending_session_lookup.take() {
+                match pending.receiver.try_recv() {
+                    Ok((_, Some(session))) if self.active_id == pending.base_active => {
+                        self.open_session(&session, cx)
+                    }
+                    Ok((_, Some(_))) => {}
+                    Ok((requested, None)) if self.active_id == pending.base_active => {
+                        self.error = Some(format!("找不到会话 {requested}"));
+                        cx.notify();
+                    }
+                    Ok((_, None)) => {}
+                    Err(_) => self.pending_session_lookup = Some(pending),
+                }
+            }
+        }
+        // 后台 git 探测回填：结果属于当前工作区才应用并触发重绘。
+        let git_result = self.git_pending.as_ref().and_then(|(pending, receiver)| {
+            receiver
+                .try_recv()
+                .ok()
+                .map(|inspection| (pending.clone(), inspection))
+        });
+        if let Some((pending_cwd, inspection)) = git_result {
+            self.git_pending = None;
+            self.git_cache = Some((pending_cwd.clone(), inspection.clone()));
+            if self.active_cwd.as_deref() == Some(pending_cwd.as_str()) {
+                self.apply_git_inspection(inspection);
+                changed = true;
+                cx.notify();
+            }
+        }
         self.emit_cross_session_plan_notices(cx);
         // 审批一小时有效期与忙闲状态变化均通过同一轮询刷新侧栏提醒；
         // 只在集合变化时触发重绘，审批等待期间不每秒全量重绘。
@@ -7181,6 +7575,10 @@ impl Workbench {
             idle_exit_minutes: settings.idle_exit_minutes,
             max_live_sessions: settings.max_sessions.max(2) as usize,
         };
+        let armed = omp_core::auto_compact::live_limit_armed(
+            omp_core::perf::last_working_set(),
+            settings.memory_threshold_gb.max(0) as u64,
+        );
         let live_ids: Vec<String> = self.running.keys().cloned().collect();
         let sessions: Vec<omp_core::auto_compact::AutoCompactSession> = live_ids
             .iter()
@@ -7234,7 +7632,7 @@ impl Workbench {
                 }
             }
         }
-        crate::live_sessions::enforce_live_limit(self, auto_settings.max_live_sessions);
+        crate::live_sessions::enforce_live_limit(self, auto_settings.max_live_sessions, armed);
     }
 
     /// 可释放的空闲会话：存活、不忙、未保活（与 Tauri `idleLiveSessions` 同口径，当前打开的也释放）。
@@ -7306,6 +7704,7 @@ impl Workbench {
             let input: Entity<my_gpui_kit::TextareaState> =
                 window.use_keyed_state("workbench-composer-state", cx, |window, cx| {
                     my_gpui_kit::TextareaState::new(window, cx)
+                        .auto_grow(2, crate::welcome_view::COMPOSER_MAX_ROWS)
                 });
             input.update(cx, |input, cx| {
                 input.set_placeholder(
@@ -7757,6 +8156,20 @@ impl Render for Workbench {
         }
         let p = my_gpui_kit::palette(cx);
         let active = self.active_id.is_some();
+        // 欢迎态默认 2 行、会话态 3 行；最大行数统一受输入区 224px 高度限制。
+        // auto_grow 由组件按实际折行数撑高，超过上限后内部滚动，避免外层写死高度裁字。
+        let composer_rows = (
+            if active { 3 } else { 2 },
+            crate::welcome_view::COMPOSER_MAX_ROWS,
+        );
+        if self.composer_rows != Some(composer_rows) {
+            if let Some(input) = &self.composer {
+                input.update(cx, |input, cx| {
+                    input.set_auto_grow(composer_rows.0, composer_rows.1, cx);
+                });
+            }
+            self.composer_rows = Some(composer_rows);
+        }
         let error = self
             .error
             .clone()
@@ -7816,6 +8229,8 @@ impl Render for Workbench {
         });
         let workspace_weak = (*weak).clone();
         let mut overlays: Vec<my_gpui_kit::AnyElement> = Vec::new();
+        // 需要盖在历史问题等高层弹窗之上的确认框单独收集，挂到根栈最后。
+        let mut top_overlays: Vec<my_gpui_kit::AnyElement> = Vec::new();
         if self.clear_context_confirm {
             let weak_confirm = (*weak).clone();
             let weak_cancel = (*weak).clone();
@@ -7846,8 +8261,9 @@ impl Render for Workbench {
             let weak_save = (*weak).clone();
             let weak_cancel = (*weak).clone();
             let weak_close = (*weak).clone();
-            overlays.push(
+            top_overlays.push(
                 my_gpui_kit::MyDialog::new("idle-save-confirm-dialog", "保存为闲时任务")
+                    .open(true)
                     .confirm_text("停止并保存")
                     .cancel_text("取消")
                     .child(
@@ -8314,6 +8730,7 @@ impl Render for Workbench {
             .child(agent_console.clone())
             .child(btw_dialog.clone())
             .child(question_history.clone())
+            .children(top_overlays)
             .child(
                 my_gpui_kit::MyDialog::new("main-diagnostics-dialog", "关于与诊断")
                     .size(my_gpui_kit::DialogSize::Lg)
@@ -8513,14 +8930,25 @@ mod default_tests {
     #[test]
     fn prompt_keeps_slash_commands_verbatim() {
         let command = "/skill:demo --flag value";
-        assert_eq!(plan_prompt("规划", true, command), command);
+        assert_eq!(plan_prompt("规划", true, false, command), command);
     }
 
     #[test]
     fn smart_plan_only_augments_non_plan_modes() {
-        assert!(plan_prompt("编辑", true, "改一下").contains("先判断任务复杂度"));
-        assert!(!plan_prompt("规划", true, "改一下").contains("先判断任务复杂度"));
-        assert!(!plan_prompt("编辑", false, "改一下").contains("先判断任务复杂度"));
+        assert!(plan_prompt("编辑", true, false, "改一下").contains("先判断任务复杂度"));
+        assert!(!plan_prompt("规划", true, false, "改一下").contains("先判断任务复杂度"));
+        assert!(!plan_prompt("编辑", false, false, "改一下").contains("先判断任务复杂度"));
+    }
+
+    #[test]
+    fn engine_plan_mode_drops_client_plan_directive() {
+        // 支持 /plan 的引擎：规划档由引擎接管，不再注入客户端提示词前缀。
+        assert_eq!(plan_prompt("规划", true, true, "改一下"), "改一下");
+        assert_eq!(plan_prompt("plan", false, true, "改一下"), "改一下");
+        // 旧引擎退回原口径。
+        assert!(plan_prompt("规划", true, false, "改一下").contains("先输出完整实施计划"));
+        // 其他档位不受影响。
+        assert!(plan_prompt("编辑", false, true, "改一下").contains("允许直接编辑文件"));
     }
 
     #[test]
@@ -8534,9 +8962,9 @@ mod default_tests {
 
     #[test]
     fn strip_mode_directives_hides_generated_gpui_and_legacy_prompts() {
-        let gpui = plan_prompt("完全", true, "测试");
+        let gpui = plan_prompt("完全", true, false, "测试");
         assert_eq!(strip_mode_directives(&gpui), "测试");
-        let plan = plan_prompt("规划", false, "改一下");
+        let plan = plan_prompt("规划", false, false, "改一下");
         assert_eq!(strip_mode_directives(&plan), "改一下");
         let legacy = "【完全访问】以下为对话模式设定。\n\n【智能计划】旧指令\n\n测试正文";
         assert_eq!(strip_mode_directives(legacy), "测试正文");
@@ -8553,7 +8981,7 @@ mod default_tests {
         assert_eq!(strip_mode_directives(only_directive), only_directive);
         let partial = "【完全访问】没有空行结尾";
         assert_eq!(strip_mode_directives(partial), partial);
-        let attachment = plan_prompt("完全", false, "测试\n\n附件：\nC:/tmp/a.txt");
+        let attachment = plan_prompt("完全", false, false, "测试\n\n附件：\nC:/tmp/a.txt");
         assert_eq!(
             strip_mode_directives(&attachment),
             "测试\n\n附件：\nC:/tmp/a.txt"
@@ -8563,7 +8991,7 @@ mod default_tests {
     #[test]
     fn normalize_prompt_text_matches_with_and_without_directives() {
         // 引擎回显可能带指令也可能不带；归一化后两者要相等。
-        let with = plan_prompt("完全", true, "你好");
+        let with = plan_prompt("完全", true, false, "你好");
         let without = "你好";
         assert_eq!(normalize_prompt_text(&with), normalize_prompt_text(without));
         assert_eq!(normalize_prompt_text(&with), "你好");
@@ -8697,8 +9125,13 @@ const LEGACY_DIRECTIVE_MARKERS: [&str; 5] = [
     "【智能计划】",
 ];
 
-pub fn plan_prompt(mode: &str, smart_plan: bool, message: &str) -> String {
+pub fn plan_prompt(mode: &str, smart_plan: bool, engine_plan: bool, message: &str) -> String {
     if message.trim_start().starts_with('/') {
+        return message.to_string();
+    }
+    let mode = default_mode_label(mode_code(mode));
+    // 引擎已接管计划模式：plan mode 自带只读与计划上下文，不再注入客户端指令前缀。
+    if mode == "规划" && engine_plan {
         return message.to_string();
     }
     let directive = match mode {
@@ -9605,6 +10038,25 @@ impl Workbench {
         (frame_width, side_width)
     }
 
+    /// 打开文件预览：HTML / 视频直接交系统默认程序，其余类型在预览面板内按类型渲染。
+    pub fn open_preview_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let kind = crate::file_tree_panel::preview_kind(&path, false);
+        let exists = std::path::Path::new(&path).is_file();
+        self.preview_file = Some((path.clone(), None));
+        self.open_side_panel(SidePanel::Preview);
+        if exists
+            && matches!(
+                kind,
+                crate::file_tree_panel::PreviewKind::Html | crate::file_tree_panel::PreviewKind::Video
+            )
+        {
+            if let Err(error) = crate::file_tree_panel::open_with_default_app(&path) {
+                my_gpui_kit::services::toast_error(cx, error);
+            }
+        }
+        cx.notify();
+    }
+
     /// 打开并激活右侧面板标签：加入已打开集合（按 `SidePanel::ALL` 顺序去重）并设为当前标签。
     pub fn open_side_panel(&mut self, panel: SidePanel) {
         self.sync_side_ui();
@@ -9793,6 +10245,129 @@ mod tests {
             .map(|toast| (toast.message.clone(), toast.kind))
     }
 
+    #[my_gpui_kit::test]
+    fn idle_save_from_history_and_transcript_shows_confirm_and_saves(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (entity, window, _temp) = ask_test_workbench(cx);
+        // 关闭动效：弹窗入场动画会平移面板，导致测试按布局坐标点击错位。
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let dirs = cx.update(|cx| entity.read(cx).dirs.clone());
+        entity.update(cx, |workbench, _| {
+            workbench.active_id = Some("s-idle".into());
+            workbench.active_cwd = Some("F:/demo".into());
+            workbench.sessions.push(omp_core::catalog::SessionMeta {
+                id: "s-idle".into(),
+                title: "闲时测试".into(),
+                cwd: "F:/demo".into(),
+                ..Default::default()
+            });
+            let mut transcript = omp_core::session_transcript::Transcript::default();
+            transcript.session_id = "s-idle".into();
+            transcript
+                .messages
+                .push(omp_core::session_transcript::TranscriptMessage {
+                    id: "u1".into(),
+                    role: "user".into(),
+                    text: "把这个任务保存为闲时".into(),
+                    created_at: 100,
+                    ..Default::default()
+                });
+            workbench.transcripts.insert("s-idle".into(), transcript);
+            workbench.running.insert("s-idle".into(), true);
+        });
+        cx.run_until_parked();
+        // 1) 会话内用户消息的图标按钮：忙碌时弹确认，确认后保存并停止
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("idle-save-u1").is_some());
+            window.click("idle-save-u1", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let wb = entity.read(cx);
+            assert!(
+                wb.idle_save_confirm.is_some(),
+                "会话内消息按钮应设置确认状态"
+            );
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("idle-save-confirm-dialog").is_some());
+            window.click("dialog-confirm-idle-save-confirm-dialog", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert!(entity.read(cx).idle_save_confirm.is_none()));
+        assert_eq!(
+            crate::management::load_schedules(&dirs)
+                .unwrap()
+                .idle_tasks
+                .len(),
+            1
+        );
+        // 2) 历史问题面板：点击图标同样弹确认，收起历史面板，选择「仅保存」不停止会话
+        entity.update(cx, |workbench, _| {
+            workbench.running.insert("s-idle".into(), true);
+            workbench.history_open = true;
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("history-dialog").is_some());
+            assert!(window.try_find("history-idle-u1-100").is_some());
+            window.click("history-idle-u1-100", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let wb = entity.read(cx);
+            assert!(!wb.history_open, "从历史面板点保存为闲时后应收起历史面板");
+            assert!(wb.idle_save_confirm.is_some(), "忙碌会话应弹出停止确认");
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("idle-save-confirm-dialog").is_some());
+            assert!(window.try_find("idle-save-only").is_some());
+            window.click("idle-save-only", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let wb = entity.read(cx);
+            assert!(wb.idle_save_confirm.is_none());
+            assert!(wb.is_session_busy("s-idle"), "仅保存不应停止会话");
+        });
+        let state = crate::management::load_schedules(&dirs).unwrap();
+        assert_eq!(state.idle_tasks.len(), 2);
+        assert_eq!(state.idle_tasks[1].prompt, "把这个任务保存为闲时");
+        // 3) 空闲会话直接保存，不弹确认
+        entity.update(cx, |workbench, cx| {
+            workbench.running.insert("s-idle".into(), false);
+            workbench.request_save_idle("空闲直接保存".into(), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(entity.read(cx).idle_save_confirm.is_none());
+            assert_eq!(
+                last_toast(cx).map(|(message, _)| message),
+                Some("已保存为闲时任务".to_string())
+            );
+        });
+        assert_eq!(
+            crate::management::load_schedules(&dirs)
+                .unwrap()
+                .idle_tasks
+                .len(),
+            3
+        );
+    }
+
     fn awaiting_test_workbench(cx: &mut my_gpui_kit::TestAppContext) -> my_gpui_kit::Entity<Workbench> {
         let (entity, _window, _temp) = ask_test_workbench(cx);
         entity
@@ -9848,7 +10423,7 @@ mod tests {
                 .insert("temp-old".into(), "real-old".into());
             workbench.alive.insert("temp-active".into());
             workbench.alive.insert("temp-old".into());
-            let evicted = crate::live_sessions::enforce_live_limit(workbench, 1);
+            let evicted = crate::live_sessions::enforce_live_limit(workbench, 1, true);
             assert_eq!(evicted, vec!["temp-old".to_owned()]);
             assert!(workbench.alive.contains("temp-active"));
             assert!(!workbench.alive.contains("temp-old"));
@@ -10260,6 +10835,70 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn leave_plan_mode_restores_previous_or_edit_mode(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, _cx| {
+            workbench.status.omp_version = "omp/19.9.0".into();
+            assert!(workbench.engine_plan_supported());
+            workbench.active_id = Some("plan-session".into());
+            workbench.mode = "规划".into();
+            workbench.session_modes.insert("plan-session".into(), "plan".into());
+            workbench
+                .plan_prev_modes
+                .insert("plan-session".into(), "confirm".into());
+            // 自动进入规划后审批：恢复原档位并清掉记录。
+            assert!(workbench.leave_plan_mode("plan-session", true));
+            assert_eq!(workbench.mode, "确认");
+            assert_eq!(
+                workbench.session_modes.get("plan-session").map(String::as_str),
+                Some("confirm")
+            );
+            assert!(workbench.plan_prev_modes.is_empty());
+            // 手动停在规划档且无记录：审批后回到编辑档。
+            workbench.session_modes.insert("plan-session".into(), "plan".into());
+            assert!(workbench.leave_plan_mode("plan-session", false));
+            assert_eq!(workbench.mode, "编辑");
+            // 非规划档且无记录：无操作。
+            assert!(!workbench.leave_plan_mode("plan-session", false));
+            // 旧引擎版本：不支持引擎 plan mode，规划档退回提示词前缀。
+            workbench.status.omp_version = "omp/19.8.2".into();
+            assert!(!workbench.engine_plan_supported());
+        });
+    }
+
+    #[my_gpui_kit::test]
+    fn mode_label_normalizes_stored_labels_and_codes(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, _cx| {
+            workbench.active_id = Some("mode-session".into());
+            for (stored, expected) in [("规划", "规划"), ("plan", "规划"), ("完全", "完全"), ("full", "完全")] {
+                workbench
+                    .session_modes
+                    .insert("mode-session".into(), stored.into());
+                assert_eq!(workbench.mode_label(), expected, "stored={stored}");
+            }
+        });
+    }
+
+    #[my_gpui_kit::test]
+    fn leave_plan_mode_accepts_label_previous_mode(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, _cx| {
+            workbench.active_id = Some("plan-session".into());
+            workbench.session_modes.insert("plan-session".into(), "plan".into());
+            workbench
+                .plan_prev_modes
+                .insert("plan-session".into(), "确认".into());
+            assert!(workbench.leave_plan_mode("plan-session", false));
+            assert_eq!(workbench.mode, "确认");
+            assert_eq!(
+                workbench.session_modes.get("plan-session").map(String::as_str),
+                Some("confirm")
+            );
+        });
+    }
+
+    #[my_gpui_kit::test]
     fn clear_context_goes_through_parent_confirm_and_reports_failure(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
@@ -10302,15 +10941,92 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn live_speed_samples_use_content_bytes_not_usage(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, cx| {
+            stats_test_session(workbench, true);
+            let mut transcript = Transcript {
+                busy: true,
+                ..Default::default()
+            };
+            transcript
+                .messages
+                .push(omp_core::session_transcript::TranscriptMessage {
+                    id: "m1".into(),
+                    role: "assistant".into(),
+                    streaming: true,
+                    content_bytes: 4,
+                    ..Default::default()
+                });
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(
+                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
+                Some(4)
+            );
+            transcript.messages[0].content_bytes = 8;
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(
+                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
+                Some(8)
+            );
+            // message_end：usage.output 一次性到位，实时样本不能跟着跳成 usage 总量。
+            transcript.messages[0].streaming = false;
+            transcript.messages[0].output_usage = Some(2_000);
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(
+                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
+                Some(0),
+                "流式结束回到 0，不出现 2000/3s 这类虚高读数"
+            );
+        });
+    }
+
+    #[my_gpui_kit::test]
+    fn token_rate_learns_from_completed_replies(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, cx| {
+            stats_test_session(workbench, true);
+            let completed = |id: &str| omp_core::session_transcript::TranscriptMessage {
+                id: id.into(),
+                role: "assistant".into(),
+                output_usage: Some(100),
+                content_bytes: 100,
+                ..Default::default()
+            };
+            let mut transcript = Transcript {
+                busy: true,
+                ..Default::default()
+            };
+            transcript.messages.push(completed("a1"));
+            transcript.messages.push(completed("a2"));
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(
+                workbench.token_rate(),
+                DEFAULT_TOKENS_PER_BYTE,
+                "不足 3 条回复用默认换算"
+            );
+            transcript.messages.push(completed("a3"));
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(
+                workbench.token_rate(),
+                1.0,
+                "3 条后按真实 output/内容字节学习"
+            );
+            workbench.sync_active_transcript("stats-session", &transcript, cx);
+            assert_eq!(workbench.token_rate(), 1.0, "重复同步不重复累计");
+        });
+    }
+
+    #[my_gpui_kit::test]
     fn live_token_speed_uses_sliding_window_and_decays(cx: &mut my_gpui_kit::TestAppContext) {
         let (entity, _window, _temp) = ask_test_workbench(cx);
         entity.update(cx, |workbench, _| {
             workbench.speed_samples.clear();
             workbench.speed_samples.push_back((1_000, 100));
             workbench.speed_samples.push_back((2_000, 300));
-            assert_eq!(workbench.token_speed_now(2_100), Some(200.0));
+            assert_eq!(workbench.token_speed_now(2_100), Some(50.0));
             workbench.speed_samples.push_back((3_000, 300));
-            assert_eq!(workbench.token_speed_now(3_100), Some(100.0));
+            assert_eq!(workbench.token_speed_now(3_100), Some(25.0));
             assert_eq!(
                 workbench.token_speed_now(4_600),
                 Some(0.0),
@@ -10515,6 +11231,7 @@ mod tests {
                 cwd: "F:/other".into(),
                 lean: false,
                 approval_mode: Some("write".into()),
+                model: String::new(),
                 session: None,
             });
             workbench.alive.insert("real-prewarm-stale".into());
@@ -10625,6 +11342,7 @@ mod tests {
                 cwd: "F:/demo".into(),
                 lean: false,
                 approval_mode: Some("write".into()),
+                model: String::new(),
                 session: None,
             });
         });
@@ -10656,6 +11374,7 @@ mod tests {
                 cwd: "F:/demo".into(),
                 lean: false,
                 approval_mode: Some("write".into()),
+                model: String::new(),
                 session: Some(SessionMeta {
                     id: "real-warm-live".into(),
                     title: "新会话".into(),
@@ -10664,7 +11383,7 @@ mod tests {
                 }),
             });
             workbench.alive.insert("gpui-new-warm-live".into());
-            let evicted = crate::live_sessions::enforce_live_limit(workbench, 0);
+            let evicted = crate::live_sessions::enforce_live_limit(workbench, 0, true);
             assert!(
                 evicted.is_empty(),
                 "预热会话不应被存活上限驱逐：{evicted:?}"
@@ -11025,16 +11744,22 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
-    fn task_hud_chips_gate_on_content_and_todo_auto_clear(
+    fn task_hud_chips_gate_on_content_and_turn(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
         let (entity, window, _temp) = ask_test_workbench(cx);
-        let todo_message = |id: &str| omp_core::session_transcript::TranscriptMessage {
+        let todo_message = |id: &str, status: &str| omp_core::session_transcript::TranscriptMessage {
             id: id.into(),
             role: "assistant".into(),
             tool_name: Some("TodoWrite".into()),
             tool_status: Some("success".into()),
-            tool_args: Some(serde_json::json!({"todos":[{"content":"写测试","status":"pending"}]})),
+            tool_args: Some(serde_json::json!({"todos":[{"content":"写测试","status": status}]})),
+            ..Default::default()
+        };
+        let user_message = |id: &str| omp_core::session_transcript::TranscriptMessage {
+            id: id.into(),
+            role: "user".into(),
+            text: "补充信息".into(),
             ..Default::default()
         };
         entity.update(cx, |wb, _| {
@@ -11043,7 +11768,7 @@ mod tests {
             wb.transcripts.insert(
                 "hud-session".into(),
                 Transcript {
-                    messages: vec![todo_message("t1")],
+                    messages: vec![todo_message("t1", "pending")],
                     ..Default::default()
                 },
             );
@@ -11056,28 +11781,87 @@ mod tests {
             assert!(window.try_find("task-hud-chip-agents").is_none());
         })
         .unwrap();
+        // 未完成任务遇到补充信息的 user 消息：待办保留。
+        entity.update(cx, |wb, _| {
+            wb.transcripts
+                .get_mut("hud-session")
+                .unwrap()
+                .messages
+                .push(user_message("u1"));
+        });
+        render_active_window(cx, window, false);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("task-hud-chip-proc").is_some(), "未完成待办应保留");
+        })
+        .unwrap();
+        // 上一轮全完成后再来下一轮 user 消息：清空。
+        entity.update(cx, |wb, _| {
+            let messages = &mut wb.transcripts.get_mut("hud-session").unwrap().messages;
+            messages[0] = todo_message("t1", "completed");
+            messages.push(user_message("u2"));
+        });
+        render_active_window(cx, window, false);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("task-hud-chip-proc").is_none(), "完成后下一轮应清空");
+        })
+        .unwrap();
+        // 当前轮重新写 todo：重新出现。
+        entity.update(cx, |wb, _| {
+            wb.transcripts
+                .get_mut("hud-session")
+                .unwrap()
+                .messages
+                .push(todo_message("t2", "pending"));
+        });
+        render_active_window(cx, window, false);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("task-hud-chip-proc").is_some(), "当前轮新待办应重新出现");
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn task_hud_clears_todos_on_auto_clear_frame(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |wb, _| {
+            wb.active_id = Some("hud-clear".into());
+            wb.running.insert("hud-clear".into(), false);
+            wb.transcripts.insert(
+                "hud-clear".into(),
+                Transcript {
+                    messages: vec![omp_core::session_transcript::TranscriptMessage {
+                        id: "t1".into(),
+                        role: "assistant".into(),
+                        tool_name: Some("TodoWrite".into()),
+                        tool_status: Some("success".into()),
+                        tool_args: Some(serde_json::json!({
+                            "todos": [{"content": "写测试", "status": "in_progress"}]
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        });
+        render_active_window(cx, window, true);
+        render_active_window(cx, window, false);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("task-hud-chip-proc").is_some());
+        })
+        .unwrap();
         entity.update(cx, |_, cx| {
             cx.emit(UiEvent::Frame {
-                task_id: "hud-session".into(),
+                task_id: "hud-clear".into(),
                 frame: serde_json::json!({"type": "todo_auto_clear"}),
             });
         });
         cx.run_until_parked();
         render_active_window(cx, window, false);
         cx.update_window(window, |_, window, _| {
-            assert!(window.try_find("task-hud-chip-proc").is_none(), "清理点前的待办应隐藏");
-        })
-        .unwrap();
-        entity.update(cx, |wb, _| {
-            wb.transcripts
-                .get_mut("hud-session")
-                .unwrap()
-                .messages
-                .push(todo_message("t2"));
-        });
-        render_active_window(cx, window, false);
-        cx.update_window(window, |_, window, _| {
-            assert!(window.try_find("task-hud-chip-proc").is_some(), "清理点后的新待办应重新出现");
+            assert!(
+                window.try_find("task-hud-chip-proc").is_none(),
+                "todo_auto_clear 帧应清空待办"
+            );
         })
         .unwrap();
     }
@@ -11672,6 +12456,8 @@ mod tests {
 
     #[test]
     fn worktree_owner_registration_and_branch_validation_follow_ledger() {
+        // valid_branch 会起 git 子进程，必须与 project_ops 的环境变量测试串行。
+        let _env_lock = crate::project_ops::tests::env_lock();
         let temp = tempfile::tempdir().unwrap();
         let dirs = omp_core::host::AppDirs::new(
             "worktree-owner-test",
@@ -11944,6 +12730,102 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn queue_edit_attachments_split_images_and_files_and_dedupe(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, temp) = ask_test_workbench(cx);
+        let image_path = temp.path().join("shot.png");
+        let file_path = temp.path().join("note.txt");
+        std::fs::write(&image_path, b"png-bytes").unwrap();
+        std::fs::write(&file_path, b"hello").unwrap();
+        entity.update(cx, |wb, cx| {
+            wb.active_id = Some("s-edit".into());
+            wb.transcripts.insert("s-edit".into(), Transcript::default());
+            wb.enqueue_prompt("s-edit", "原文".into(), "原文".into(), Vec::new(), cx);
+        });
+        let id = cx.update(|cx| entity.read(cx).active_queue()[0].id);
+        entity.update(cx, |wb, cx| wb.edit_queued(id, cx));
+
+        // 图片与普通文件分流；重复拖入不产生重复项。
+        entity.update(cx, |wb, cx| {
+            wb.add_queue_edit_attachment(vec![image_path.clone(), file_path.clone()], cx);
+            wb.add_queue_edit_attachment(vec![image_path.clone(), file_path.clone()], cx);
+        });
+        cx.update(|cx| {
+            let wb = entity.read(cx);
+            assert_eq!(wb.queue_edit_images.len(), 1);
+            assert_eq!(wb.queue_edit_images[0].0, "shot.png");
+            assert_eq!(
+                wb.queue_edit_attachments,
+                vec![file_path.to_string_lossy().into_owned()]
+            );
+        });
+
+        // 逐个移除；关闭编辑弹窗后草稿清空且队列保持原样。
+        entity.update(cx, |wb, cx| wb.remove_queue_edit_image(0, cx));
+        entity.update(cx, |wb, cx| wb.remove_queue_edit_attachment(0, cx));
+        entity.update(cx, |wb, cx| wb.close_queue_edit(cx));
+        cx.update(|cx| {
+            let wb = entity.read(cx);
+            assert!(wb.queue_edit_images.is_empty());
+            assert!(wb.queue_edit_attachments.is_empty());
+            assert!(wb.queue_edit_id.is_none());
+            assert!(wb.active_queue()[0].images.is_empty());
+            assert!(wb.active_queue()[0].attachments.is_empty());
+        });
+    }
+
+    #[my_gpui_kit::test]
+    fn queue_edit_image_opens_zoomable_preview(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        let (entity, window, _temp) = ask_test_workbench(cx);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        // 1x1 透明 PNG。
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        entity.update(cx, |wb, cx| {
+            wb.active_id = Some("s-preview".into());
+            wb.transcripts.insert("s-preview".into(), Transcript::default());
+            wb.enqueue_prompt("s-preview", "看这张图".into(), "看这张图".into(), Vec::new(), cx);
+        });
+        let id = cx.update(|cx| entity.read(cx).active_queue()[0].id);
+        entity.update(cx, |wb, cx| {
+            wb.edit_queued(id, cx);
+            wb.queue_edit_images.push(("shot.png".into(), png.into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            assert!(window.try_find("queue-edit-dialog").is_some());
+            assert!(window.try_find("queue-edit-body").is_some());
+            assert!(window.try_find("queue-edit-drop-overlay").is_some());
+            window.click("queue-edit-image-thumb-0", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("queue-image-preview").is_some());
+            assert!(window.try_find("queue-image-preview-stage").is_some());
+            assert!(window.try_find_by_label("100%").is_some());
+            window.click("queue-image-preview-zoom-in", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("125%").is_some());
+            window.click("queue-image-preview-fit", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("100%").is_some());
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
     fn 待发送队列在会话空闲后自动出队(cx: &mut my_gpui_kit::TestAppContext) {
         let (entity, _window, _temp) = ask_test_workbench(cx);
         entity.update(cx, |wb, cx| {
@@ -12066,6 +12948,7 @@ mod tests {
                 cwd: "F:/demo".into(),
                 lean: false,
                 approval_mode: None,
+                model: String::new(),
                 session: None,
             });
             wb.invalidate_prewarm();
@@ -12674,6 +13557,28 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn session_error_toast_is_active_only_and_ten_seconds(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |workbench, cx| {
+            workbench.active_id = Some("s-error".into());
+            workbench.notify_session_error("s-error", Some("MCP 启动失败"), cx);
+            workbench.notify_session_error("s-error", Some("MCP 启动失败"), cx);
+            workbench.notify_session_error("s-other", Some("后台会话失败"), cx);
+        });
+        cx.update(|cx| {
+            let state = my_gpui_kit::services::overlay_state(cx);
+            let state = state.read(cx);
+            assert_eq!(state.toasts.len(), 1, "同错误不重复弹，非活动会话不弹");
+            let toast = &state.toasts[0];
+            assert_eq!(toast.message, "MCP 启动失败");
+            assert_eq!(toast.kind, my_gpui_kit::services::FeedbackKind::Error);
+            assert_eq!(toast.duration_ms, 10_000);
+        });
+    }
+
+    #[my_gpui_kit::test]
     fn extension_notice_shows_info_toast(cx: &mut my_gpui_kit::TestAppContext) {
         let (entity, _window, _temp) = ask_test_workbench(cx);
         entity.update(cx, |workbench, cx| {
@@ -12967,5 +13872,39 @@ mod tests {
             events.borrow().as_slice(),
             [UiEvent::OpenFolder, UiEvent::OpenInVsCode]
         ));
+    }
+
+    #[my_gpui_kit::test]
+    fn user_selected_model_survives_session_switch_and_stale_snapshot(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |wb, cx| {
+            let session = |id: &str| SessionMeta {
+                id: id.into(),
+                title: id.into(),
+                cwd: "F:/demo".into(),
+                ..Default::default()
+            };
+            let mut confirmed = Transcript::default();
+            confirmed.model = Some("prov/new".into());
+            wb.transcripts.insert("s-a".into(), confirmed);
+            wb.running.insert("s-a".into(), true);
+            wb.running.insert("s-b".into(), true);
+            wb.open_session(&session("s-a"), cx);
+            wb.set_model("prov/new".into());
+            wb.open_session(&session("s-b"), cx);
+            wb.open_session(&session("s-a"), cx);
+            assert_eq!(wb.selected_model, "prov/new");
+            // 引擎重连/恢复时到达的旧模型快照不能把界面拖回旧值。
+            let mut stale = Transcript::default();
+            stale.model = Some("prov/old".into());
+            wb.sync_session_model_state("s-a", &stale);
+            assert_eq!(wb.selected_model, "prov/new");
+            assert_eq!(
+                wb.session_selected_models.get("s-a").map(String::as_str),
+                Some("prov/new")
+            );
+        });
     }
 }

@@ -141,6 +141,42 @@ pub(crate) fn agent_progress(agents: &[AgentEntry]) -> (usize, usize) {
     (agents.len() - running, agents.len())
 }
 
+/// 当前轮起点：最后一条 user 消息之后；没有 user 消息时从 0 开始（对齐 Tauri currentTurnTools 兜底）。
+pub fn current_turn_start(messages: &[TranscriptMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| message.role == "user")
+        .map_or(0, |index| index + 1)
+}
+
+/// 待办是否已结束：completed 或 abandoned（与 omp isClosedTodo 同口径）。
+pub fn is_closed_todo(todo: &TodoItem) -> bool {
+    matches!(todo.status.as_str(), "completed" | "abandoned")
+}
+
+/// 最后一条 todo 工具消息的快照（待办 + 在传入切片里的消息下标）。
+fn todo_snapshot(messages: &[TranscriptMessage]) -> Option<(Vec<TodoItem>, usize)> {
+    for (index, message) in messages.iter().enumerate().rev() {
+        let Some(name) = message.tool_name.as_deref() else {
+            continue;
+        };
+        if !name.to_lowercase().contains("todo") {
+            continue;
+        }
+        // omp 的 todo 工具参数只有 {op, items}，权威阶段快照在 toolResult.details.phases。
+        if let Some(phases) = message.todo_phases.as_ref().and_then(Value::as_array) {
+            return Some((parse_todo_phases(phases, "", "pending"), index));
+        }
+        if let Some(args) = message.tool_args.as_ref() {
+            let todos = parse_todo_args(args);
+            if !todos.is_empty() {
+                return Some((todos, index));
+            }
+        }
+    }
+    None
+}
+
 /// `todo_auto_clear` 清理点（该会话当时的消息数）是否覆盖当前待办：
 /// 最后一条待办消息早于清理点则隐藏，之后新出现的待办不受影响。
 pub(crate) fn todo_cleared_after_clear(summary: &HudSummary, cleared_at: Option<usize>) -> bool {
@@ -153,7 +189,7 @@ pub struct HudSummary {
     pub todos: Vec<TodoItem>,
     /// 按出现顺序分组的 phase 列表。
     pub phases: Vec<TodoPhase>,
-    /// 最后一条带待办的转录消息下标（todo_auto_clear 之后用它判断待办是否已重新出现）。
+    /// 当前展示的待办快照在转录里的消息下标。
     pub todo_message_index: Option<usize>,
     pub bash_ok: usize,
     pub bash_failed: usize,
@@ -1586,25 +1622,18 @@ pub fn run_elapsed_ms(run: &TerminalRun, now_ms: i64) -> i64 {
 }
 
 /// 从转录里投影出待办、phase 分组与 shell 运行记录。
+/// 待办与终端统计只看当前轮（最后一条 user 之后）；当前轮没有 todo 快照时，
+/// 若全会话最后一条快照仍有未结束项（补充信息场景）则保留它。
 pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
     let mut summary = HudSummary::default();
-    for (index, message) in messages.iter().enumerate() {
+    let turn_start = current_turn_start(messages);
+    let current_turn = &messages[turn_start..];
+    for message in current_turn {
         let Some(name) = message.tool_name.as_deref() else {
             continue;
         };
         let lower = name.to_lowercase();
         if lower.contains("todo") {
-            // omp 的 todo 工具参数只有 {op, items}，权威阶段快照在 toolResult.details.phases。
-            if let Some(phases) = message.todo_phases.as_ref().and_then(Value::as_array) {
-                summary.todos = parse_todo_phases(phases, "", "pending");
-                summary.todo_message_index = Some(index);
-            } else if let Some(args) = message.tool_args.as_ref() {
-                let todos = parse_todo_args(args);
-                if !todos.is_empty() {
-                    summary.todos = todos;
-                    summary.todo_message_index = Some(index);
-                }
-            }
             continue;
         }
         if lower.contains("bash") || lower.contains("shell") || lower.contains("powershell") {
@@ -1670,6 +1699,15 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
                 duration_ms,
                 background,
             });
+        }
+    }
+    if let Some((todos, index)) = todo_snapshot(current_turn) {
+        summary.todos = todos;
+        summary.todo_message_index = Some(turn_start + index);
+    } else if let Some((todos, index)) = todo_snapshot(messages) {
+        if todos.iter().any(|todo| !is_closed_todo(todo)) {
+            summary.todos = todos;
+            summary.todo_message_index = Some(index);
         }
     }
     summary.recent_commands.truncate(5);
@@ -1977,6 +2015,15 @@ mod tests {
         }
     }
 
+    fn user_message(text: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            id: format!("u-{text}"),
+            role: "user".into(),
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn summarize_projects_todos_and_bash_counts() {
         let messages = vec![
@@ -2214,6 +2261,79 @@ mod tests {
     }
 
     #[test]
+    fn 任务面板按轮次清空_全完成后下一轮隐藏() {
+        let done = tool(
+            "TodoWrite",
+            json!({"todos":[
+                {"content":"写测试","status":"completed"},
+                {"content":"修代码","status":"abandoned"}
+            ]}),
+            "success",
+            false,
+        );
+        // 本轮全完成：保持展示完成态。
+        let summary = summarize(&[done.clone()]);
+        assert_eq!(summary.todos.len(), 2);
+        // 下一轮 user 消息出现：清空上一轮待办。
+        let summary = summarize(&[done, user_message("新任务")]);
+        assert!(summary.todos.is_empty());
+        assert!(summary.phases.is_empty());
+        assert_eq!(summary.todo_message_index, None);
+    }
+
+    #[test]
+    fn 任务面板保留未完成待办_补充信息不清空() {
+        let todo = tool(
+            "TodoWrite",
+            json!({"todos":[
+                {"content":"写测试","status":"completed"},
+                {"content":"修代码","status":"in_progress"}
+            ]}),
+            "success",
+            false,
+        );
+        let summary = summarize(&[todo, user_message("补充：别改接口")]);
+        assert_eq!(summary.todos.len(), 2);
+        assert_eq!(summary.todos[1].status, "in_progress");
+        assert_eq!(summary.todo_message_index, Some(0));
+    }
+
+    #[test]
+    fn 当前轮新todo覆盖上一轮未完成快照() {
+        let old = tool(
+            "TodoWrite",
+            json!({"todos":[{"content":"旧任务","status":"in_progress"}]}),
+            "success",
+            false,
+        );
+        let mut new = tool(
+            "TodoWrite",
+            json!({"todos":[{"content":"新任务","status":"pending"}]}),
+            "success",
+            false,
+        );
+        new.id = "t-new".into();
+        let summary = summarize(&[old, user_message("换个任务"), new]);
+        assert_eq!(summary.todos.len(), 1);
+        assert_eq!(summary.todos[0].text, "新任务");
+        assert_eq!(summary.todo_message_index, Some(2));
+    }
+
+    #[test]
+    fn 当前轮todo清空后隐藏上一轮() {
+        let old = tool(
+            "TodoWrite",
+            json!({"todos":[{"content":"旧任务","status":"in_progress"}]}),
+            "success",
+            false,
+        );
+        let mut clear = tool("TodoWrite", json!({}), "success", false);
+        clear.todo_phases = Some(json!([]));
+        let summary = summarize(&[old, user_message("算了"), clear]);
+        assert!(summary.todos.is_empty());
+    }
+
+    #[test]
     fn todo_clear_only_hides_messages_before_clear_point() {
         let summary = HudSummary {
             todo_message_index: Some(2),
@@ -2224,6 +2344,18 @@ mod tests {
         assert!(!todo_cleared_after_clear(&summary, None));
         let empty = HudSummary::default();
         assert!(todo_cleared_after_clear(&empty, Some(3)));
+    }
+
+    #[test]
+    fn 终端统计只看当前轮() {
+        let old_bash = tool("Bash", json!({"command":"cargo test"}), "success", false);
+        let new_bash = tool("Bash", json!({"command":"cargo build"}), "error", true);
+        let summary = summarize(&[old_bash, user_message("继续"), new_bash]);
+        assert_eq!(summary.runs.len(), 1);
+        assert_eq!(summary.runs[0].command, "cargo build");
+        assert_eq!(summary.bash_failed, 1);
+        assert_eq!(summary.bash_ok, 0);
+        assert_eq!(summary.recent_commands, vec!["cargo build"]);
     }
 
     #[test]

@@ -287,7 +287,24 @@ fn run_control_cli() -> Option<i32> {
     Some(code)
 }
 
+#[cfg(windows)]
+fn suppress_child_error_dialogs() {
+    // 系统内存耗尽时 git/omp 等子进程加载失败会弹 0xc0000142/0xc000012d 模态框并挂起；
+    // 设置进程错误模式（子进程继承）让加载失败静默以退出码返回，不再冻结界面。
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::SetErrorMode(
+            windows_sys::Win32::System::Diagnostics::Debug::SEM_FAILCRITICALERRORS
+                | windows_sys::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX
+                | windows_sys::Win32::System::Diagnostics::Debug::SEM_NOOPENFILEERRORBOX,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn suppress_child_error_dialogs() {}
+
 fn main() {
+    suppress_child_error_dialogs();
     if let Some(code) = run_control_cli() {
         std::process::exit(code);
     }
@@ -305,7 +322,7 @@ fn main() {
         my_gpui_kit::init(cx);
         // MyUI `FileTree` 与 kit 内置 lucide `list-tree` 同一几何，对齐 ompDesktop 侧栏/副窗图标。
         my_gpui_kit::icons::register_icon(cx, "FileTree", "icons/list-tree.svg");
-        my_gpui_shell::install_file_dialogs(cx);
+        desktop_gpui::file_dialog_backend::install(cx);
         // Idle carets must not keep the native window painting twice a second.
         my_gpui_kit::base::Theme::global_mut(cx).cursor_blink =
             my_gpui_kit::base::input::CursorBlink::steady();

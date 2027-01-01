@@ -329,25 +329,27 @@ impl Render for RecyclePanel {
                                 self.values.recycle_prompt_history_limit
                             )),
                     )
-                    .child(
-                        my_gpui_kit::MySlider::new("recycle-prompt-history")
-                            .min(0.0)
-                            .max(200.0)
-                            .step(10.0)
-                            .value(self.values.recycle_prompt_history_limit as f32)
-                            .suffix("条")
-                            .on_change({
-                                let weak = weak.clone();
-                                move |value, _, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.values.recycle_prompt_history_limit = value as u32;
-                                            cx.notify();
-                                        });
-                                    }
+                    .child(super::slider::scale_slider(
+                        "recycle-prompt-history",
+                        self.values.recycle_prompt_history_limit as f32,
+                        0.0,
+                        200.0,
+                        10.0,
+                        "条",
+                        false,
+                        &p,
+                        {
+                            let weak = weak.clone();
+                            move |value, _, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.values.recycle_prompt_history_limit = value as u32;
+                                        cx.notify();
+                                    });
                                 }
-                            }),
-                    ),
+                            }
+                        },
+                    )),
             )
             .child(
                 my_gpui_kit::MyButton::new("recycle-save")

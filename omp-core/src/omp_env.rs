@@ -948,6 +948,19 @@ pub fn live_mcp_reload_min_version() -> Option<String> {
     recommended_field("liveMcpReloadMinVersion")
 }
 
+/// 编译期内嵌的引擎计划模式门槛（`omp-recommended.json` 的 `planModeMinVersion`）。
+/// 键缺席或版本低于门槛时，规划档退回旧口径（提示词前缀 + always-ask），不发 `/plan`。
+pub fn plan_mode_min_version() -> Option<String> {
+    recommended_field("planModeMinVersion")
+}
+
+/// 当前 omp 版本是否支持引擎计划模式（`/plan on|off`，19.8.3+）。
+pub fn plan_mode_supported(omp_version: &str) -> bool {
+    version_tuple(omp_version)
+        .zip(plan_mode_min_version().as_deref().and_then(version_tuple))
+        .is_some_and(|(current, min)| current >= min)
+}
+
 fn recommended_field(key: &str) -> Option<String> {
     let raw = include_str!("../../omp-recommended.json");
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -4420,6 +4433,10 @@ mod tests {
         assert!(minimum_version().is_some());
         assert!(live_mcp_reload_min_version().is_some());
         assert!(version_tuple(live_mcp_reload_min_version().as_deref().unwrap_or_default()).is_some());
+        assert!(plan_mode_min_version().is_some());
+        assert!(plan_mode_supported("omp/19.8.3"));
+        assert!(!plan_mode_supported("omp/19.8.2"));
+        assert!(!plan_mode_supported("探测失败"));
         assert_ne!(
             classify_version("omp/19.8.11"),
             OmpVersionSupport::Unknown

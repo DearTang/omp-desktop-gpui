@@ -71,7 +71,7 @@ pub fn render_page(
         }
         "general.runtime" => {
             content = content.child(note(
-                "空闲退出、最大会话数与内存阈值只保存偏好；会话进程管理沿用 omp 默认行为（降级登记）。",
+                "空闲退出与存活会话数上限已生效；存活上限仅在整树工作集超过内存阈值（GB）时触发回收。单会话内的并发闸门由 omp 引擎控制（子智能体 / 任务并发 / workflow 并行）。",
                 p,
             ));
         }

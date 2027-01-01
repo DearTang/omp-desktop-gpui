@@ -5,6 +5,19 @@ use std::collections::{HashMap, HashSet};
 pub const CHECK_INTERVAL_MS: i64 = 30_000;
 pub const COMPACT_COOLDOWN_MS: i64 = 10 * 60_000;
 pub const MIN_IDLE_EXIT_MINUTES: i64 = 1;
+/// 存活会话数上限的内存闸门阈值（GB）：整树工作集超过该值才按上限回收。
+pub const LIVE_SESSION_MEMORY_THRESHOLD_MIN_GB: u64 = 1;
+pub const LIVE_SESSION_MEMORY_THRESHOLD_MAX_GB: u64 = 32;
+pub const LIVE_SESSION_MEMORY_THRESHOLD_DEFAULT_GB: u64 = 5;
+
+/// 内存闸门：整树工作集超过阈值（GB）才启用存活会话数上限回收。
+/// 无读数（尚未采样/采样失败）按已超阈值处理，豁免需要证据。
+pub fn live_limit_armed(working_set_bytes: Option<u64>, threshold_gb: u64) -> bool {
+    match working_set_bytes {
+        Some(bytes) => bytes > threshold_gb.saturating_mul(1024 * 1024 * 1024),
+        None => true,
+    }
+}
 
 /// 空闲退出分钟数下限 1（`effectiveSessionIdleExitMinutes`）。
 pub fn effective_session_idle_exit_minutes(minutes: i64) -> i64 {
@@ -302,5 +315,13 @@ mod tests {
             vec!["old".to_string(), "new".to_string()]
         );
         assert_eq!(select_live_evictions(&candidates, 0, Some("active")).len(), 2);
+    }
+
+    #[test]
+    fn live_limit_armed_only_when_working_set_exceeds_threshold() {
+        let five_gb = 5 * 1024 * 1024 * 1024;
+        assert!(!live_limit_armed(Some(five_gb - 1), 5));
+        assert!(live_limit_armed(Some(five_gb + 1), 5));
+        assert!(live_limit_armed(None, 5), "无读数按已超阈值处理");
     }
 }

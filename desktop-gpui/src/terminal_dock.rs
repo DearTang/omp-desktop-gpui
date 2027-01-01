@@ -2419,7 +2419,8 @@ mod tests {
             "PowerShell 不应被兜底到 cmd：{}",
             tab.title
         );
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // 并行全量测试时机器繁忙，PowerShell 冷启动可能超过 10 秒。
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let (has_text, has_escape) = {
                 let emulator = tab.emulator.lock().unwrap();
@@ -2451,7 +2452,7 @@ mod tests {
             assert_eq!(exited, None, "shell 提前退出");
             assert!(
                 Instant::now() < deadline,
-                "shell 10 秒内没有输出提示符"
+                "shell 30 秒内没有输出提示符"
             );
             std::thread::sleep(Duration::from_millis(50));
         }

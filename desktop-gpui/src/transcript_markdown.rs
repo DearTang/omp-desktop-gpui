@@ -78,6 +78,32 @@ fn resolve_path(raw: &str, cwd: Option<&str>) -> PathBuf {
         .unwrap_or(path)
 }
 
+/// 用系统默认程序打开（html 用浏览器、图片用看图程序）。
+fn open_with_default_app(path: &PathBuf, cx: &mut App) {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(path).spawn();
+    if let Err(error) = result {
+        toast_error(cx, format!("打开文件失败：{error}"));
+    }
+}
+
+/// 预览面板只显示文本，html 与图片应交给系统默认程序。
+fn opens_with_system_app(path: &str) -> bool {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.split(['/', '\\', '?', '#']).next().unwrap_or(ext))
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "html" | "htm" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif"
+    )
+}
+
 fn toast_error(cx: &mut App, message: String) {
     my_gpui_kit::services::toast(
         cx,
@@ -152,17 +178,274 @@ pub fn handle_link(url: &str, view: &Entity<TranscriptView>, window: &mut Window
         .active_cwd
         .clone()
         .or_else(|| workbench.read(cx).active_session().map(|s| s.cwd.clone()));
-    let path = resolve_path(url, cwd.as_deref());
+    // linkify_paths 把路径里的空格编码成 %20，避免 Markdown 链接目标在空格处截断。
+    let url = url.replace("%20", " ");
+    let path = resolve_path(&url, cwd.as_deref());
     let reveal = window.modifiers().secondary(cx);
     if reveal {
         reveal_in_explorer(&path, cx);
         return;
     }
+    if opens_with_system_app(&url) {
+        if !path.exists() {
+            toast_error(cx, format!("文件不存在：{}", path.display()));
+            return;
+        }
+        open_with_default_app(&path, cx);
+        return;
+    }
     workbench.update(cx, |wb, cx| {
-        wb.preview_file = Some((path.to_string_lossy().into_owned(), None));
-        wb.open_side_panel(crate::workbench::SidePanel::Files);
-        cx.notify();
+        wb.open_preview_file(path.to_string_lossy().into_owned(), cx);
     });
+}
+
+fn fence_marker(trimmed: &str) -> Option<(char, usize)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    (count >= 3).then_some((ch, count))
+}
+
+fn is_windows_abs(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_posix_abs(s: &str) -> bool {
+    s.starts_with('/') && !s.starts_with("//") && s.len() > 2 && s[1..].contains('/')
+}
+
+fn is_path_stop(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '<'
+                | '>'
+                | '|'
+                | '?'
+                | '*'
+                | '`'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '、'
+                | '！'
+                | '？'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '《'
+                | '》'
+        )
+}
+
+fn path_end(chars: &[(usize, char)], start: usize) -> usize {
+    let mut j = start;
+    while j < chars.len() && !is_path_stop(chars[j].1) {
+        j += 1;
+    }
+    j
+}
+
+fn trim_trailing_path(s: &str) -> &str {
+    s.trim_end_matches(|c: char| {
+        matches!(
+            c,
+            '.' | ',' | ';' | '!' | '?' | ':' | '。' | '，' | '；' | '：' | '！' | '？'
+        )
+    })
+}
+
+/// 末尾 `:12` / `:12-34` 是行号：显示保留，链接目标只留路径。
+fn split_line_suffix(s: &str) -> (&str, &str) {
+    if let Some(pos) = s.rfind(':') {
+        let tail = &s[pos + 1..];
+        if !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+            && tail.chars().next().is_some_and(|c| c.is_ascii_digit())
+        {
+            return (&s[..pos], s);
+        }
+    }
+    (s, s)
+}
+
+fn format_link(label: &str, dest: &str) -> String {
+    let label = label
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]");
+    // 目标里的反斜杠与括号必须转义，否则 Markdown 会把 `\_` 当转义序列、
+    // 或在 `)` 处提前结束链接，解析后的本地路径就丢了字符。
+    let dest = dest
+        .replace('\\', "\\\\")
+        .replace(' ', "%20")
+        .replace('(', "\\(")
+        .replace(')', "\\)");
+    format!("[{label}]({dest})")
+}
+
+/// `raw` 是完整本地路径时返回链接文本（连同尾部标点），否则 None。
+fn try_linkify(raw: &str) -> Option<String> {
+    let trimmed = trim_trailing_path(raw);
+    if !(is_windows_abs(trimmed) || is_posix_abs(trimmed)) {
+        return None;
+    }
+    let (path, label) = split_line_suffix(trimmed);
+    let mut link = format_link(label, path);
+    link.push_str(&raw[trimmed.len()..]);
+    Some(link)
+}
+
+fn markdown_link_end(chars: &[(usize, char)], open: usize) -> Option<usize> {
+    let mut j = open + 1;
+    while j < chars.len() && chars[j].1 != ']' {
+        j += 1;
+    }
+    if j >= chars.len() || chars.get(j + 1).map(|(_, c)| *c) != Some('(') {
+        return None;
+    }
+    j += 2;
+    while j < chars.len() && chars[j].1 != ')' {
+        j += 1;
+    }
+    (j < chars.len()).then_some(j + 1)
+}
+
+fn find_backticks(chars: &[(usize, char)], from: usize, count: usize) -> Option<usize> {
+    let mut j = from;
+    while j < chars.len() {
+        if chars[j].1 == '`' {
+            let run = chars[j..].iter().take_while(|(_, c)| *c == '`').count();
+            if run == count {
+                return Some(j);
+            }
+            j += run;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn linkify_line(line: &str) -> String {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let byte = |idx: usize| chars.get(idx).map(|(b, _)| *b).unwrap_or(line.len());
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut i = 0;
+    while i < chars.len() {
+        let start = byte(i);
+        let ch = chars[i].1;
+        if ch == '[' {
+            if let Some(end) = markdown_link_end(&chars, i) {
+                out.push_str(&line[start..byte(end)]);
+                i = end;
+                continue;
+            }
+        }
+        if ch == 'h'
+            && (line[start..].starts_with("http://") || line[start..].starts_with("https://"))
+        {
+            let mut j = i;
+            while j < chars.len()
+                && !chars[j].1.is_whitespace()
+                && !matches!(chars[j].1, ')' | '>' | '，' | '。' | '）')
+            {
+                j += 1;
+            }
+            out.push_str(&line[start..byte(j)]);
+            i = j;
+            continue;
+        }
+        if ch == '`' {
+            let ticks = chars[i..].iter().take_while(|(_, c)| *c == '`').count();
+            if let Some(close) = find_backticks(&chars, i + ticks, ticks) {
+                let inner = &line[byte(i + ticks)..byte(close)];
+                let end = close + ticks;
+                let candidate = inner.trim();
+                if let Some(link) = try_linkify(candidate) {
+                    let lead_len = inner.len() - inner.trim_start().len();
+                    let trail_start = inner.trim_end().len();
+                    out.push_str(&inner[..lead_len]);
+                    out.push_str(&link);
+                    out.push_str(&inner[trail_start..]);
+                } else {
+                    out.push_str(&line[start..byte(end)]);
+                }
+                i = end;
+                continue;
+            }
+        }
+        let prev = i.checked_sub(1).map(|p| chars[p].1);
+        let boundary = prev.is_none_or(|p| !p.is_ascii_alphanumeric() && p != '/' && p != '\\');
+        if ch.is_ascii_alphabetic()
+            && boundary
+            && chars.get(i + 1).map(|(_, c)| *c) == Some(':')
+            && matches!(chars.get(i + 2).map(|(_, c)| *c), Some('/' | '\\'))
+        {
+            let end = path_end(&chars, i);
+            if let Some(link) = try_linkify(&line[start..byte(end)]) {
+                out.push_str(&link);
+                i = end;
+                continue;
+            }
+        }
+        if ch == '/' && boundary {
+            let end = path_end(&chars, i);
+            if let Some(link) = try_linkify(&line[start..byte(end)]) {
+                out.push_str(&link);
+                i = end;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// 把正文里的完整本地路径（`F:/...`、`F:\...`、`/tmp/...` 及整段为路径的行内代码）
+/// 转成可点击的 Markdown 链接；围栏代码块、已有链接与 URL 原样保留。
+pub fn linkify_paths(text: &str) -> String {
+    if !text.contains('/') && !text.contains('\\') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let marker = fence_marker(line.trim_start());
+        if let Some((kind, len)) = fence {
+            out.push_str(line);
+            if let Some((close_kind, close_len)) = marker {
+                if close_kind == kind && close_len >= len {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if let Some((kind, len)) = marker {
+            fence = Some((kind, len));
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&linkify_line(line));
+    }
+    out
 }
 
 /// 给正文 Markdown 挂上链接点击与自定义代码块渲染。
@@ -378,6 +661,54 @@ mod tests {
     fn 代码块哈希稳定且区分内容() {
         assert_eq!(code_hash("fn main() {}"), code_hash("fn main() {}"));
         assert_ne!(code_hash("a"), code_hash("b"));
+    }
+
+    #[test]
+    fn 路径链接化只处理完整本地路径() {
+        assert_eq!(
+            linkify_paths("结果在 F:/work/out.html 里"),
+            "结果在 [F:/work/out.html](F:/work/out.html) 里"
+        );
+        assert_eq!(
+            linkify_paths("看 `F:/work/a b.png` 这张"),
+            "看 [F:/work/a b.png](F:/work/a%20b.png) 这张"
+        );
+        assert_eq!(
+            linkify_paths("见 F:\\work\\report.pdf:12-34。"),
+            "见 [F:\\\\work\\\\report.pdf:12-34](F:\\\\work\\\\report.pdf)。"
+        );
+        assert_eq!(
+            linkify_paths("访问 https://example.com/a/b 即可"),
+            "访问 https://example.com/a/b 即可"
+        );
+        assert_eq!(
+            linkify_paths("已有 [a](F:/a.html) 保持"),
+            "已有 [a](F:/a.html) 保持"
+        );
+        assert_eq!(
+            linkify_paths("```\nF:/keep/code.html\n```\n"),
+            "```\nF:/keep/code.html\n```\n"
+        );
+        assert_eq!(
+            linkify_paths("相对路径 src/main.rs 不处理"),
+            "相对路径 src/main.rs 不处理"
+        );
+    }
+
+    #[test]
+    fn 路径链接化转义目标里的反斜杠与括号() {
+        assert_eq!(
+            linkify_paths("看 `F:\\work\\_tmp\\a (1).png` 这张"),
+            "看 [F:\\\\work\\\\_tmp\\\\a (1).png](F:\\\\work\\\\_tmp\\\\a%20\\(1\\).png) 这张"
+        );
+    }
+
+    #[test]
+    fn html与图片交给系统默认程序打开() {
+        assert!(opens_with_system_app("F:/out/a.html"));
+        assert!(opens_with_system_app("F:/out/a.PNG"));
+        assert!(!opens_with_system_app("F:/out/a.rs"));
+        assert!(!opens_with_system_app("F:/out/readme"));
     }
 
     #[test]

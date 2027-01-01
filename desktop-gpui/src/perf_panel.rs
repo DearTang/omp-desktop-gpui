@@ -363,6 +363,7 @@ fn daemon_column(rows: Vec<DaemonRow>, p: &my_gpui_kit::Palette) -> impl IntoEle
 pub fn render_panel(
     snapshot: Option<&PerfSnapshot>,
     labels: &HashMap<String, SessionLabel>,
+    memory_threshold_gb: i64,
     p: &my_gpui_kit::Palette,
 ) -> my_gpui_kit::AnyElement {
     let Some(snapshot) = snapshot else {
@@ -409,6 +410,19 @@ pub fn render_panel(
                 .font_features(tabular_digits())
                 .child(model.commit),
         );
+    if omp_core::auto_compact::live_limit_armed(
+        Some(snapshot.working_set_bytes),
+        memory_threshold_gb.max(0) as u64,
+    ) {
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(p.warning_text)
+                .child(format!(
+                    "整树工作集已超过内存阈值 {memory_threshold_gb} GB：存活会话超上限时将回收最旧空闲会话"
+                )),
+        );
+    }
     if !model.sessions.is_empty() {
         panel = panel
             .child(section_label("各会话占用", p))

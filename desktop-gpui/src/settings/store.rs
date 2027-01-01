@@ -18,6 +18,8 @@ pub struct SettingsValues {
     pub session_font_size: f32,
     pub motion: bool,
     pub usage_visible: bool,
+    /// 今日用量卡只显示总量与占比条，隐藏具体模型/类型明细行。
+    pub usage_hide_details: bool,
     pub usage_theme: String,
     /// 主副窗口占比：右侧详情窗口占会话区的百分比（20–60，默认 30）。
     pub side_window_split: f32,
@@ -67,7 +69,8 @@ pub struct SettingsValues {
     /// 不受信任项目安全模式：新开会话带 `--untrusted-project`（忽略项目配置/提示词并禁用 LSP）。
     pub untrusted_project: bool,
     pub max_sessions: i64,
-    pub memory_threshold: i64,
+    /// 内存闸门阈值（GB）：整树工作集超过该值才按存活会话数上限回收。
+    pub memory_threshold_gb: i64,
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub telemetry_enabled: bool,
@@ -86,6 +89,8 @@ pub struct SettingsValues {
     pub info_bar: bool,
     /// 会话执行过程展示模式：never / afterReply / process / compact。
     pub process_display: String,
+    /// 详情块默认状态：collapsed（默认）或 expanded。
+    pub details_default: String,
     pub window_material: String,
     pub frost: f32,
     pub background_mode: String,
@@ -93,6 +98,10 @@ pub struct SettingsValues {
     pub background_intensity: f32,
     pub floating_ball: bool,
     pub floating_quota_display: String,
+    /// 悬浮球用量告警阈值：已用占比 >= 该值进入告警（黄），默认 70。
+    pub floating_warn_threshold: i64,
+    /// 悬浮球用量严重阈值：已用占比 >= 该值进入严重（红），默认 90。
+    pub floating_danger_threshold: i64,
 }
 
 fn default_prose_theme() -> String {
@@ -111,7 +120,8 @@ impl Default for SettingsValues {
             font_size_scale: 1.0,
             session_font_size: 14.0,
             motion: true,
-            usage_visible: true,
+            usage_visible: false,
+            usage_hide_details: false,
             usage_theme: "compact".into(),
             side_window_split: 30.0,
             sidebar_width: 260.0,
@@ -156,7 +166,7 @@ impl Default for SettingsValues {
             cross_session_mode: "default".into(),
             untrusted_project: false,
             max_sessions: 8,
-            memory_threshold: 80,
+            memory_threshold_gb: 5,
             shortcuts: std::collections::BTreeMap::new(),
             telemetry_enabled: true,
             log_retention: "7d".into(),
@@ -170,6 +180,7 @@ impl Default for SettingsValues {
             popup_opacity: 1.0,
             info_bar: true,
             process_display: "afterReply".into(),
+            details_default: "collapsed".into(),
             window_material: "none".into(),
             frost: 40.0,
             background_mode: "none".into(),
@@ -177,6 +188,8 @@ impl Default for SettingsValues {
             background_intensity: 50.0,
             floating_ball: false,
             floating_quota_display: "percent".into(),
+            floating_warn_threshold: 70,
+            floating_danger_threshold: 90,
         }
     }
 }
@@ -202,6 +215,9 @@ impl SettingsValues {
         }
         if !crate::process_display::ProcessDisplay::is_valid(&self.process_display) {
             return Err("执行过程展示必须是 never、afterReply、process 或 compact".into());
+        }
+        if !matches!(self.details_default.as_str(), "collapsed" | "expanded") {
+            return Err("详情默认状态必须是 collapsed 或 expanded".into());
         }
         if !self.side_window_split.is_finite() || !(20.0..=60.0).contains(&self.side_window_split) {
             return Err("主副窗口占比必须在 20 到 60 之间".into());
@@ -265,8 +281,8 @@ impl SettingsValues {
         if !(1..=64).contains(&self.max_sessions) {
             return Err("最大并发会话数必须在 1 到 64 之间".into());
         }
-        if !(10..=100).contains(&self.memory_threshold) {
-            return Err("内存阈值必须在 10 到 100 之间".into());
+        if !(1..=32).contains(&self.memory_threshold_gb) {
+            return Err("内存阈值必须在 1 到 32 GB 之间".into());
         }
         if !matches!(self.log_retention.as_str(), "3d" | "7d" | "14d" | "30d") {
             return Err("日志保留时长必须是 3d、7d、14d 或 30d".into());
@@ -314,6 +330,12 @@ impl SettingsValues {
         }
         if !matches!(self.floating_quota_display.as_str(), "used" | "remaining" | "percent") {
             return Err("配额展示口径必须是 used、remaining 或 percent".into());
+        }
+        if !(1..=99).contains(&self.floating_warn_threshold) {
+            return Err("悬浮球告警阈值必须在 1 到 99 之间".into());
+        }
+        if !(self.floating_warn_threshold + 1..=100).contains(&self.floating_danger_threshold) {
+            return Err("悬浮球严重阈值必须大于告警阈值且不超过 100".into());
         }
         self.reliability.validate()
     }
@@ -810,10 +832,10 @@ pub fn sync_settings_from_webview(dirs: &AppDirs) -> Result<Vec<String>, String>
     apply_i64(
         source,
         "liveSessionMemoryThresholdGb",
-        &mut values.memory_threshold,
-        defaults.memory_threshold,
-        10,
-        100,
+        &mut values.memory_threshold_gb,
+        defaults.memory_threshold_gb,
+        1,
+        32,
         "liveSessionMemoryThresholdGb",
         &mut changed,
     );
@@ -1276,10 +1298,14 @@ mod tests {
     fn process_display_defaults_and_validates() {
         let values = SettingsValues::default();
         assert_eq!(values.process_display, "afterReply");
+        assert_eq!(values.details_default, "collapsed");
         assert!(values.validate().is_ok());
         let mut invalid = values.clone();
         invalid.process_display = "bogus".into();
         assert!(invalid.validate().is_err());
+        let mut invalid_details = SettingsValues::default();
+        invalid_details.details_default = "bogus".into();
+        assert!(invalid_details.validate().is_err());
     }
 
     fn dirs() -> (tempfile::TempDir, AppDirs) {
@@ -1384,11 +1410,30 @@ mod tests {
     }
 
     #[test]
+    fn floating_thresholds_default_to_70_and_90_and_validate_order() {
+        let values = SettingsValues::default();
+        assert_eq!(values.floating_warn_threshold, 70);
+        assert_eq!(values.floating_danger_threshold, 90);
+        let mut custom = values.clone();
+        custom.floating_warn_threshold = 60;
+        custom.floating_danger_threshold = 85;
+        assert!(custom.validate().is_ok());
+        for (warn, danger) in [(0, 90), (100, 100), (90, 90), (70, 101)] {
+            let mut bad = values.clone();
+            bad.floating_warn_threshold = warn;
+            bad.floating_danger_threshold = danger;
+            assert!(bad.validate().is_err(), "warn={warn} danger={danger} 应被拒绝");
+        }
+    }
+
+    #[test]
     fn defaults_match_legacy_and_survive_reopening() {
         let (_temp, dirs) = dirs();
         let values = SettingsValues::default();
         assert_eq!(values.sidebar_width, 260.0);
         assert_eq!(values.usage_theme, "compact");
+        assert!(!values.usage_visible);
+        assert!(!values.usage_hide_details);
         assert_eq!(values.chat_mode, "edit");
         assert!(values.smart_plan_enabled);
         assert!(!values.fast_mode_feature_enabled);
@@ -1851,7 +1896,7 @@ mod tests {
         assert!(loaded.idle_exit);
         assert_eq!(loaded.idle_exit_minutes, 45);
         assert_eq!(loaded.max_sessions, 4);
-        assert_eq!(loaded.memory_threshold, 10);
+        assert_eq!(loaded.memory_threshold_gb, 10);
         assert_eq!(loaded.recycle_prompt_history_limit, 80);
         assert_eq!(loaded.terminal_shell, "pwsh");
         assert_eq!(loaded.terminal_font_size, 15.0);

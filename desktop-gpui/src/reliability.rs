@@ -985,7 +985,7 @@ pub fn frame_system_line(
 
 /// 上游 max_tokens 上限的报错解析（对齐 Tauri error-explain.ts）。
 pub fn parse_max_tokens_ceiling(detail: &str) -> Option<u64> {
-    let re = Regex::new(r"(?i)invalid\s+max_?tokens?\s+value[^[]*\[\s*(\d+)\s*,\s*(\d+)\s*\]").unwrap();
+    let re = Regex::new(r"(?i)invalid\s+max_?tokens?\s+value[^\[\]]*\[\s*(\d+)\s*,\s*(\d+)\s*\]").unwrap();
     let caps = re.captures(detail)?;
     let upper = caps.get(2)?.as_str().parse::<u64>().ok()?;
     (upper > 0).then_some(upper)
@@ -1165,6 +1165,15 @@ pub fn recovery_continue_prompt() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 解析_max_tokens_上限() {
+        assert_eq!(
+            parse_max_tokens_ceiling("invalid max_tokens value 100000, [1, 8192]"),
+            Some(8192)
+        );
+        assert_eq!(parse_max_tokens_ceiling("ok"), None);
+    }
 
     fn at(time: &str) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(2026, 12, 20)

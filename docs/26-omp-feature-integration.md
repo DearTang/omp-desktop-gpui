@@ -45,7 +45,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 原生队列移除 / 提升 | RPC `remove_queued_message`/`promote_queued_message` | 已集成 | `queue_panel.rs` 原生行（非 live）提供移除/提前按钮，发 RPC（`workbench.rs::remove_native_queued/promote_native_queued`）；本地队列 + `abort_and_restore_queue` 路径保留 |
 | 侧问 btw | RPC `btw`/`btw_cancel`/`get_btw_history` | 已集成 | `btw_dialog.rs`、`session_actor.rs` |
 | 目标 goal | RPC `goal`、事件 `goal_updated` | 已集成 | `goal_dialog.rs`、`session_actor.rs:2491` |
-| 计划模式 plan | slash `/plan`、`get_state.planModeEnabled` | 已集成 | `session_transcript.rs` 解析 `planModeEnabled`；状态条「计划模式」按钮发 `/plan on|off`（`workbench.rs::toggle_plan_mode`）；`plan_detect.rs`、`session_plan.rs` 计划卡片 |
+| 计划模式 plan | slash `/plan`、`get_state.planModeEnabled` | 已集成 | 规划档与 `/plan` 合并（`planModeMinVersion` 19.8.3+）：档位切换经 `session_actor::Command::SetPlanMode` 发 `/plan on|off`，待确认计划自动进入规划、审批后退出并恢复原档位；旧引擎退回 `DIRECTIVE_PLAN` 前缀；`transcript_status_bar.rs` 不再有独立「计划模式」按钮；`plan_detect.rs`、`session_plan.rs` 计划卡片 |
 | 压缩 / 交接 | RPC `compact`/`handoff` | 已集成 | `session_panels.rs:847,875`、`context_guard.rs` |
 | 清空上下文 | RPC `clear_context`（≥19.4.1 门控） | 已集成 | `session_panels.rs:631`、`workbench.rs:5128` |
 | 历史分页 | RPC `get_messages_page` | 已集成 | `session_actor.rs`、`session_transcript.rs` |
@@ -186,7 +186,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 
 1. **模型预设（已完成）**：`Transcript::model_presets` 解析 `get_state.modelPresets`；模型选择器展示预设并切换（`/modelpreset switch <name>`）。模型设置页属供应商配置面板，无会话上下文，未展示 active 预设。
 2. **上下文分类用量（已完成）**：上下文面板发 `get_context_breakdown` 渲染分类（`session_panels.rs::ContextBreakdown`、`workbench.rs::refresh_context_sources`）；`compactionBoundaries` 在状态条上下文条上标阈值/预演位置（`transcript_status_bar.rs`）。
-3. **计划模式开关（已完成）**：`Transcript::plan_mode_enabled` 解析 `get_state.planModeEnabled`；状态条「计划模式」按钮透传 `/plan on|off`（`workbench.rs::toggle_plan_mode`）。
+3. **计划模式开关（已完成）**：规划档即引擎 plan mode——切到「规划」发 `/plan on`、离开发 `/plan off`（`session_actor.rs::Command::SetPlanMode`）；待确认计划自动进入规划，审批（计划卡「按计划执行」/打字批准/引擎 plan 审批弹窗）后自动退出并恢复原档位；`omp-recommended.json::planModeMinVersion`（19.8.3）门控，旧引擎退回提示词前缀 + always-ask。原状态条独立按钮已移除。
 4. **`liveMcpReloadMinVersion`（已完成）**：`omp-recommended.json` 加键、`omp_env::live_mcp_reload_min_version()` 暴露；`workbench.rs::drain_pending_mcp` 按当前 omp 版本判定，满足时发 `/mcp reload`，旧版退回 `--resume` 重启。
 5. **主窗动作接通（已完成）**：`app_ui_actions.rs` 接通 `sessions.active.branch/fork`（RPC `branch`/`fork`，成功后刷新 `get_state` 与统计）与 `sessions.sync.configure/remote_list/push_project/pull`（调 `session_sync`；`push_project` 按 cwd 聚合、租约跳过运行中会话；`configure` 仅持久化配置，无后台定时推送）。
 6. **`media.*` 工具分类（已完成）**：`transcript_view.rs::tool_category_of` 将 `media.*` 归 `ToolCategory::Media`。

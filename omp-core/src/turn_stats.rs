@@ -73,8 +73,9 @@ pub fn compute_turn_summaries(
                 if let Some(used) = message.output_usage {
                     *output_tokens.get_or_insert(0) += used;
                 }
+                // magpie 口径的 decode 窗口：从首个输出 token 算起，扣除 TTFT 等待。
                 let generated = match message.duration_ms {
-                    Some(ms) if ms > 0 => ms,
+                    Some(ms) if ms > 0 => (ms - message.ttft_ms.unwrap_or(0).max(0)).max(0),
                     _ if message.streaming && live && message.created_at > 0 => {
                         (now_ms - message.created_at).max(0)
                     }
@@ -309,6 +310,20 @@ mod tests {
         live.streaming = true;
         let running = compute_turn_summaries(&[user, live], 103_000, true);
         assert_eq!(running[0].output_duration_ms, 2_000);
+
+        // magpie 口径的 decode 窗口：生成耗时扣除首 token 等待（TTFT）。
+        let user = message("u3", "user", 200_000);
+        let mut timed = message("a3", "assistant", 201_000);
+        timed.completed_at = Some(205_000);
+        timed.duration_ms = Some(2_000);
+        timed.ttft_ms = Some(800);
+        timed.output_usage = Some(240);
+        let turns = compute_turn_summaries(&[user, timed], 205_000, false);
+        assert_eq!(turns[0].output_duration_ms, 1_200);
+        assert_eq!(
+            format_tokens_per_second(average_tokens_per_second(240, 1_200)),
+            "200"
+        );
     }
 
     #[test]

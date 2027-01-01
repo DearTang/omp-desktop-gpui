@@ -230,6 +230,39 @@ pub struct GitBranchInfo {
 
 // ---------------------------------------------------------------- 进程执行
 
+/// git 子进程以 NTSTATUS 异常码退出（系统内存不足 → 0xC0000142/0xC000012D）后的冷却：
+/// 冷却期内只读调用不再起新 git 进程，避免轮询反复拉起失败进程与系统弹框。
+const GIT_CRASH_COOLDOWN: Duration = Duration::from_secs(30);
+static GIT_COOLDOWN: LazyLock<RwLock<Option<(Instant, String)>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// 退出码是否 Windows NTSTATUS 异常（高位 0xC0000000）。普通 git 业务失败（1/128）不算。
+fn is_crash_code(code: Option<i32>) -> bool {
+    code.is_some_and(|code| (code as u32) >= 0xC000_0000)
+}
+
+fn cooldown_message_at(now: Instant, state: Option<&(Instant, String)>) -> Option<String> {
+    state.and_then(|(until, message)| (now < *until).then(|| message.clone()))
+}
+
+fn cooldown_active() -> Option<String> {
+    let guard = GIT_COOLDOWN.read().ok()?;
+    cooldown_message_at(Instant::now(), guard.as_ref())
+}
+
+fn enter_cooldown(message: String) -> String {
+    if let Ok(mut guard) = GIT_COOLDOWN.write() {
+        *guard = Some((Instant::now() + GIT_CRASH_COOLDOWN, message.clone()));
+    }
+    message
+}
+
+fn clear_cooldown() {
+    if let Ok(mut guard) = GIT_COOLDOWN.write() {
+        *guard = None;
+    }
+}
+
 struct GitOutput {
     code: Option<i32>,
     stdout: String,
@@ -358,8 +391,22 @@ fn read_capped<R: Read>(mut pipe: R, cap: usize, capped: Arc<AtomicBool>) -> (Ve
 }
 
 fn run_git_output(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitOutput, String> {
+    run_git_output_inner(args, cwd, timeout, false)
+}
+
+fn run_git_output_inner(
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    bypass_cooldown: bool,
+) -> Result<GitOutput, String> {
     if args.is_empty() {
         return Err("git 命令为空".to_string());
+    }
+    if !bypass_cooldown {
+        if let Some(message) = cooldown_active() {
+            return Err(message);
+        }
     }
     let mut command = git_command()?;
     let mut child = command
@@ -370,7 +417,7 @@ fn run_git_output(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitO
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("启动 git 失败：{err}"))?;
+        .map_err(|err| enter_cooldown(format!("启动 git 失败：{err}")))?;
 
     let capped = Arc::new(AtomicBool::new(false));
     // 必须先起读线程再轮询：管道写满会让子进程阻塞在 write，导致永远等不到退出
@@ -416,8 +463,17 @@ fn run_git_output(args: &[String], cwd: &Path, timeout: Duration) -> Result<GitO
         .and_then(|handle| handle.join().ok())
         .unwrap_or_else(|| (Vec::new(), false));
 
+    let code = status.code();
+    if is_crash_code(code) {
+        let raw = code.unwrap_or(0) as u32;
+        return Err(enter_cooldown(format!(
+            "git 进程异常退出（0x{raw:08X}）：系统内存不足或加载失败，{} 秒内暂停 git 操作",
+            GIT_CRASH_COOLDOWN.as_secs()
+        )));
+    }
+    clear_cooldown();
     Ok(GitOutput {
-        code: status.code(),
+        code,
         // git 的路径与提交信息在 Windows 上也走 UTF-8（-z 不做引号转义）
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: truncate_chars(
@@ -463,7 +519,10 @@ fn run_git_mutation(
     timeout: Duration,
 ) -> Result<GitCommandOutput, String> {
     log::info!("git 命令：{}（cwd={}）", args.join(" "), cwd.display());
-    match run_git_output(args, cwd, timeout) {
+    // 写操作不受只读冷却限制，执行后立刻失效 status 缓存。
+    let outcome = run_git_output_inner(args, cwd, timeout, true);
+    invalidate_status_cache();
+    match outcome {
         Ok(output) => {
             let mut ok = output.code == Some(0);
             let text = if output.truncated {
@@ -1199,8 +1258,43 @@ fn count_untracked_lines(root: &Path, paths: &[String]) -> HashMap<String, u32> 
 
 // ---------------------------------------------------------------- 状态
 
+/// status 短 TTL 缓存：文件树与变更胶囊各自 20s 轮询同一 cwd，命中时复用结果，
+/// 避免两处各起一遍 5 个 git 进程。写操作后必须失效缓存。
+const STATUS_CACHE_MAX: usize = 8;
+#[cfg(not(test))]
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const STATUS_CACHE_TTL: Duration = Duration::ZERO;
+static STATUS_CACHE: LazyLock<RwLock<HashMap<PathBuf, (Instant, Result<GitStatus, String>)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn invalidate_status_cache() {
+    if let Ok(mut cache) = STATUS_CACHE.write() {
+        cache.clear();
+    }
+}
+
 /// 查询工作区状态；不是仓库时返回 `is_repo = false` 与中文说明。
 pub fn status(cwd: &Path) -> Result<GitStatus, String> {
+    let now = Instant::now();
+    if let Ok(cache) = STATUS_CACHE.read() {
+        if let Some((at, result)) = cache.get(cwd) {
+            if now.duration_since(*at) < STATUS_CACHE_TTL {
+                return result.clone();
+            }
+        }
+    }
+    let result = status_uncached(cwd);
+    if let Ok(mut cache) = STATUS_CACHE.write() {
+        if cache.len() >= STATUS_CACHE_MAX && !cache.contains_key(cwd) {
+            cache.clear();
+        }
+        cache.insert(cwd.to_path_buf(), (Instant::now(), result.clone()));
+    }
+    result
+}
+
+fn status_uncached(cwd: &Path) -> Result<GitStatus, String> {
     if cwd.as_os_str().is_empty() {
         return Ok(GitStatus {
             error: Some("请先选择工作区".into()),
@@ -1978,6 +2072,7 @@ pub fn discard_changes(
             failed.push(format!("{path}：目标不是文件"));
         }
     }
+    invalidate_status_cache();
     if failed.is_empty() {
         log::info!("git 丢弃未跟踪文件 {} 个", paths.len());
         Ok(GitCommandOutput {
@@ -2016,7 +2111,7 @@ pub fn stage(cwd: &Path, paths: &[String]) -> Result<(), String> {
     ensure_paths(paths)?;
     let mut args = vec!["add", "--"];
     args.extend(paths.iter().map(String::as_str));
-    run_git(cwd, &args).map(|_| ())
+    run_git(cwd, &args).map(|_| invalidate_status_cache())
 }
 
 /// 旧接口：取消暂存路径。
@@ -2025,11 +2120,12 @@ pub fn unstage(cwd: &Path, paths: &[String]) -> Result<(), String> {
     let mut args = vec!["reset", "-q", "HEAD", "--"];
     args.extend(paths.iter().map(String::as_str));
     if run_git(cwd, &args).is_ok() {
+        invalidate_status_cache();
         return Ok(());
     }
     let mut args = vec!["rm", "--cached", "-r", "--"];
     args.extend(paths.iter().map(String::as_str));
-    run_git(cwd, &args).map(|_| ())
+    run_git(cwd, &args).map(|_| invalidate_status_cache())
 }
 
 /// 旧接口：丢弃工作区改动。
@@ -2037,7 +2133,7 @@ pub fn discard(cwd: &Path, paths: &[String]) -> Result<(), String> {
     ensure_paths(paths)?;
     let mut args = vec!["checkout", "--"];
     args.extend(paths.iter().map(String::as_str));
-    run_git(cwd, &args).map(|_| ())
+    run_git(cwd, &args).map(|_| invalidate_status_cache())
 }
 
 /// 旧接口：提交并返回 stdout。
@@ -2046,6 +2142,7 @@ pub fn commit(cwd: &Path, message: &str) -> Result<String, String> {
         return Err("提交说明不能为空".into());
     }
     let output = run_git(cwd, &["commit", "-m", message.trim()])?;
+    invalidate_status_cache();
     Ok(output.trim().to_string())
 }
 
@@ -2307,6 +2404,21 @@ fn parse_remote_status(text: &str) -> GitStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_code_and_cooldown_detection() {
+        // 0xC0000142 (STATUS_DLL_INIT_FAILED) / 0xC000012D (STATUS_COMMITMENT_LIMIT) 都是 NTSTATUS 异常
+        assert!(is_crash_code(Some(0xC000_0142u32 as i32)));
+        assert!(is_crash_code(Some(0xC000_012Du32 as i32)));
+        assert!(!is_crash_code(Some(1)));
+        assert!(!is_crash_code(Some(128)));
+        assert!(!is_crash_code(None));
+        let now = Instant::now();
+        let state = (now + Duration::from_secs(30), "git 进程异常退出".to_string());
+        assert!(cooldown_message_at(now, Some(&state)).is_some());
+        assert!(cooldown_message_at(now + Duration::from_secs(31), Some(&state)).is_none());
+        assert!(cooldown_message_at(now, None).is_none());
+    }
 
     #[test]
     fn porcelain_kind_and_conflict_are_derived() {

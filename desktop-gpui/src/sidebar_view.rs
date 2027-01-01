@@ -313,6 +313,7 @@ pub struct SidebarView {
     pub batch: bool,
     pub selected: HashSet<String>,
     pub usage_open: bool,
+    pub usage_hide_details: bool,
     pub usage_dim: UsageDim,
     pub usage_theme: UsageTheme,
     pub usage: Option<omp_core::usage::UsageStats>,
@@ -419,6 +420,7 @@ impl SidebarView {
                     });
                 }
                 this.usage_open = this.settings.read(cx).values.usage_visible;
+                this.usage_hide_details = this.settings.read(cx).values.usage_hide_details;
                 this.usage_theme = if this.settings.read(cx).values.usage_theme == "compact" {
                     UsageTheme::Compact
                 } else {
@@ -493,6 +495,7 @@ impl SidebarView {
             batch: false,
             selected: HashSet::new(),
             usage_open: values.usage_visible,
+            usage_hide_details: values.usage_hide_details,
             usage_dim: UsageDim::Models,
             usage_theme: if values.usage_theme == "compact" {
                 UsageTheme::Compact
@@ -1641,11 +1644,17 @@ impl SidebarView {
         if changed {
             let workbench = self.workbench.clone();
             let workbench = workbench.read(cx);
-            self.model
-                .worktree_owners
-                .hydrate(workbench.worktree_owners.entries());
-            self.model.sessions = workbench.sessions.clone();
-            self.model.refresh_filters(&workbench.dirs);
+            // 流式帧等高频更新不改会话列表：只有列表或 worktree 归属变化时才克隆并刷新过滤。
+            let sessions_changed = self.model.sessions != workbench.sessions;
+            let owners_changed =
+                self.model.worktree_owners.entries() != workbench.worktree_owners.entries();
+            if sessions_changed || owners_changed {
+                self.model
+                    .worktree_owners
+                    .hydrate(workbench.worktree_owners.entries());
+                self.model.sessions = workbench.sessions.clone();
+                self.model.refresh_filters(&workbench.dirs);
+            }
         }
         if self
             .workbench
@@ -2185,7 +2194,7 @@ impl SidebarView {
                                     ));
                                     self.refresh_worktrees(workspace, cx);
                                     self.workbench.update(cx, |workbench, cx| {
-                                        workbench.refresh_git();
+                                        workbench.refresh_git_force();
                                         cx.notify();
                                     });
                                 }
@@ -5677,30 +5686,35 @@ impl SidebarView {
                         })
                         .into_any_element(),
                 );
-                children.push(
-                    div()
-                        .max_h(px(60.0))
-                        .overflow_y_scrollbar()
-                        // 滚动条是 16px 悬浮轨道（滑块悬停/拖动时占右侧 12px），整轨留空避免遮住用量数字。
-                        .pr(px(16.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.0))
-                        .children(rows.iter().enumerate().map(
-                            |(index, (name, provider, value, percent))| {
-                                usage_row(
-                                    index,
-                                    name,
-                                    provider,
-                                    *value,
-                                    *percent,
-                                    self.usage_dim,
-                                    p,
-                                )
-                            },
-                        ))
-                        .into_any_element(),
-                );
+                if !self.usage_hide_details {
+                    children.push(
+                        div()
+                            .id("usage-details")
+                            .test_support()
+                            // 3 行 × 16px + 2 × 1px 间距：多出的第 4 行不露头。
+                            .max_h(px(50.0))
+                            .overflow_y_scrollbar()
+                            // 滚动条是 16px 悬浮轨道（滑块悬停/拖动时占右侧 12px），整轨留空避免遮住用量数字。
+                            .pr(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .children(rows.iter().enumerate().map(
+                                |(index, (name, provider, value, percent))| {
+                                    usage_row(
+                                        index,
+                                        name,
+                                        provider,
+                                        *value,
+                                        *percent,
+                                        self.usage_dim,
+                                        p,
+                                    )
+                                },
+                            ))
+                            .into_any_element(),
+                    );
+                }
                 div()
                     .flex()
                     .flex_col()
@@ -5752,28 +5766,32 @@ impl SidebarView {
                                             .child(format!("{messages} 条对话")),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .max_h(px(70.0))
-                                    .overflow_y_scrollbar()
-                                    .pr(px(16.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .children(rows.iter().enumerate().map(
-                                        |(index, (name, provider, value, percent))| {
-                                            usage_row(
-                                                index,
-                                                name,
-                                                provider,
-                                                *value,
-                                                *percent,
-                                                self.usage_dim,
-                                                p,
-                                            )
-                                        },
-                                    )),
-                            ),
+                            .when(!self.usage_hide_details, |this| {
+                                this.child(
+                                    div()
+                                        .id("usage-details")
+                                        .test_support()
+                                        .max_h(px(70.0))
+                                        .overflow_y_scrollbar()
+                                        .pr(px(16.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .children(rows.iter().enumerate().map(
+                                            |(index, (name, provider, value, percent))| {
+                                                usage_row(
+                                                    index,
+                                                    name,
+                                                    provider,
+                                                    *value,
+                                                    *percent,
+                                                    self.usage_dim,
+                                                    p,
+                                                )
+                                            },
+                                        )),
+                                )
+                            }),
                     )
                     .into_any_element()
             })
@@ -5883,6 +5901,7 @@ impl SidebarView {
                             .child(crate::perf_panel::render_panel(
                                 self.perf.as_ref(),
                                 &perf_labels,
+                                self.settings.read(cx).values.memory_threshold_gb,
                                 &p,
                             )),
                     )

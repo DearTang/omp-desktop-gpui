@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, DialogSize, Entity,
-    ScrollableElement as _,
+    Image, ImageFormat, ObjectFit, ScrollableElement as _, StyledImage as _, TestSupportExt as _,
     InteractiveElement as _, IntoElement, MyButton, MyDialog, MyIconButton, MyInput, MyMenuItem,
     MyPopover, MyTree, MyTreeNode, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window,
@@ -223,6 +223,7 @@ pub struct FileTreePanel {
     dir_marks: HashMap<String, DirMark>,
     git_checked_at: Option<Instant>,
     force_git_refresh: bool,
+    git_loading: bool,
     branches: Vec<String>,
     branch_menu_open: bool,
     context_menu: Option<ContextMenuState>,
@@ -272,6 +273,7 @@ impl FileTreePanel {
             dir_marks: HashMap::new(),
             git_checked_at: None,
             force_git_refresh: false,
+            git_loading: false,
             branches: Vec::new(),
             branch_menu_open: false,
             context_menu: None,
@@ -323,7 +325,7 @@ impl FileTreePanel {
         cx.notify();
     }
 
-    fn refresh_git(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
         let root = self.root.clone();
         if root != self.git_root {
             self.git_root = root.clone();
@@ -333,6 +335,7 @@ impl FileTreePanel {
             self.git_checked_at = None;
             self.branches.clear();
             self.force_git_refresh = false;
+            self.git_loading = false;
         }
         let Some(root) = root else {
             return;
@@ -341,31 +344,53 @@ impl FileTreePanel {
             || self
                 .git_checked_at
                 .is_none_or(|at| at.elapsed() >= Duration::from_secs(20));
-        if !stale {
+        if !stale || self.git_loading {
             return;
         }
         self.force_git_refresh = false;
         self.git_checked_at = Some(Instant::now());
-        match git_ops::status(&root) {
-            Ok(status) => {
-                let (marks, dirs) = build_git_marks(&status, &root);
-                self.git_marks = marks;
-                self.dir_marks = dirs;
-                self.branches = if status.is_repo {
-                    git_ops::branches(&root).unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                self.git_status = Some(status);
-            }
-            Err(error) => {
-                self.git_status = None;
-                self.git_marks.clear();
-                self.dir_marks.clear();
-                self.branches.clear();
-                self.error = Some(error);
-            }
-        }
+        self.git_loading = true;
+        let cwd = root.clone();
+        // render 里每 20s 刷一次：git 必须放后台线程，否则 git 启动失败弹系统错误框会冻住 UI。
+        cx.spawn(async move |weak, cx| {
+            let (root, status, branches) = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = git_ops::status(&cwd);
+                    let branches = match &status {
+                        Ok(status) if status.is_repo => {
+                            git_ops::branches(&cwd).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
+                    (cwd, status, branches)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.git_loading = false;
+                if this.git_root.as_ref() != Some(&root) {
+                    return;
+                }
+                match status {
+                    Ok(status) => {
+                        let (marks, dirs) = build_git_marks(&status, &root);
+                        this.git_marks = marks;
+                        this.dir_marks = dirs;
+                        this.branches = branches;
+                        this.git_status = Some(status);
+                    }
+                    Err(error) => {
+                        this.git_status = None;
+                        this.git_marks.clear();
+                        this.dir_marks.clear();
+                        this.branches.clear();
+                        this.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -387,11 +412,8 @@ impl FileTreePanel {
     }
 
     fn open_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.workbench.update(cx, |wb, cx| {
-            wb.preview_file = Some((path.to_string_lossy().into_owned(), None));
-            wb.open_side_panel(SidePanel::Preview);
-            cx.notify();
-        });
+        let path = path.to_string_lossy().into_owned();
+        self.workbench.update(cx, |wb, cx| wb.open_preview_file(path, cx));
     }
 
     fn open_dialog(
@@ -1228,10 +1250,144 @@ pub fn search_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
     out
 }
 
-/// 文件预览：行号 + 文本，只读。
+/// 文件预览的渲染类型：按扩展名选择展示方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    Text,
+    Markdown,
+    Html,
+    Image,
+    Video,
+    Binary,
+}
+
+fn file_extension(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.split(['?', '#']).next().unwrap_or(name);
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 按扩展名判断预览方式；二进制内容优先按二进制显示。
+pub fn preview_kind(path: &str, binary: bool) -> PreviewKind {
+    if binary {
+        return PreviewKind::Binary;
+    }
+    match file_extension(path).as_str() {
+        "md" | "markdown" | "mdx" => PreviewKind::Markdown,
+        "html" | "htm" => PreviewKind::Html,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff" => {
+            PreviewKind::Image
+        }
+        "mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v" | "ogv" | "flv" | "wmv" => {
+            PreviewKind::Video
+        }
+        _ => PreviewKind::Text,
+    }
+}
+
+/// 用系统默认程序打开（html 用浏览器、视频用播放器、图片用看图程序）。
+pub fn open_with_default_app(path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(path).spawn();
+    result
+        .map(|_| ())
+        .map_err(|error| format!("用默认程序打开失败：{error}"))
+}
+
+fn image_format(path: &str) -> Option<ImageFormat> {
+    match file_extension(path).as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "webp" => Some(ImageFormat::Webp),
+        "gif" => Some(ImageFormat::Gif),
+        "bmp" => Some(ImageFormat::Bmp),
+        "svg" => Some(ImageFormat::Svg),
+        "ico" => Some(ImageFormat::Ico),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        _ => None,
+    }
+}
+
+fn format_size(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} MB", size as f64 / 1024.0 / 1024.0)
+    } else if size >= 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
+    }
+}
+
+/// 图片直接读字节进内存渲染；超过 32 MiB 或格式不支持返回 None，改用系统程序。
+fn decode_image_file(path: &str) -> Option<std::sync::Arc<Image>> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let format = image_format(path)?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > LIMIT {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(std::sync::Arc::new(Image::from_bytes(format, bytes)))
+}
+
+/// HTML / 视频 / 二进制共用的“用系统程序打开”面板。
+fn external_file_body(
+    path: &str,
+    p: my_gpui_kit::Palette,
+    title: &str,
+    action: &str,
+    size: u64,
+) -> my_gpui_kit::AnyElement {
+    let open_path = path.to_owned();
+    let action = action.to_owned();
+    div()
+        .id("file-preview-body")
+        .test_support()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .text_xs()
+        .child(
+            div()
+                .text_color(p.text_secondary)
+                .child(format!("{title}（{}）", format_size(size))),
+        )
+        .child(
+            div()
+                .text_color(p.text_tertiary)
+                .child("可用系统默认程序直接打开"),
+        )
+        .child(
+            MyButton::new("file-preview-open-external-body")
+                .label(action)
+                .primary()
+                .small()
+                .on_click(move |_, cx| {
+                    if let Err(error) = open_with_default_app(&open_path) {
+                        my_gpui_kit::services::toast_error(cx, error);
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+/// 文件预览：Markdown 渲染 / 图片直显 / HTML 与视频走系统程序 / 文本行号只读。
 pub struct FilePreviewPanel {
     workbench: Entity<Workbench>,
     cached: Option<(String, String, bool, u64)>,
+    image: Option<(String, Option<std::sync::Arc<Image>>)>,
 }
 
 impl FilePreviewPanel {
@@ -1239,6 +1395,7 @@ impl FilePreviewPanel {
         Self {
             workbench,
             cached: None,
+            image: None,
         }
     }
 }
@@ -1257,46 +1414,173 @@ impl Render for FilePreviewPanel {
                 .child("从文件树或会话变更里选一个文件")
                 .into_any_element();
         };
-        if self.cached.as_ref().map(|(known, ..)| known) != Some(&path) {
-            let (content, binary, size) = read_preview(&path);
-            self.cached = Some((path.clone(), content, binary, size));
-        }
-        let Some((_, content, binary, size)) = self.cached.clone() else {
-            return div().into_any_element();
-        };
-        let mut body = div()
-            .id("file-preview-body")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scrollbar()
-            .px_2()
-            .py_1()
-            .text_xs()
-            .font_family("Consolas")
-            .whitespace_normal();
-        if binary {
-            body = body.child(format!("二进制文件，暂不支持预览（{} 字节）", size));
+        let ext_kind = preview_kind(&path, false);
+        let mut size = 0u64;
+        let mut content = String::new();
+        let mut kind = ext_kind;
+        if ext_kind != PreviewKind::Image {
+            if self.cached.as_ref().map(|(known, ..)| known) != Some(&path) {
+                let (content, binary, size) = read_preview(&path);
+                self.cached = Some((path.clone(), content, binary, size));
+            }
+            let Some((_, cached_content, binary, cached_size)) = self.cached.clone() else {
+                return div().into_any_element();
+            };
+            content = cached_content;
+            size = cached_size;
+            kind = preview_kind(&path, binary);
         } else {
-            for (index, text) in content.lines().enumerate() {
-                let number = index + 1;
-                let highlighted = line == Some(number);
-                body = body.child(
-                    div()
+            size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        }
+        let body: my_gpui_kit::AnyElement = match kind {
+            PreviewKind::Image => {
+                if self.image.as_ref().map(|(known, _)| known.as_str()) != Some(path.as_str()) {
+                    self.image = Some((path.clone(), decode_image_file(&path)));
+                }
+                let decoded = self.image.as_ref().and_then(|(_, image)| image.clone());
+                match decoded {
+                    Some(image) => div()
+                        .id("file-preview-image")
+                        .test_support()
                         .flex()
-                        .gap_2()
-                        .when(highlighted, |this| this.bg(p.accent_subtle))
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
                         .child(
                             div()
-                                .w(px(40.0))
-                                .flex_shrink_0()
-                                .text_color(p.text_tertiary)
-                                .child(number.to_string()),
+                                .id("file-preview-body")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .items_center()
+                                .overflow_scrollbar()
+                                .p_3()
+                                .child(
+                                    my_gpui_kit::img(image)
+                                        .object_fit(ObjectFit::Contain)
+                                        .max_w_full()
+                                        .max_h(px(720.0)),
+                                ),
                         )
-                        .child(div().min_w_0().child(text.to_string())),
-                );
+                        .into_any_element(),
+                    None => external_file_body(&path, p, "图片", "用默认看图程序打开", size),
+                }
             }
-        }
+            PreviewKind::Markdown => {
+                let base_dir = Path::new(&path).parent().map(|parent| parent.to_path_buf());
+                let md_workbench = workbench.clone();
+                let markdown = my_gpui_kit::ext::markdown::Markdown::new(
+                    SharedString::from(format!("file-preview-md-{path}")),
+                    content.clone(),
+                )
+                .images(my_gpui_kit::ext::markdown::ImagePolicy::All)
+                .selectable(true)
+                .on_link_click(move |url, _window, cx| {
+                    let url = url.trim();
+                    if url.is_empty() || url.starts_with('#') {
+                        return;
+                    }
+                    let lowered = url.to_ascii_lowercase();
+                    let web = lowered.starts_with("http://")
+                        || lowered.starts_with("https://")
+                        || lowered.starts_with("mailto:");
+                    if !web && !url.contains("://") {
+                        let raw = url.replace("%20", " ");
+                        let candidate = Path::new(&raw);
+                        let resolved = if candidate.is_absolute() {
+                            candidate.to_path_buf()
+                        } else if let Some(base) = &base_dir {
+                            base.join(candidate)
+                        } else {
+                            candidate.to_path_buf()
+                        };
+                        if resolved.is_file() {
+                            let target = resolved.to_string_lossy().into_owned();
+                            md_workbench.update(cx, |wb, cx| wb.open_preview_file(target, cx));
+                            return;
+                        }
+                    }
+                    if let Err(error) = open_with_default_app(url) {
+                        my_gpui_kit::services::toast_error(cx, error);
+                    }
+                });
+                div()
+                    .id("file-preview-markdown")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("file-preview-body")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .px_3()
+                            .py_2()
+                            .text_xs()
+                            .child(markdown),
+                    )
+                    .into_any_element()
+            }
+            PreviewKind::Html => external_file_body(&path, p, "HTML 文件", "在浏览器中打开", size),
+            PreviewKind::Video => {
+                external_file_body(&path, p, "视频文件", "用默认播放器打开", size)
+            }
+            PreviewKind::Binary => {
+                external_file_body(&path, p, "二进制文件，暂不支持预览", "用默认程序打开", size)
+            }
+            PreviewKind::Text => {
+                let mut body = div()
+                    .id("file-preview-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .font_family("Consolas")
+                    .whitespace_normal();
+                for (index, text) in content.lines().enumerate() {
+                    let number = index + 1;
+                    let highlighted = line == Some(number);
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(format!("file-preview-line-{number}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .gap_2()
+                            .when(highlighted, |this| this.bg(p.accent_subtle))
+                            .test_support()
+                            .child(
+                                div()
+                                    .w(px(40.0))
+                                    .flex_shrink_0()
+                                    .text_color(p.text_tertiary)
+                                    .child(number.to_string()),
+                            )
+                            .child(div().min_w_0().child(text.to_string())),
+                    );
+                }
+                body.into_any_element()
+            }
+        };
         div()
             .id("file-preview")
             .flex()
@@ -1396,6 +1680,20 @@ pub fn read_preview(path: &str) -> (String, bool, u64) {
 mod tests {
     use super::*;
 
+    struct PreviewHarness {
+        panel: Entity<FilePreviewPanel>,
+    }
+
+    impl Render for PreviewHarness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.panel.clone())
+        }
+    }
+
     #[test]
     fn search_skips_ignored_dirs_and_matches_case_insensitively() {
         let temp = tempfile::tempdir().unwrap();
@@ -1425,6 +1723,163 @@ mod tests {
 
         let (missing, _, _) = read_preview(&temp.path().join("nope").to_string_lossy());
         assert!(missing.contains("失败"));
+    }
+
+    #[test]
+    fn preview_kind_dispatches_by_extension() {
+        assert_eq!(preview_kind("docs/README.md", false), PreviewKind::Markdown);
+        assert_eq!(preview_kind("out/INDEX.HTML", false), PreviewKind::Html);
+        assert_eq!(preview_kind("img/a.png", false), PreviewKind::Image);
+        assert_eq!(preview_kind("img\\b.SVG", false), PreviewKind::Image);
+        assert_eq!(preview_kind("clip/demo.mp4", false), PreviewKind::Video);
+        assert_eq!(preview_kind("src/main.rs", false), PreviewKind::Text);
+        assert_eq!(preview_kind("README", false), PreviewKind::Text);
+        assert_eq!(preview_kind("img/a.png", true), PreviewKind::Binary);
+        assert!(matches!(image_format("a.PNG"), Some(ImageFormat::Png)));
+        assert!(image_format("a.rs").is_none());
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(2048), "2.0 KB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MB");
+    }
+
+    #[my_gpui_kit::test]
+    fn preview_panel_scrolls_text_and_renders_markdown_image_and_html(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use base64::Engine as _;
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{point, size, AnyWindowHandle, AppContext as _, ScrollDelta};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-file-preview-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: None,
+            install_state: crate::app::InstallState::Missing,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let panel_cell = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let panel_build = panel_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(480.0), px(360.0)), |window, cx| {
+                let wb = cx.new(|_| Workbench::new(dirs_for_window, status));
+                let panel = cx.new(|cx| FilePreviewPanel::new(wb.clone(), cx));
+                *workbench_build.borrow_mut() = Some(wb);
+                *panel_build.borrow_mut() = Some(panel.clone());
+                let harness = cx.new(|_| PreviewHarness { panel });
+                my_gpui_kit::component::Root::new(harness, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        let panel = panel_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let set_preview = |cx: &mut my_gpui_kit::TestAppContext, path: String| {
+            workbench.update(cx, |wb, cx| {
+                wb.preview_file = Some((path, None));
+                cx.notify();
+            });
+            panel.update(cx, |_, cx| cx.notify());
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+
+        // 文本：120 行超出 360px 窗口，滚轮应带动内容上移。
+        let text_file = temp.path().join("many.txt");
+        let lines: String = (1..=120).map(|index| format!("line {index}\n")).collect();
+        std::fs::write(&text_file, lines).unwrap();
+        set_preview(cx, text_file.to_string_lossy().into_owned());
+        let line5_before = cx
+            .update_window(window, |_, window, _| {
+                assert!(window.try_find("file-preview-line-5").is_some());
+                window.find("file-preview-line-5").bounds().origin.y
+            })
+            .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "file-preview-line-5",
+                ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+                cx,
+            );
+        })
+        .unwrap();
+        for _ in 0..10 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        let line5_after = cx
+            .update_window(window, |_, window, _| {
+                window.find("file-preview-line-5").bounds().origin.y
+            })
+            .unwrap();
+        assert!(
+            line5_after < line5_before,
+            "文件预览应可滚动：{line5_before:?} -> {line5_after:?}"
+        );
+
+        // Markdown：走 Markdown 渲染容器，不是行号文本。
+        let md_file = temp.path().join("note.md");
+        std::fs::write(&md_file, "# 标题\n\n正文 **加粗**\n\n- 一\n- 二\n").unwrap();
+        set_preview(cx, md_file.to_string_lossy().into_owned());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("file-preview-markdown").is_some());
+            assert!(window.try_find("file-preview-line-1").is_none());
+        })
+        .unwrap();
+
+        // 图片：1x1 PNG 直接解码显示。
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        let image_file = temp.path().join("pixel.png");
+        std::fs::write(&image_file, &png_bytes).unwrap();
+        let image_path = image_file.to_string_lossy().into_owned();
+        assert!(decode_image_file(&image_path).is_some());
+        set_preview(cx, image_path);
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("file-preview-image").is_some());
+        })
+        .unwrap();
+
+        // HTML：不进文本渲染，显示系统程序打开卡片。
+        let html_file = temp.path().join("page.html");
+        std::fs::write(&html_file, "<html><body>hi</body></html>").unwrap();
+        set_preview(cx, html_file.to_string_lossy().into_owned());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("file-preview-body").is_some());
+            assert!(window.try_find("file-preview-line-1").is_none());
+        })
+        .unwrap();
     }
 
     #[test]

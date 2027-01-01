@@ -1787,9 +1787,7 @@ impl OmpDesktopApp {
                 cx.notify();
             }),
             E::LocateFile(path) => workbench.update(cx, |wb, cx| {
-                wb.preview_file = Some((path.clone(), None));
-                wb.open_side_panel(crate::workbench::SidePanel::Preview);
-                cx.notify();
+                wb.open_preview_file(path.clone(), cx);
             }),
             E::PickProject => workbench.update(cx, |wb, cx| {
                 wb.show_welcome(None, cx);

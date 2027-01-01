@@ -642,9 +642,7 @@ pub fn changes_list(
             .on_click(move |_, _, cx| {
                 entity.update(cx, |this, cx| {
                     this.workbench.update(cx, |wb, cx| {
-                        wb.preview_file = Some((open_path.clone(), None));
-                        wb.open_side_panel(SidePanel::Preview);
-                        cx.notify();
+                        wb.open_preview_file(open_path.clone(), cx);
                     });
                 });
             })

@@ -709,6 +709,9 @@ const WELCOME_ORDER: [&str; 5] = [
 const WELCOME_WIDTH: f32 = 680.0;
 /// 输入框正文的行高（px）。Textarea 组件默认约 17.5px，行距偏挤，这里放宽到 22px。
 const COMPOSER_LINE_HEIGHT: f32 = 22.0;
+/// 输入框最多显示的行数：9 行 × 22px + 上下内边距 16px = 214px，不超过输入区 224px 上限，
+/// 超过的行由 Textarea 组件内部滚动显示。
+pub(crate) const COMPOSER_MAX_ROWS: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WelcomeActionKind {
@@ -781,9 +784,9 @@ fn is_remote_project(wb: &Workbench) -> bool {
     wb.is_remote_active()
 }
 
-const REMOTE_ATTACHMENTS_MESSAGE: &str = "附件与图片只属于本机会话，不能发送到远端服务器。";
+pub(crate) const REMOTE_ATTACHMENTS_MESSAGE: &str = "附件与图片只属于本机会话，不能发送到远端服务器。";
 
-fn toast(cx: &mut Context<Workbench>, message: impl Into<String>, kind: my_gpui_kit::services::FeedbackKind) {
+pub(crate) fn toast(cx: &mut Context<Workbench>, message: impl Into<String>, kind: my_gpui_kit::services::FeedbackKind) {
     my_gpui_kit::services::toast(
         cx,
         message.into(),
@@ -1180,7 +1183,7 @@ fn composer(
                     .min_h(px(110.0))
                     .max_h(px(224.0))
                     .overflow_hidden()
-                    .child(composer_textarea(input, 2, 8, "消息输入", wb.composer_disabled(), weak, cx)),
+                    .child(composer_textarea(input, "消息输入", wb.composer_disabled(), weak)),
             )
             .when_some(dictation_preview(weak, cx), |this, preview| {
                 this.child(preview)
@@ -1962,34 +1965,23 @@ fn completion(
 
 /// 输入区：与 Tauri 版 `.composer-textarea textarea.my-textarea` 同款（无边框、透明底、撑满卡片），
 /// 避免输入区在卡片里再套一层描边。
+///
+/// 高度由 `TextareaState::auto_grow` 按实际折行数自增（含软换行），超过最大行数后内部滚动；
+/// 不要在这里按 `\n` 数量写死高度，软换行会多出显示行并把首行裁掉。
 fn composer_textarea(
     input: &Entity<my_gpui_kit::component::input::TextareaState>,
-    min_rows: usize,
-    max_rows: usize,
     aria_label: &'static str,
     disabled: bool,
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
-    let lines = input
-        .read(cx)
-        .value()
-        .split('\n')
-        .count()
-        .max(1)
-        .clamp(min_rows, max_rows);
     // 行高：输入区正文用 14px 字，行高给 22px（1.57 倍），多行时行与行之间留得开。
-    // Textarea 组件默认 `text_sm()` + `line_height(1.25)` ≈ 17.5px，行距偏挤；
-    // 这里显式指定行高，并按行数把输入框撑高。
-    let line_height = COMPOSER_LINE_HEIGHT;
-    let height = px(22.0 + line_height * lines as f32);
+    // Textarea 组件默认 `text_sm()` + `line_height(1.25)` ≈ 17.5px，行距偏挤。
     let paste_weak = weak.clone();
     my_gpui_kit::component::input::Textarea::new(input)
         .appearance(false)
         .bordered(false)
         .disabled(disabled)
-        .line_height(px(line_height))
-        .h(height)
+        .line_height(px(COMPOSER_LINE_HEIGHT))
         .aria_label(aria_label.to_string())
         .on_paste(move |item, _window, cx| handle_composer_paste(&paste_weak, item, cx))
         .into_any_element()
@@ -2478,7 +2470,7 @@ pub fn render_session_composer(
                     .min_w_0()
                     .max_h(px(224.0))
                     .overflow_hidden()
-                    .child(composer_textarea(input, 3, 14, "消息输入", wb.composer_disabled(), weak, cx)),
+                    .child(composer_textarea(input, "消息输入", wb.composer_disabled(), weak)),
             )
             .when_some(dictation_preview(weak, cx), |this, preview| {
                 this.child(div().mt_2().child(preview))
@@ -3268,6 +3260,108 @@ mod tests {
             assert_eq!(wb.mode_label(), "规划");
             assert!(wb.compose_prompt("测试").contains("先输出完整实施计划"));
         });
+    }
+
+    #[test]
+    fn composer_grows_with_soft_wrap_and_scrolls_after_max_rows() {
+        let mut cx = TestAppContext::single();
+        let (entity, window) = open(&mut cx);
+        entity.update(&mut cx, |wb, _| {
+            wb.active_cwd = Some(std::env::temp_dir().to_string_lossy().into_owned());
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("welcome-input", cx);
+        })
+        .unwrap();
+
+        let metrics = |cx: &mut TestAppContext| -> (String, my_gpui_kit::Pixels, my_gpui_kit::Pixels, my_gpui_kit::Pixels) {
+            entity.read_with(cx, |wb, cx| {
+                let input = wb.composer.as_ref().expect("composer").read(cx);
+                (
+                    input.value().to_string(),
+                    input.text_bounds().expect("composer laid out").size.height,
+                    input.scroll_offset().y,
+                    input.line_height().unwrap_or(px(0.)),
+                )
+            })
+        };
+
+        // 无换行符，靠软换行达到 3 行以上：高度应随显示行增长，首行不被滚动裁掉。
+        // 长文本用 set_value 写入（等价于粘贴），避免逐字符模拟耗时。
+        let soft_wrap = "1".repeat(210);
+        let composer = entity.read_with(&cx, |wb, _| wb.composer.clone().unwrap());
+        cx.update_window(window, |_, window, cx| {
+            composer.update(cx, |input, cx| input.set_value(soft_wrap.clone(), window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (value, height, scroll_y, line_height) = metrics(&mut cx);
+        assert_eq!(value, soft_wrap);
+        assert!(line_height > px(0.));
+        assert_eq!(
+            scroll_y,
+            px(0.),
+            "未超过最大行数时不应滚动裁掉首行，height={height:?}, line_height={line_height:?}"
+        );
+        assert!(
+            height >= line_height * 3.0,
+            "软换行到 3 行以上时输入框应自动增高，height={height:?}, line_height={line_height:?}"
+        );
+
+        // 继续输入到超过 9 行：仍能写入，高度封顶，内部滚动跟随光标。
+        let long = format!("{soft_wrap}{}", "2".repeat(900));
+        cx.update_window(window, |_, window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_value(long.clone(), window, cx);
+                input.set_selected_range(long.len()..long.len(), cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.input("end", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (value, height, scrolled, _) = metrics(&mut cx);
+        assert_eq!(
+            value,
+            format!("{long}end"),
+            "超过最大行数后仍能继续输入"
+        );
+        assert!(
+            height <= px(224.0),
+            "输入区高度不应超过容器上限，height={height:?}"
+        );
+        assert!(
+            scrolled < px(0.),
+            "超过最大行数后应由组件内部滚动跟随光标，scroll_y={scrolled:?}"
+        );
+
+        // 滚轮向上应能回看被滚出视口的上方内容。
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "welcome-input",
+                my_gpui_kit::ScrollDelta::Pixels(my_gpui_kit::point(px(0.0), px(240.0))),
+                cx,
+            );
+        })
+        .unwrap();
+        for _ in 0..10 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        let (_, _, scrolled_up, _) = metrics(&mut cx);
+        assert!(
+            scrolled_up > scrolled,
+            "滚轮向上应能查看上方内容，before={scrolled:?}, after={scrolled_up:?}"
+        );
     }
 
     #[test]

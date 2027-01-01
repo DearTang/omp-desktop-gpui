@@ -666,9 +666,7 @@ impl SessionChangesPill {
         self.open = false;
         let full_path = join_root(root, path);
         self.workbench.update(cx, |wb, cx| {
-            wb.preview_file = Some((full_path, None));
-            wb.open_side_panel(SidePanel::Preview);
-            cx.notify();
+            wb.open_preview_file(full_path, cx);
         });
         cx.notify();
     }

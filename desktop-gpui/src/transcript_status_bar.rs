@@ -15,6 +15,7 @@ use omp_core::turn_stats::{
 };
 use omp_core::usage::SessionLedger;
 
+use crate::process_display::ProcessDisplay;
 use crate::session_actor::Command;
 use crate::session_panels;
 use crate::transcript_view::TranscriptView;
@@ -82,6 +83,11 @@ pub(crate) fn history_chip(transcript: &Transcript) -> Option<HistoryChip> {
             loaded: transcript.history_loaded.unwrap_or(0),
             total: transcript.history_total.unwrap_or(0),
         });
+    }
+    if transcript.history_window_trimmed {
+        let retained = transcript.messages.len().min(u32::MAX as usize) as u32;
+        let total = transcript.history_total.unwrap_or(transcript.history_retained.unwrap_or(retained));
+        return Some(HistoryChip::Truncated { retained, total });
     }
     match (transcript.history_retained, transcript.history_total) {
         (Some(retained), Some(total)) if retained < total => Some(HistoryChip::Truncated {
@@ -242,6 +248,7 @@ pub fn render_status_bar(
     total_output_tokens: i64,
     total_output_duration_ms: i64,
     hide_level: u8,
+    details_expanded: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -258,7 +265,6 @@ pub fn render_status_bar(
         context_open,
         capability_open,
         fast,
-        plan_mode,
         compaction,
         readouts,
         status,
@@ -297,7 +303,6 @@ pub fn render_status_bar(
             }
             (label, detail)
         });
-        let plan_mode = transcript.plan_mode_enabled;
         let compaction = transcript.compaction_boundaries;
         let history = history_chip(transcript);
         let history_busy = transcript.history_loading;
@@ -375,7 +380,6 @@ pub fn render_status_bar(
             wb.context_open,
             wb.capability_open,
             wb.active_fast_mode(),
-            plan_mode,
             compaction,
             readouts,
             status,
@@ -426,6 +430,8 @@ pub fn render_status_bar(
     };
 
     let status_color = status.color(&p);
+    let show_details_toggle = workbench.read(cx).process_display != ProcessDisplay::Never;
+    let view_toggle = view.clone();
     let mut readouts_group = div()
         .id("transcript-readouts")
         .test_support()
@@ -486,9 +492,9 @@ pub fn render_status_bar(
                     this.child(
                         MyTooltip::new(
                             "transcript-speed-avg-tip",
-                            "平均速度：输出 token ÷ 模型实际生成耗时（不含工具执行与等待；无生成耗时数据时退回累计用时）",
+                            "平均速度：输出 token ÷ 实际生成耗时（扣除首 token 等待 TTFT，不含工具执行与等待；无数据时退回累计用时）",
                         )
-                        .child(div().child(format!("均 {avg} tok/s"))),
+                        .child(div().child(format!("平均 {avg} tok/s"))),
                     )
                 })
                 .when(
@@ -499,9 +505,9 @@ pub fn render_status_bar(
                     this.child(
                         MyTooltip::new(
                             "transcript-speed-now-tip",
-                            "实时速度：引擎上报的当前吐字速度或最近 3 秒输出增量；思考/工具阶段为 0",
+                            "实时速度：引擎上报值优先；缺失时按最近 3 秒流式内容字节 × 本模型学到的 token/字节比例估算（不足 3 条回复用默认换算）；工具阶段为 0",
                         )
-                        .child(div().child(format!("现 {now} tok/s"))),
+                        .child(div().child(format!("实时 {now} tok/s"))),
                     )
                 }),
         );
@@ -539,6 +545,20 @@ pub fn render_status_bar(
         .border_color(p.border_subtle)
         .bg(p.bg_surface)
         .child(readouts_group)
+        .when(show_details_toggle, |this| {
+            this.child(
+                MyButton::new("transcript-details-toggle")
+                    .label(if details_expanded {
+                        "收起详情"
+                    } else {
+                        "展开详情"
+                    })
+                    .small()
+                    .on_click(move |_, cx| {
+                        view_toggle.update(cx, |view, cx| view.toggle_details(cx));
+                    }),
+            )
+        })
         .when(fast, |this| {
             this.child(
                 div()
@@ -549,22 +569,6 @@ pub fn render_status_bar(
                     .text_xs()
                     .text_color(p.accent)
                     .child("极速模式"),
-            )
-        })
-        .when(hide_level < 4 || plan_mode, |this| {
-            let workbench = workbench.clone();
-            this.child(
-                MyButton::new("transcript-plan-mode")
-                    .label(if plan_mode { "计划模式 开" } else { "计划模式" })
-                    .small()
-                    .tooltip(if plan_mode {
-                        "计划模式已开启（omp /plan）；点击发送 /plan off 关闭"
-                    } else {
-                        "点击发送 /plan on 开启 omp 计划模式"
-                    })
-                    .on_click(move |_, cx| {
-                        workbench.update(cx, |wb, cx| wb.toggle_plan_mode(cx));
-                    }),
             )
         })
         .when(retry_active, |this| {
@@ -624,7 +628,9 @@ pub fn render_status_bar(
                 HistoryChip::Truncated { retained, total } => this.child(
                     MyTooltip::new(
                         "transcript-history-tip",
-                        format!("已加载最近 {retained} 条，更早的 {total} 条未载入内存"),
+                        format!(
+                            "内存中保留最近 {retained} 条，历史共 {total} 条；更早内容可查看完整会话"
+                        ),
                     )
                     .child(
                         div()
@@ -883,6 +889,13 @@ mod tests {
             Some(HistoryChip::Truncated { retained: 4, total: 10 })
         ));
         transcript.history_retained = Some(10);
+        assert!(history_chip(&transcript).is_none());
+        transcript.history_window_trimmed = true;
+        assert!(matches!(
+            history_chip(&transcript),
+            Some(HistoryChip::Truncated { retained: 0, total: 10 })
+        ));
+        transcript.history_window_trimmed = false;
         assert!(history_chip(&transcript).is_none());
     }
 

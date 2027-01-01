@@ -333,8 +333,12 @@ pub fn live_sessions(cx: &App, workbench: &Entity<Workbench>) -> Vec<LiveSession
     out
 }
 
-/// 存活会话上限（`enforceLiveLimit`）：超过 `limit` 时关闭最久未活动的非运行/非保活/非当前会话。
-pub fn enforce_live_limit(workbench: &mut Workbench, limit: usize) -> Vec<String> {
+/// 存活会话上限（`enforceLiveLimit`）：整树内存超过阈值（`armed`）且会话数超过 `limit` 时，
+/// 关闭最久未活动的非运行/非保活/非当前会话。未超阈值时不按数量回收。
+pub fn enforce_live_limit(workbench: &mut Workbench, limit: usize, armed: bool) -> Vec<String> {
+    if !armed {
+        return Vec::new();
+    }
     // active_id 与 alive 键可能一边是临时 id 一边是真实 id：统一解析后再比较，当前会话永不被驱逐。
     let active = workbench
         .active_id

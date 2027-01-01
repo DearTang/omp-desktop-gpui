@@ -93,6 +93,8 @@ pub struct RowPatch {
     pub start: usize,
     pub removed: usize,
     pub inserted: usize,
+    /// 从 `start` 起连续 N 行身份不变、仅内容变化，重测而不是 splice。
+    pub remeasure_count: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -101,6 +103,8 @@ pub struct StoreSync {
     pub reset: bool,
     pub patch: Option<RowPatch>,
     pub changed: bool,
+    /// 行首消息 ID 是否变化（历史窗口头部裁剪），供视图保留稳定行锚点。
+    pub head_trimmed: bool,
 }
 
 const INTERNAL_CUSTOM_TYPES: &[&str] = &[
@@ -284,8 +288,10 @@ pub struct TranscriptStore {
     /// 按会话保存的折叠表；超过 MAX_COLLAPSE_SESSIONS 个会话时按首次写入顺序淘汰。
     collapses: HashMap<String, HashMap<String, MessageCollapse>>,
     collapse_order: VecDeque<String>,
-    /// 会话级「展开全部 / 折叠全部」覆盖；未手动切换的块按它决定默认态。
+    /// 详情块「收起/展开」覆盖；未手动切换的思考/工具块按它决定默认态。
     forced_expanded: HashMap<String, bool>,
+    /// 全局详情切换后强制展开轮次外壳（用户仍可单独折叠某一轮）。
+    forced_fold_expanded: HashMap<String, bool>,
 }
 
 impl Default for TranscriptStore {
@@ -305,6 +311,7 @@ impl TranscriptStore {
             collapses: HashMap::new(),
             collapse_order: VecDeque::new(),
             forced_expanded: HashMap::new(),
+            forced_fold_expanded: HashMap::new(),
         }
     }
 
@@ -389,13 +396,19 @@ impl TranscriptStore {
                     reset: true,
                     patch: None,
                     changed: true,
+                    head_trimmed: false,
                 };
             }
+            // 头尾同时变化（裁剪旧轮次又追加新轮次）时 diff 会退化为整段替换，
+            // 仍必须以首行 key 是否变化判断头部裁剪，供视图恢复阅读锚点。
+            let head_trimmed = old_rows.first().map(|row| row.key.as_str())
+                != self.rows.first().map(|row| row.key.as_str());
             let patch = diff_rows(&old_rows, &self.rows);
             return StoreSync {
                 reset: false,
                 patch,
-                changed: patch.is_some(),
+                changed: true,
+                head_trimmed,
             };
         }
         // 仅正文变化：行模型保持不变，只让承载最后一条消息的行重新测量。
@@ -414,10 +427,12 @@ impl TranscriptStore {
             reset: false,
             patch: Some(RowPatch {
                 start: row_index,
-                removed: 1,
-                inserted: 1,
+                removed: 0,
+                inserted: 0,
+                remeasure_count: 1,
             }),
             changed: true,
+            head_trimmed: false,
         }
     }
 
@@ -429,6 +444,13 @@ impl TranscriptStore {
     pub fn is_expanded_with_default(&self, session: &str, key: &str, default: bool) -> bool {
         if let Some(state) = self.collapse_state(session, key) {
             return state.expanded;
+        }
+        if key.starts_with("fold:") {
+            return self.forced_fold_expanded.get(session).copied().unwrap_or(default);
+        }
+        // 助手正文折叠属于内容阅读态，不跟随「收起详情」开关。
+        if key.starts_with("md:") {
+            return default;
         }
         self.forced_expanded.get(session).copied().unwrap_or(default)
     }
@@ -446,6 +468,39 @@ impl TranscriptStore {
             }
         }
         changed
+    }
+
+    /// 设置轮次外壳强制展开；None 恢复 ProcessDisplay 自动规则。
+    pub fn set_force_fold_expanded(&mut self, session: &str, value: Option<bool>) -> bool {
+        let changed = self.forced_fold_expanded.get(session).copied() != value;
+        match value {
+            Some(value) => {
+                self.forced_fold_expanded.insert(session.to_owned(), value);
+            }
+            None => {
+                self.forced_fold_expanded.remove(session);
+            }
+        }
+        changed
+    }
+
+    /// 当前会话详情块是否展开（默认按展开兜底，实际由 View 写入设置默认值）。
+    pub fn details_expanded(&self) -> bool {
+        self.forced_expanded.get(&self.session).copied().unwrap_or(true)
+    }
+
+    /// 全局详情切换前清掉思考/工具块的手动例外，保留正文折叠状态。
+    pub fn clear_detail_collapses(&mut self, session: &str) {
+        let Some(entries) = self.collapses.get_mut(session) else {
+            return;
+        };
+        for entry in entries.values_mut() {
+            entry.thinking_open = None;
+            entry.tools.clear();
+        }
+        entries.retain(|_, entry| {
+            entry.thinking_open.is_some() || entry.markdown.is_some() || !entry.tools.is_empty()
+        });
     }
 
     /// 用户是否手动切换过该块（自动折叠遇到用户切换后不再改动）。
@@ -494,10 +549,20 @@ impl TranscriptStore {
     }
 
     /// 会话被关闭 / 清理时丢弃其折叠表。
+    /// 消息窗口裁剪后移除已不在转录中的折叠状态，避免状态表反向增长。
+    pub fn prune_collapses(&mut self, session: &str, messages: &[TranscriptMessage]) {
+        let Some(entries) = self.collapses.get_mut(session) else {
+            return;
+        };
+        let retained: HashSet<&str> = messages.iter().map(|message| message.id.as_str()).collect();
+        entries.retain(|id, _| retained.contains(id.as_str()));
+    }
+
     pub fn discard_session(&mut self, session: &str) {
         self.collapses.remove(session);
         self.collapse_order.retain(|item| item != session);
         self.forced_expanded.remove(session);
+        self.forced_fold_expanded.remove(session);
     }
 
     fn collapse_state(&self, session: &str, key: &str) -> Option<CollapseState> {
@@ -558,10 +623,19 @@ fn diff_rows(old: &[TranscriptRow], new: &[TranscriptRow]) -> Option<RowPatch> {
     while suffix < min - prefix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
         suffix += 1;
     }
+    let removed = old.len() - prefix - suffix;
+    let inserted = new.len() - prefix - suffix;
+    let same_replaced_rows = removed > 0
+        && removed == inserted
+        && old[prefix..prefix + removed]
+            .iter()
+            .zip(&new[prefix..prefix + inserted])
+            .all(|(old, new)| old.key == new.key);
     Some(RowPatch {
         start: prefix,
-        removed: old.len() - prefix - suffix,
-        inserted: new.len() - prefix - suffix,
+        removed: if same_replaced_rows { 0 } else { removed },
+        inserted: if same_replaced_rows { 0 } else { inserted },
+        remeasure_count: if same_replaced_rows { removed } else { 0 },
     })
 }
 
@@ -575,7 +649,13 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
 
     let mut extras: HashMap<usize, Vec<RowKind>> = HashMap::new();
     let summaries = compute_turn_summaries(messages, now, live);
-    let mut totals = Totals::default();
+    let mut totals = Totals {
+        duration_ms: transcript.archived_stats.duration_ms,
+        tokens: transcript.archived_stats.tokens,
+        output_tokens: transcript.archived_stats.output_tokens,
+        output_duration_ms: transcript.archived_stats.output_duration_ms,
+        ..Totals::default()
+    };
     for summary in &summaries {
         totals.duration_ms += summary.duration_ms;
         totals.tokens += summary.tokens.unwrap_or(0);
@@ -617,7 +697,7 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
                 let first = &messages[indices[0]];
                 let live = indices.iter().any(|index| messages[*index].streaming);
                 rows.push(TranscriptRow {
-                    key: format!("tools:{start}:{}", first.id),
+                    key: format!("tools:{}", first.id),
                     kind: RowKind::ToolGroup { indices, live },
                     fold: None,
                 });
@@ -625,7 +705,7 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             for at in start..index {
                 if let Some(items) = extras.remove(&at) {
                     for kind in items {
-                        rows.push(extra_row(kind));
+                        rows.push(extra_row(kind, messages));
                     }
                 }
             }
@@ -644,7 +724,7 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             let message = &messages[message_index];
             if !is_internal_wrapped_message(message) {
                 rows.push(TranscriptRow {
-                    key: format!("msg:{message_index}:{}", message.id),
+                    key: format!("msg:{}", message.id),
                     kind: RowKind::Assistant {
                         message: message_index,
                         tools: if prose_only { Vec::new() } else { tools },
@@ -657,7 +737,7 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
             for at in message_index..index {
                 if let Some(items) = extras.remove(&at) {
                     for kind in items {
-                        rows.push(extra_row(kind));
+                        rows.push(extra_row(kind, messages));
                     }
                 }
             }
@@ -666,14 +746,14 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
         let message = &messages[index];
         if !is_internal_wrapped_message(message) {
             rows.push(TranscriptRow {
-                key: format!("msg:{index}:{}", message.id),
+                key: format!("msg:{}", message.id),
                 kind: RowKind::Message { index },
                 fold: None,
             });
         }
         if let Some(items) = extras.remove(&index) {
             for kind in items {
-                rows.push(extra_row(kind));
+                rows.push(extra_row(kind, messages));
             }
         }
         index += 1;
@@ -842,15 +922,17 @@ fn is_step_message(message: &TranscriptMessage) -> bool {
             && message.images.is_empty())
 }
 
-fn extra_row(kind: RowKind) -> TranscriptRow {
+fn extra_row(kind: RowKind, messages: &[TranscriptMessage]) -> TranscriptRow {
     let key = match &kind {
         RowKind::TurnSummary { summary } => format!("turn:{}", summary.anchor_id),
         RowKind::PlanCard { card } => format!("plan:{}:{}", card.anchor_id, card.plan_id),
-        RowKind::Message { index } => format!("msg:{index}"),
-        RowKind::Assistant { message, .. } => format!("msg:{message}"),
-        RowKind::ToolGroup { indices, .. } => {
-            format!("tools:{}", indices.first().copied().unwrap_or(0))
-        }
+        RowKind::Message { index } | RowKind::Assistant { message: index, .. } => messages
+            .get(*index)
+            .map_or_else(|| format!("msg:{index}"), |message| format!("msg:{}", message.id)),
+        RowKind::ToolGroup { indices, .. } => indices
+            .first()
+            .and_then(|index| messages.get(*index))
+            .map_or_else(|| "tools:unknown".into(), |message| format!("tools:{}", message.id)),
         RowKind::Waiting => "waiting".into(),
         RowKind::TurnFold { fold } => fold.key.clone(),
         RowKind::RunningStatus { .. } => "running-status".into(),
@@ -1107,15 +1189,15 @@ mod tests {
         let mut store = TranscriptStore::new();
         store.sync("s1", &transcript);
         let keys: Vec<_> = store.rows().iter().map(|row| row.key.clone()).collect();
-        assert_eq!(keys[0], "msg:0:u1");
-        assert_eq!(keys[1], "tools:1:t1");
-        assert_eq!(keys[2], "msg:2:a1");
+        assert_eq!(keys[0], "msg:u1");
+        assert_eq!(keys[1], "tools:t1");
+        assert_eq!(keys[2], "msg:a1");
         assert_eq!(keys[3], "fold:u1");
         assert!(matches!(store.rows()[1].kind, RowKind::ToolGroup { .. }));
     }
 
     #[test]
-    fn content_update_patches_only_last_message_row() {
+    fn content_update_remeasures_only_last_message_row() {
         let mut transcript = Transcript::default();
         transcript.messages = vec![message("u1", "user", "hi")];
         let mut store = TranscriptStore::new();
@@ -1131,8 +1213,141 @@ mod tests {
         transcript.revision += 1;
         let sync = store.sync("s1", &transcript);
         let patch = sync.patch.unwrap();
-        assert_eq!(patch, RowPatch { start: rows, removed: 1, inserted: 1 });
+        assert_eq!(
+            patch,
+            RowPatch {
+                start: rows,
+                removed: 0,
+                inserted: 0,
+                remeasure_count: 1,
+            }
+        );
         assert!(!sync.reset);
+    }
+
+    #[test]
+    fn tool_group_growth_remeasures_instead_of_resetting_anchor() {
+        let mut transcript = Transcript::default();
+        let user = message("u1", "user", "问");
+        let mut tool = message("t1", "tool", "");
+        tool.tool_name = Some("read".into());
+        tool.tool_status = Some("running".into());
+        transcript.messages = vec![user, tool];
+        transcript.busy = true;
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let mut next_tool = message("t2", "tool", "");
+        next_tool.tool_name = Some("read".into());
+        next_tool.tool_status = Some("running".into());
+        transcript.messages.push(next_tool);
+        transcript.revision += 1;
+        let patch = store.sync("s1", &transcript).patch.unwrap();
+        assert_eq!(
+            patch,
+            RowPatch {
+                start: 1,
+                removed: 0,
+                inserted: 0,
+                remeasure_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn head_trim_keeps_stable_keys_and_archived_totals() {
+        let base = 1_700_000_000_000i64;
+        let mut transcript = Transcript::default();
+        transcript.retain_history_all = true;
+        let mut raw = Vec::new();
+        for turn in 0..201 {
+            raw.push(serde_json::json!({
+                "role":"user","id":format!("u{turn}"),"content":format!("问题 {turn}"),
+                "timestamp":base + turn * 1000
+            }));
+            raw.push(serde_json::json!({
+                "role":"assistant","id":format!("a{turn}"),"content":format!("回答 {turn}"),
+                "timestamp":base + turn * 1000 + 100,"usage":{"total":10}
+            }));
+        }
+        transcript.restore_messages(&raw);
+        transcript.retain_history_all = false;
+        assert_eq!(transcript.messages.len(), 402);
+        assert_eq!(transcript.trim_history_window(), 2, "只按完整轮次裁掉最旧一轮");
+
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        let tokens = store.total_tokens();
+        let duration = store.total_duration_ms(0);
+        assert!(tokens > 0, "助手 usage 应计入会话累计");
+        let keys = store.rows().iter().map(|row| row.key.clone()).collect::<Vec<_>>();
+        assert!(keys.iter().all(|key| !key.contains(":0:")));
+        assert!(keys.contains(&"msg:u2".into()));
+
+        for turn in 201..211 {
+            transcript
+                .messages
+                .push(omp_core::session_transcript::TranscriptMessage {
+                    id: format!("u{turn}"),
+                    role: "user".into(),
+                    text: "新问题".into(),
+                    created_at: base + turn * 1000,
+                    ..Default::default()
+                });
+            transcript
+                .messages
+                .push(omp_core::session_transcript::TranscriptMessage {
+                    id: format!("a{turn}"),
+                    role: "assistant".into(),
+                    text: "新回答".into(),
+                    created_at: base + turn * 1000 + 100,
+                    completed_at: Some(base + turn * 1000 + 200),
+                    usage: Some(10),
+                    ..Default::default()
+                });
+        }
+        transcript.revision += 1;
+        transcript.structure_epoch += 1;
+        store.sync("s1", &transcript);
+        let tokens_before_trim = store.total_tokens();
+        let duration_before_trim = store.total_duration_ms(0);
+        assert_eq!(tokens_before_trim, tokens + 100, "新增 10 轮应计入累计");
+        assert!(transcript.trim_history_window() > 0, "追加后应再次按整轮裁剪");
+        transcript.revision += 1;
+        transcript.structure_epoch += 1;
+        store.sync("s1", &transcript);
+        assert!(!store.rows().iter().any(|row| row.key == "msg:u2"));
+        assert!(store.rows().iter().any(|row| row.key == "msg:u22"));
+        // 被裁轮次的耗时与 token 计入 archived_stats，会话累计不缩水。
+        assert_eq!(store.total_tokens(), tokens_before_trim, "裁剪前后 token 累计不应变化");
+        assert_eq!(store.total_duration_ms(0), duration_before_trim, "裁剪前后耗时累计不应变化");
+        assert!(duration_before_trim > duration, "新增轮次应计入耗时累计");
+    }
+
+    #[test]
+    fn details_force_skips_turn_folds_and_markdown_and_clears_manual_details() {
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &Transcript::default());
+        assert!(store.set_force_expanded("s1", Some(false)));
+        assert!(!store.is_expanded_with_default("s1", "think:t1", true));
+        assert!(!store.is_expanded_with_default("s1", "group:g1", true));
+        assert!(!store.is_expanded_with_default("s1", "tool:t1", true));
+        // 助手正文折叠不属于详情开关作用域。
+        assert!(store.is_expanded_with_default("s1", "md:m1", true));
+        // 未手动触发全局切换时，轮次外壳仍走 ProcessDisplay 默认。
+        assert!(store.is_expanded_with_default("s1", "fold:q1", true));
+
+        assert!(store.set_force_fold_expanded("s1", Some(true)));
+        assert!(store.is_expanded_with_default("s1", "fold:q1", false));
+        store.set_collapse("s1", "fold:q1", false);
+        assert!(!store.is_expanded_with_default("s1", "fold:q1", true));
+        store.set_collapse("s1", "md:m1", true);
+        store.set_collapse("s1", "think:t1", true);
+
+        store.clear_detail_collapses("s1");
+        assert!(!store.is_expanded_with_default("s1", "think:t1", true));
+        assert!(store.is_expanded_with_default("s1", "fold:q1", true));
+        // 正文折叠的手动状态保留。
+        assert!(store.is_expanded_with_default("s1", "md:m1", false));
     }
 
     #[test]

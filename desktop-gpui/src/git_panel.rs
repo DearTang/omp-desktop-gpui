@@ -10,8 +10,8 @@ use my_gpui_kit::{InputEvent, InputState, TextareaState};
 use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
 };
 use my_gpui_kit::{MyButton, MyCheckbox, MyDialog, MyInput, MyTextArea};
 use omp_core::git_ops::{self, GitBranchInfo, GitChange, GitCommandOutput, GitCommit, GitCommitFile, GitDiffResult, GitLogEntry, GitStatus};
@@ -524,9 +524,21 @@ impl Render for GitPanel {
         if let Some(path) = preselect { let cwd = self.cwd(cx); if let Some(relative) = git_ops::to_workspace_relative(&cwd, &cwd, &path) { if let Some((section, path)) = self.status.changes.iter().find(|c| c.path == relative).map(|c| (c.section.clone(), c.path.clone())) { self.tab = GitTab::Changes; self.toggle_diff(&section, &path, cx); } else { self.error = Some(format!("当前没有未提交的改动：{relative}")); } } }
         let usable = self.remote.is_none() && self.status.is_repo && self.status.git_available;
         let mut root = div().id("side-panel-git-body").flex().flex_col().w_full().min_h_0().flex_1();
-        let mut toolbar = div().flex().items_center().gap_1().px_2().py_1().border_b_1().border_color(p.border_subtle).flex_wrap();
-        for (tab, label) in [(GitTab::Changes, "变更"), (GitTab::Branches, "分支"), (GitTab::History, "历史")] { let w = weak.clone(); toolbar = toolbar.child(MyButton::new(format!("git-tab-{label}")).label(label).on_click(move |_, cx| { if let Some(e) = w.upgrade() { e.update(cx, |this, cx| this.set_tab(tab, cx)); } })); }
-        toolbar = toolbar.child(div().flex_1()).child(div().max_w(px(150.0)).truncate().text_xs().text_color(p.text_secondary).child(if self.status.branch.is_empty() { " detached ".into() } else { format!(" {}", self.status.branch) }));
+        let mut toolbar = div().flex().items_center().gap_1().px_2().flex_wrap();
+        let w = weak.clone();
+        let tabs = my_gpui_kit::MyTabs::new("git-tabs", ["变更", "分支", "历史"])
+            .variant(my_gpui_kit::TabsVariant::Fused)
+            .selected(match self.tab { GitTab::Changes => 0, GitTab::Branches => 1, GitTab::History => 2 })
+            .overflow_menu(false)
+            .on_change(move |index, _, cx| {
+                if let Some(e) = w.upgrade() {
+                    e.update(cx, |this, cx| {
+                        let tab = match index { 1 => GitTab::Branches, 2 => GitTab::History, _ => GitTab::Changes };
+                        this.set_tab(tab, cx);
+                    });
+                }
+            });
+        toolbar = toolbar.child(tabs).child(div().flex_1()).child(div().max_w(px(150.0)).truncate().text_xs().text_color(p.text_secondary).child(if self.status.branch.is_empty() { " detached ".into() } else { format!(" {}", self.status.branch) }));
         if self.status.ahead > 0 { toolbar = toolbar.child(div().text_xs().text_color(p.accent).child(format!("↑{}", self.status.ahead))); } if self.status.behind > 0 { toolbar = toolbar.child(div().text_xs().text_color(p.danger_text).child(format!("↓{}", self.status.behind))); }
         for (label, action, enabled) in [("抓取", GitAction::Fetch, usable), ("拉取", GitAction::Pull, usable), ("推送", GitAction::Push(false), usable && !self.status.detached)] { let w = weak.clone(); let disabled = !enabled || self.busy; toolbar = toolbar.child(MyButton::new(format!("git-remote-{label}")).label(label).disabled(disabled).on_click(move |_, cx| { if let Some(e) = w.upgrade() { e.update(cx, |this, cx| this.start_action(action.clone(), cx)); } })); }
         let w = weak.clone(); toolbar = toolbar.child(MyButton::new("git-refresh").label("刷新").on_click(move |_, cx| { if let Some(e) = w.upgrade() { e.update(cx, |this, cx| { this.generation += 1; this.refresh(cx); }); } }));
@@ -676,6 +688,85 @@ impl Render for GitPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use my_gpui_kit::test::TestWindowExt as _;
+
+    fn test_status() -> crate::StatusSnapshot {
+        crate::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: None,
+            install_state: crate::InstallState::Missing,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: std::path::PathBuf::from("data"),
+            log_dir: std::path::PathBuf::from("logs"),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        }
+    }
+
+    struct GitPanelHost {
+        workbench: Entity<Workbench>,
+        panel: Option<Entity<GitPanel>>,
+    }
+
+    impl Render for GitPanelHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let panel = window.use_keyed_state("git-panel-host", cx, |window, cx| {
+                GitPanel::new(self.workbench.clone(), window, cx)
+            });
+            self.panel = Some(panel.clone());
+            div().w_full().h_full().child(panel)
+        }
+    }
+
+    #[my_gpui_kit::test]
+    fn tab_bar_switches_and_marks_selected(cx: &mut my_gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "git-panel-tabs",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        cx.update(|app| my_gpui_kit::init(app));
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<GitPanelHost>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let build = slot.clone();
+        let window: my_gpui_kit::AnyWindowHandle = cx
+            .open_window(
+                my_gpui_kit::size(my_gpui_kit::px(900.0), my_gpui_kit::px(600.0)),
+                move |window, cx| {
+                    let workbench = cx.new(|_| Workbench::new(dirs, test_status()));
+                    let host = cx.new(|_| GitPanelHost { workbench, panel: None });
+                    *build.borrow_mut() = Some(host.clone());
+                    my_gpui_kit::component::Root::new(host, window, cx)
+                },
+            )
+            .into();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let host = slot.borrow().clone().unwrap();
+        let panel = cx.read(|app| host.read(app).panel.clone()).unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("git-tabs-tab-1", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.read(|app| panel.read(app).tab), GitTab::Branches);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("git-tabs-tab-2", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.read(|app| panel.read(app).tab), GitTab::History);
+    }
 
     #[test]
     fn lane_layout_merges_and_keeps_paged_out_parents_out() {

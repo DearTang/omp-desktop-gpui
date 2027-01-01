@@ -754,12 +754,13 @@
       "groupLabel": "上限",
       "labelKey": "omp.maxLiveSessionsMemoryLabel",
       "label": {
-        "zh": "内存阈值",
-        "en": "Memory threshold"
+        "zh": "内存阈值（GB）",
+        "en": "Memory threshold (GB)"
       },
       "keywords": [
         "内存阈值",
-        "memory threshold"
+        "memory threshold",
+        "GB"
       ],
       "storage": "localStorage",
       "kind": "field",
@@ -1482,6 +1483,32 @@
       ]
     },
     {
+      "id": "appearance.layout.usageHideDetails",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "usage",
+      "groupLabel": "用量",
+      "labelKey": "omp.todayUsageHideDetails",
+      "label": {
+        "zh": "隐藏具体用量列表",
+        "en": "Hide usage details"
+      },
+      "keywords": [
+        "隐藏用量列表",
+        "用量明细",
+        "hide usage details"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Toggle",
+      "origins": [
+        {
+          "file": "src/views/settings/index.vue",
+          "line": 1682
+        }
+      ]
+    },
+    {
       "id": "appearance.layout.usageTheme",
       "domain": "appearance",
       "page": "appearance.layout",
@@ -1521,6 +1548,27 @@
         "执行过程展示",
         "过程折叠",
         "process display"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Select"
+    },
+    {
+      "id": "appearance.layout.detailsDefault",
+      "domain": "appearance",
+      "page": "appearance.layout",
+      "group": "transcript",
+      "groupLabel": "会话过程",
+      "label": {
+        "zh": "详情默认状态",
+        "en": "Default detail state"
+      },
+      "keywords": [
+        "详情",
+        "收起详情",
+        "展开详情",
+        "details",
+        "collapse details"
       ],
       "storage": "localStorage",
       "kind": "field",
@@ -1705,6 +1753,48 @@
           "line": 1795
         }
       ]
+    },
+    {
+      "id": "appearance.floating.warnThreshold",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "floatBall",
+      "groupLabel": "悬浮球",
+      "labelKey": "omp.quotaWarnThresholdLabel",
+      "label": {
+        "zh": "告警阈值",
+        "en": "Warning threshold"
+      },
+      "keywords": [
+        "告警阈值",
+        "warning threshold",
+        "配额阈值",
+        "悬浮球"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider"
+    },
+    {
+      "id": "appearance.floating.dangerThreshold",
+      "domain": "appearance",
+      "page": "appearance.floating",
+      "group": "floatBall",
+      "groupLabel": "悬浮球",
+      "labelKey": "omp.quotaDangerThresholdLabel",
+      "label": {
+        "zh": "严重阈值",
+        "en": "Severe threshold"
+      },
+      "keywords": [
+        "严重阈值",
+        "severe threshold",
+        "配额阈值",
+        "悬浮球"
+      ],
+      "storage": "localStorage",
+      "kind": "field",
+      "control": "Slider"
     },
     {
       "id": "model.providers.id",

@@ -86,6 +86,15 @@ const MODEL_INPUT_TYPES: [(&str, &str); 4] = [
     ("video", "视频"),
 ];
 
+/// 供应商级接口协议：固定下拉，不再自由输入。
+const PROVIDER_APIS: [(&str, &str); 5] = [
+    ("openai-completions", "OpenAI Chat Completions"),
+    ("openai-responses", "OpenAI Responses"),
+    ("anthropic-messages", "Anthropic Messages"),
+    ("google-generative-ai", "Google Generative AI"),
+    ("ollama-chat", "Ollama Chat"),
+];
+
 const QUOTA_PRESETS: [(&str, &str, &str); 6] = [
     (
         "generic-http",
@@ -266,6 +275,36 @@ impl PullDraft {
             .collect()
     }
 
+    fn set_selected(&mut self, id: &str, selected: bool) {
+        let exists = self.is_selected(id);
+        if selected && !exists {
+            self.selected.push(id.to_string());
+        } else if !selected && exists {
+            self.selected.retain(|item| item != id);
+        }
+    }
+
+    /// 勾选当前筛选结果里的全部模型。
+    fn select_visible(&mut self) {
+        for id in self.visible() {
+            self.set_selected(&id, true);
+        }
+    }
+
+    /// 取消当前筛选结果里的全部模型（不影响筛选外的已选项）。
+    fn clear_visible(&mut self) {
+        for id in self.visible() {
+            self.set_selected(&id, false);
+        }
+    }
+
+    /// 翻转当前筛选结果里每个模型的选中状态。
+    fn invert_visible(&mut self) {
+        for id in self.visible() {
+            self.toggle(&id);
+        }
+    }
+
     fn hint(&self, id: &str) -> String {
         if self.image_ids.contains(id) {
             return "生图模型 · 按生图协议导入".to_string();
@@ -322,6 +361,8 @@ pub struct ModelsPanel {
     selected: Option<String>,
     draft: Option<ProviderEntry>,
     is_new: bool,
+    api: String,
+    show_api_key: bool,
     form: FormState,
     provider_query: String,
     model_query: String,
@@ -366,6 +407,8 @@ impl ModelsPanel {
             selected: None,
             draft: None,
             is_new: false,
+            api: String::new(),
+            show_api_key: false,
             form: FormState::default(),
             provider_query: String::new(),
             model_query: String::new(),
@@ -462,6 +505,12 @@ impl ModelsPanel {
                 .cloned()
         });
         self.is_new = false;
+        self.api = self
+            .draft
+            .as_ref()
+            .map(|provider| provider.api.clone())
+            .unwrap_or_default();
+        self.show_api_key = false;
         self.sync_capture_form();
         self.sync_quota_draft();
         if let Some(error) = quota_load_error {
@@ -522,6 +571,12 @@ impl ModelsPanel {
             .find(|provider| provider.id == id)
             .cloned();
         self.is_new = false;
+        self.api = self
+            .draft
+            .as_ref()
+            .map(|provider| provider.api.clone())
+            .unwrap_or_default();
+        self.show_api_key = false;
         self.tab = ModelTab::Connection;
         self.editing_model = None;
         self.model_draft = None;
@@ -544,6 +599,8 @@ impl ModelsPanel {
         self.selected = None;
         self.draft = Some(default_provider());
         self.is_new = true;
+        self.api = "openai-completions".into();
+        self.show_api_key = false;
         self.tab = ModelTab::Connection;
         self.editing_model = None;
         self.model_draft = None;
@@ -631,19 +688,11 @@ impl ModelsPanel {
         let Some(draft) = &self.draft else {
             return;
         };
-        let channel = draft
-            .extra
-            .get("channel")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
         let values = [
             ("provider-id", draft.id.clone()),
             ("provider-alias", draft.alias.clone()),
-            ("provider-api", draft.api.clone()),
             ("provider-base-url", draft.base_url.clone()),
             ("provider-api-key", draft.api_key.clone()),
-            ("provider-channel", channel),
         ];
         for (id, value) in values {
             self.form.input(window, cx, id, &value, "");
@@ -667,11 +716,11 @@ impl ModelsPanel {
         }
         draft.id = id;
         draft.alias = self.form.input_value(cx, "provider-alias").trim().to_string();
-        draft.api = self.form.input_value(cx, "provider-api").trim().to_string();
+        draft.api = self.api.trim().to_string();
         draft.base_url = self.form.input_value(cx, "provider-base-url").trim().to_string();
         draft.api_key = self.form.input_value(cx, "provider-api-key").trim().to_string();
         if draft.api.is_empty() {
-            self.error = Some("接口协议不能为空".into());
+            self.error = Some("请选择接口协议".into());
             cx.notify();
             return;
         }
@@ -679,12 +728,6 @@ impl ModelsPanel {
             self.error = Some("Base URL 不能为空".into());
             cx.notify();
             return;
-        }
-        let channel = self.form.input_value(cx, "provider-channel").trim().to_string();
-        if channel.is_empty() {
-            draft.extra.remove("channel");
-        } else {
-            draft.extra.insert("channel".into(), Value::String(channel));
         }
         let saved = crate::control::execute_data(
             &self.dirs,
@@ -699,6 +742,8 @@ impl ModelsPanel {
                 self.error = None;
                 self.selected = Some(saved_id.clone());
                 self.is_new = false;
+                self.api = draft.api.clone();
+                self.show_api_key = false;
                 if let Ok(providers) = model_catalog::load_providers(&self.dirs) {
                     self.providers = providers;
                     self.draft = self
@@ -751,6 +796,12 @@ impl ModelsPanel {
                         .find(|provider| &provider.id == id)
                         .cloned()
                 });
+                self.api = self
+                    .draft
+                    .as_ref()
+                    .map(|provider| provider.api.clone())
+                    .unwrap_or_default();
+                self.show_api_key = false;
                 self.tab = ModelTab::Connection;
                 self.sync_quota_draft();
                 cx.notify();
@@ -847,7 +898,11 @@ impl ModelsPanel {
             return;
         }
         let key = self.current_provider_field(cx, "provider-api-key", provider.api_key.clone());
-        let api = self.current_provider_field(cx, "provider-api", provider.api.clone());
+        let api = if self.api.trim().is_empty() {
+            provider.api.clone()
+        } else {
+            self.api.trim().to_string()
+        };
         let existing: BTreeSet<String> = provider.models.iter().map(|model| model.id.clone()).collect();
         let dirs = self.dirs.clone();
         self.pull_epoch = self.pull_epoch.wrapping_add(1);
@@ -1576,6 +1631,7 @@ impl ModelsPanel {
                 .into_any_element();
         }
         self.sync_form(window, cx);
+        let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let on_input = {
             let weak = weak.clone();
@@ -1591,8 +1647,6 @@ impl ModelsPanel {
         for (id, label, disabled) in [
             ("provider-id", "供应商 ID", !self.is_new),
             ("provider-alias", "显示名称", false),
-            ("provider-api", "接口协议", false),
-            ("provider-channel", "调用通道（可空）", false),
         ] {
             if let Some(input) = self.form.input_entity(id) {
                 grid = grid.child(
@@ -1604,6 +1658,41 @@ impl ModelsPanel {
             }
         }
         let mut body = div().flex().flex_col().gap_4().child(grid);
+        // 接口协议固定下拉；旧配置里的协议值不在内置列表时补一个选项，避免无故丢失。
+        let current_api = self.api.trim().to_string();
+        let mut api_select = my_gpui_kit::MySelect::new("provider-api")
+            .placeholder("选择接口协议")
+            .selected_value(Some(current_api.clone().into()));
+        for (value, label) in PROVIDER_APIS {
+            api_select = api_select.option(value, label);
+        }
+        if !current_api.is_empty() && !PROVIDER_APIS.iter().any(|(value, _)| *value == current_api) {
+            api_select = api_select.option(current_api.clone(), current_api.clone());
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("接口协议"),
+                )
+                .child(api_select.on_change_value({
+                    let weak = weak.clone();
+                    move |value, _, cx| {
+                        if let Some(panel) = weak.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.api = value.to_string();
+                                crate::control::set_editor_busy("provider", true);
+                                cx.notify();
+                            });
+                        }
+                    }
+                })),
+        );
         if let Some(input) = self.form.input_entity("provider-base-url") {
             body = body.child(
                 my_gpui_kit::MyInput::new(&input)
@@ -1616,8 +1705,31 @@ impl ModelsPanel {
             body = body.child(
                 my_gpui_kit::MyInput::new(&input)
                     .label("API Key")
-                    .masked(true)
+                    .masked(!self.show_api_key)
                     .placeholder("留空则保留已有密钥")
+                    .suffix(
+                        my_gpui_kit::MyIconButton::new(
+                            "provider-api-key-toggle",
+                            if self.show_api_key { "Hide" } else { "View" },
+                        )
+                        .label(if self.show_api_key {
+                            "隐藏 API Key"
+                        } else {
+                            "查看 API Key"
+                        })
+                        .size(px(crate::ui_metrics::icon::INLINE))
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.show_api_key = !panel.show_api_key;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }),
+                    )
                     .on_change(on_input),
             );
         }
@@ -1626,6 +1738,244 @@ impl ModelsPanel {
             .description("配置供应商的协议、地址与凭据。保存后写入 models.yml。")
             .child(body)
             .into_any_element()
+    }
+
+    /// 从供应商获取模型列表的选择弹窗：滚动列表 + 左侧复选框 + 搜索 + 全选/反选。
+    fn render_pull_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<my_gpui_kit::AnyElement> {
+        let pull = self.pull.clone()?;
+        let p = my_gpui_kit::palette(cx).clone();
+        let weak = cx.weak_entity();
+        let total = pull.options.len();
+        let matched = pull
+            .options
+            .iter()
+            .filter(|id| {
+                pull.meta.get(*id).is_some_and(|meta| meta.matched)
+                    || pull.image_ids.contains(*id)
+            })
+            .count();
+        let visible = pull.visible();
+        let selected_visible = visible.iter().filter(|id| pull.is_selected(id)).count();
+        let all_visible = !visible.is_empty() && selected_visible == visible.len();
+        let partial = selected_visible > 0 && !all_visible;
+        let selected_count = pull.selected.len();
+        let query = pull.query.clone();
+        let search = self.form.input(window, cx, "models-pull-search", &query, "搜索候选模型");
+        let mut body = div().flex().flex_col().gap_3();
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                        .child(format!("已识别 {matched}/{total}")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(pull.message.clone()),
+                ),
+        );
+        body = body.child(
+            my_gpui_kit::MyInput::new(&search)
+                .id("models-pull-search-input")
+                .accessibility_label("搜索候选模型")
+                .prefix(
+                    my_gpui_kit::MyIcon::new("Search")
+                        .size(px(crate::ui_metrics::icon::INLINE))
+                        .color(p.text_tertiary),
+                )
+                .clearable(true)
+                .on_change({
+                    let weak = weak.clone();
+                    move |value, _, cx| {
+                        if let Some(panel) = weak.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                if let Some(pull) = panel.pull.as_mut() {
+                                    pull.query = value;
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                }),
+        );
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    my_gpui_kit::MyCheckbox::new("models-pull-select-all")
+                        .label("全选")
+                        .checked(all_visible)
+                        .indeterminate(partial)
+                        .on_change({
+                            let weak = weak.clone();
+                            move |next, _, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if let Some(pull) = panel.pull.as_mut() {
+                                            if next {
+                                                pull.select_visible();
+                                            } else {
+                                                pull.clear_visible();
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    my_gpui_kit::MyButton::new("models-pull-invert")
+                        .label("反选")
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        if let Some(pull) = panel.pull.as_mut() {
+                                            pull.invert_visible();
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child(format!("已选 {selected_count} / {total} 个模型")),
+                ),
+        );
+        let mut list = div()
+            .id("models-pull-list")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .h(px(340.0))
+            .overflow_y_scrollbar();
+        if visible.is_empty() {
+            list = list.child(MyEmpty::new("没有匹配的候选模型").compact(true));
+        }
+        for id in &visible {
+            let selected = pull.is_selected(id);
+            let hint = pull.hint(id);
+            let row_id = id.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.0))
+                    .when(selected, |this| this.bg(p.accent_subtle))
+                    .child(
+                        my_gpui_kit::MyCheckbox::new(format!("models-pull-check-{id}"))
+                            .checked(selected)
+                            .on_change({
+                                let weak = weak.clone();
+                                let row_id = row_id.clone();
+                                move |next, _, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            if let Some(pull) = panel.pull.as_mut() {
+                                                pull.set_selected(&row_id, next);
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(id.clone()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(300.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(hint),
+                    ),
+            );
+        }
+        body = body.child(list);
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                my_gpui_kit::MyButton::new("models-pull-close")
+                    .label("关闭")
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.pull = None;
+                                    panel.form.forget("models-pull-search");
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }),
+            )
+            .child(
+                my_gpui_kit::MyButton::new("models-pull-import")
+                    .label(format!("导入所选（{selected_count}）"))
+                    .primary()
+                    .disabled(selected_count == 0)
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| panel.import_pulled_models(cx));
+                            }
+                        }
+                    }),
+            );
+        let close_weak = weak.clone();
+        Some(
+            my_gpui_kit::MyDialog::new("models-pull-dialog", "从供应商获取模型")
+                .open(true)
+                .size(my_gpui_kit::DialogSize::Lg)
+                .on_close(move |_, cx| {
+                    if let Some(panel) = close_weak.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            panel.pull = None;
+                            panel.form.forget("models-pull-search");
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(body)
+                .footer(footer)
+                .into_any_element(),
+        )
     }
 
     fn render_models_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1745,225 +2095,6 @@ impl ModelsPanel {
                     .title("获取模型列表失败")
                     .tone(my_gpui_kit::MyTone::Danger),
             );
-        }
-        if let Some(pull) = self.pull.clone() {
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(p.accent)
-                .bg(p.accent_subtle);
-            let matched = pull
-                .options
-                .iter()
-                .filter(|id| {
-                    pull.meta.get(*id).is_some_and(|meta| meta.matched)
-                        || pull.image_ids.contains(*id)
-                })
-                .count();
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "从供应商获取模型（已识别 {matched}/{}）",
-                                pull.options.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(pull.message.clone()),
-                    ),
-            );
-            let pull_search_value = pull.query.clone();
-            let pull_search = self.form.input(
-                window,
-                cx,
-                "models-pull-search",
-                &pull_search_value,
-                "搜索候选模型",
-            );
-            card = card.child(
-                my_gpui_kit::MyInput::new(&pull_search)
-                    .id("models-pull-search-input")
-                    .accessibility_label("搜索候选模型")
-                    .prefix(
-                        my_gpui_kit::MyIcon::new("Search")
-                            .size(px(crate::ui_metrics::icon::INLINE))
-                            .color(p.text_tertiary),
-                    )
-                    .clearable(true)
-                    .on_change({
-                        let weak = weak.clone();
-                        move |value, _, cx| {
-                            if let Some(panel) = weak.upgrade() {
-                                panel.update(cx, |panel, cx| {
-                                    if let Some(pull) = panel.pull.as_mut() {
-                                        pull.query = value;
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }
-                    }),
-            );
-            let visible = pull.visible();
-            let visible_ids = visible.clone();
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        my_gpui_kit::MyButton::new("models-pull-select-all")
-                            .label("全选可见")
-                            .small()
-                            .on_click({
-                                let weak = weak.clone();
-                                let ids = visible_ids.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            if let Some(pull) = panel.pull.as_mut() {
-                                                for id in &ids {
-                                                    if !pull.is_selected(id) {
-                                                        pull.selected.push(id.clone());
-                                                    }
-                                                }
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            }),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new("models-pull-clear")
-                            .label("清空选择")
-                            .small()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            if let Some(pull) = panel.pull.as_mut() {
-                                                pull.selected.clear();
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            }),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new("models-pull-import")
-                            .label(format!("导入所选（{}）", pull.selected.len()))
-                            .primary()
-                            .small()
-                            .disabled(pull.selected.is_empty())
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.import_pulled_models(cx)
-                                        });
-                                    }
-                                }
-                            }),
-                    )
-                    .child(
-                        my_gpui_kit::MyButton::new("models-pull-close")
-                            .label("关闭")
-                            .small()
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.pull = None;
-                                            panel.form.forget("models-pull-search");
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            }),
-                    ),
-            );
-            if visible.is_empty() {
-                card = card.child(MyEmpty::new("没有匹配的候选模型").compact(true));
-            } else {
-                let mut list = div().flex().flex_col().gap_1();
-                for id in visible.iter().take(100) {
-                    let selected = pull.is_selected(id);
-                    let hint = pull.hint(id);
-                    let row_id = id.clone();
-                    list = list.child(
-                        my_gpui_kit::MyListRow::new(format!("models-pull-row-{id}"))
-                            .aria_label(id.clone())
-                            .selected(selected)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_sm().child(id.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_tertiary)
-                                            .child(hint),
-                                    ),
-                            )
-                            .child(
-                                my_gpui_kit::MyTag::new(if selected { "已选" } else { "未选" })
-                                    .tone(if selected {
-                                        my_gpui_kit::MyTone::Info
-                                    } else {
-                                        my_gpui_kit::MyTone::Neutral
-                                    }),
-                            )
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            if let Some(pull) = panel.pull.as_mut() {
-                                                pull.toggle(&row_id);
-                                            }
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            }),
-                    );
-                }
-                card = card.child(list);
-                if visible.len() > 100 {
-                    card = card.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child(format!(
-                                "候选较多，仅显示前 100 条；用搜索缩小范围（共 {} 条匹配）。",
-                                visible.len()
-                            )),
-                    );
-                }
-            }
-            section = section.child(card);
         }
         if self.model_draft.is_some() {
             self.sync_model_form(window, cx);
@@ -3546,17 +3677,18 @@ impl ModelsPanel {
         if saved.is_none_or(|saved| saved != draft) {
             return true;
         }
-        let channel = draft
-            .extra
-            .get("channel")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+        let api = if self.api.trim().is_empty() {
+            draft.api.as_str()
+        } else {
+            self.api.trim()
+        };
+        if api != draft.api.trim() {
+            return true;
+        }
         [
             ("provider-alias", draft.alias.as_str()),
-            ("provider-api", draft.api.as_str()),
             ("provider-base-url", draft.base_url.as_str()),
             ("provider-api-key", draft.api_key.as_str()),
-            ("provider-channel", channel),
         ]
         .iter()
         .any(|(id, expected)| {
@@ -3579,6 +3711,7 @@ impl Render for ModelsPanel {
             .p_4()
             .child(self.render_providers(window, cx))
             .child(self.render_detail(window, cx))
+            .children(self.render_pull_dialog(window, cx))
     }
 }
 
@@ -3740,6 +3873,10 @@ mod tests {
     use my_gpui_kit::test::TestWindowExt as _;
     use omp_core::host::AppDirs;
 
+    /// `editor_busy("provider")` 是进程级状态：并行的其它 Panel 测试 drop ModelsPanel 时会清零，
+    /// 创建 ModelsPanel 的测试必须串行执行。
+    static PROVIDER_EDITOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn test_status(dirs: &AppDirs) -> crate::StatusSnapshot {
         crate::StatusSnapshot {
             app_version: "test".into(),
@@ -3759,6 +3896,7 @@ mod tests {
 
     #[my_gpui_kit::test]
     fn model_draft_add_edit_remove_updates_provider(cx: &mut my_gpui_kit::TestAppContext) {
+        let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(
             "models-view-draft-test",
@@ -3831,6 +3969,7 @@ mod tests {
 
     #[my_gpui_kit::test]
     fn provider_form_marks_editor_busy_when_draft_differs(cx: &mut my_gpui_kit::TestAppContext) {
+        let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(
             "models-view-busy-test",
@@ -3873,6 +4012,7 @@ mod tests {
 
     #[my_gpui_kit::test]
     fn models_panel_renders_master_detail_and_tabs(cx: &mut my_gpui_kit::TestAppContext) {
+        let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(
             "models-view-render-test",
@@ -3931,6 +4071,30 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("quota-preset-trigger").is_some());
             assert!(window.try_find("quota-credential-trigger").is_some());
+            panel.update(cx, |panel, cx| {
+                panel.pull = Some(PullDraft {
+                    options: vec!["model-a".into(), "model-b".into()],
+                    selected: Vec::new(),
+                    meta: BTreeMap::new(),
+                    image_ids: BTreeSet::new(),
+                    query: String::new(),
+                    message: "2 个模型".into(),
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("models-pull-dialog").is_some());
+            assert!(window.try_find("models-pull-search-input").is_some());
+            window.click("models-pull-invert", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                panel.update(cx, |panel, _| panel.pull.as_ref().unwrap().selected.clone()),
+                vec!["model-a".to_string(), "model-b".to_string()]
+            );
+            window.click("models-pull-invert", cx);
+            window.render_frame(cx);
+            assert!(panel
+                .update(cx, |panel, _| panel.pull.as_ref().unwrap().selected.is_empty()));
         })
         .unwrap();
     }
@@ -3973,12 +4137,24 @@ mod tests {
         assert_eq!(draft.visible(), vec!["qwen3-max"]);
         draft.toggle("glm-5.3-flash");
         assert!(!draft.is_selected("glm-5.3-flash"));
+
+        // 全选/反选/取消只作用于当前筛选可见的模型。
+        draft.select_visible();
+        assert_eq!(draft.selected, vec!["qwen3-max"]);
+        draft.invert_visible();
+        assert!(draft.selected.is_empty());
+        draft.query.clear();
+        draft.select_visible();
+        assert_eq!(draft.selected, vec!["glm-5.3-flash", "qwen3-max"]);
+        draft.clear_visible();
+        assert!(draft.selected.is_empty());
     }
 
     #[my_gpui_kit::test]
     fn quota_tab_saves_source_inheriting_provider_fields(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
+        let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(
             "models-view-quota-test",

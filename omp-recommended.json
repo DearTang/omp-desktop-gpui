@@ -2,5 +2,6 @@
   "recommendedOmpVersion": "19.9.0",
   "minimumOmpVersion": "18.12.0",
   "liveMcpReloadMinVersion": "19.9.0",
+  "planModeMinVersion": "19.8.3",
   "updatedAt": "2026-12-31"
 }

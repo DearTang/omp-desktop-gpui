@@ -42,7 +42,7 @@ fn main() {
     if table["version"] != 1
         || table["domains"].as_array().map(Vec::len) != Some(6)
         || table["pages"].as_array().map(Vec::len) != Some(35)
-        || table["fields"].as_array().map(Vec::len) != Some(151)
+        || table["fields"].as_array().map(Vec::len) != Some(155)
     {
         panic!("settings-fields.json schema/count mismatch");
     }

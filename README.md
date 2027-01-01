@@ -2,6 +2,19 @@
 
 omp 编码代理桌面客户端的原生 GPUI 实现，独立于 Tauri 版 `ompDesktop` 项目（同目录、同级仓库、各自独立开发）。
 
+## 支持平台
+
+当前版本**只支持 Windows（x86_64-pc-windows-msvc）**，其他平台不在支持范围内。
+决策与理由见 `docs/29-platform-policy.md`。
+
+## 当前状态
+
+- 版本线：`desktop-gpui/Cargo.toml` 的 `package.version`（独立于 Tauri 版）。
+- 版本 `2.21.1` 起仍处于迁移收口阶段：核心会话/设置/工作台已可用，
+  部分能力（远程 relay、Hermes、内嵌浏览器预览等）为已知降级，见
+  `docs/23-gpui-migration-method.md` §6 与 `docs/28-gpui-optimization-plan.md`。
+- 功能台账与真机 QA 清单：`docs/20-gpui-feature-inventory.md`、`docs/manual-qa.json`。
+
 ## 结构
 
 - `omp-core/` — 与 UI 无关的会话/进程/文件/计划/统计核心逻辑（库）。

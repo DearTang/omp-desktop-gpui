@@ -256,7 +256,7 @@ impl GitDialog {
                 match project_ops::remove_worktree(&self.cwd, &path, conditions) {
                     Ok(()) => {
                         self.workbench.update(cx, |wb, cx| {
-                            wb.refresh_git();
+                            wb.refresh_git_force();
                             cx.notify();
                         });
                         self.refresh(cx);

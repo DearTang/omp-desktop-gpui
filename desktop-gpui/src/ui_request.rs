@@ -245,6 +245,12 @@ pub fn request_title(request: &Value, info: &ApprovalInfo) -> String {
     }
     if request.get("approval").and_then(Value::as_bool) == Some(true) {
         let title = request.get("title").and_then(Value::as_str).unwrap_or("");
+        if let Some(rest) = title.strip_prefix("Approve plan ") {
+            return format!(
+                "批准计划：{}",
+                rest.replacen(" and start implementation?", "（是否开始实施）", 1)
+            );
+        }
         if !title.is_empty() && title != "OMP" {
             return title.to_string();
         }
@@ -283,6 +289,49 @@ pub fn is_allow_option(label: &str) -> bool {
     clean.starts_with("allow") || clean.starts_with("approve")
 }
 
+/// 引擎 plan mode 审批弹窗的「按计划执行」选项。
+pub fn is_plan_approve_choice(label: &str) -> bool {
+    clean_option_label(label).eq_ignore_ascii_case("Approve and execute")
+}
+
+/// 引擎 plan mode 审批弹窗的「调整计划」选项。
+pub fn is_plan_refine_choice(label: &str) -> bool {
+    clean_option_label(label).eq_ignore_ascii_case("Refine plan")
+}
+
+fn request_option_labels(request: &Value) -> Vec<String> {
+    request
+        .get("options")
+        .or_else(|| request.get("choices"))
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .map(|option| {
+                    option
+                        .as_str()
+                        .or_else(|| {
+                            ["label", "name", "title", "value"]
+                                .iter()
+                                .find_map(|key| option.get(*key).and_then(Value::as_str))
+                        })
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 引擎 plan mode 的审批弹窗：select + approval:true，选项含「Approve and execute」/「Refine plan」。
+pub fn is_plan_approval_request(request: &Value) -> bool {
+    method_of(request) == "select"
+        && request.get("approval").and_then(Value::as_bool) == Some(true)
+        && request_option_labels(request)
+            .iter()
+            .any(|label| is_plan_approve_choice(label) || is_plan_refine_choice(label))
+}
+
 pub fn is_deny_option(label: &str) -> bool {
     let clean = clean_option_label(label).to_ascii_lowercase();
     clean.starts_with("deny") || clean.starts_with("reject")
@@ -295,6 +344,12 @@ pub fn is_warning_option(label: &str) -> bool {
 
 /// 选项显示文案：已知审批词走中文，其余原样（value 回发仍是引擎原文）。
 pub fn localize_option_label(label: &str, tool: &str) -> String {
+    if is_plan_approve_choice(label) {
+        return "按计划执行".into();
+    }
+    if is_plan_refine_choice(label) {
+        return "调整计划".into();
+    }
     if is_done_option(label) {
         let clean = clean_option_label(label);
         return if clean == "Next →" {
@@ -395,6 +450,10 @@ pub fn automatic_approval_fields(request: &Value) -> Option<Value> {
     let lines = parse_message_lines(message);
     let info = approval_info(&lines);
     if !is_approval_request(request, &info) {
+        return None;
+    }
+    // 引擎 plan 审批的「Approve and execute」是计划确认，不是工具授权，不能自动代选。
+    if is_plan_approval_request(request) {
         return None;
     }
     let options = request
@@ -509,6 +568,31 @@ mod tests {
         );
         assert_eq!(option_description("Approve", Some("自定义"), true, "bash"), "自定义");
         assert_eq!(option_description("Approve", None, false, "bash"), "");
+    }
+
+    #[test]
+    fn localizes_engine_plan_approval_dialog() {
+        let request = json!({
+            "id": "plan-1",
+            "method": "select",
+            "approval": true,
+            "title": "Approve plan \"登录重构\" and start implementation?\n\n## 计划\n1. 改代码",
+            "options": ["Approve and execute", "Refine plan"],
+            "planFilePath": "local://auth-plan.md"
+        });
+        assert!(is_plan_approval_request(&request));
+        assert_eq!(localize_option_label("Approve and execute", ""), "按计划执行");
+        assert_eq!(localize_option_label("Refine plan", ""), "调整计划");
+        let lines = parse_message_lines("");
+        let info = approval_info(&lines);
+        assert_eq!(
+            request_title(&request, &info),
+            "批准计划：\"登录重构\"（是否开始实施）\n\n## 计划\n1. 改代码"
+        );
+        // plan 审批是计划确认，yolo 不自动代选。
+        assert_eq!(automatic_approval_fields(&request), None);
+        assert!(is_plan_approve_choice("Approve and execute"));
+        assert!(!is_plan_approve_choice("Refine plan"));
     }
 
     #[test]

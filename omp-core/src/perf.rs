@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -127,6 +128,19 @@ struct Baseline {
 }
 
 static BASELINE: Mutex<Option<Baseline>> = Mutex::new(None);
+/// 最近一次整树工作集读数；0 表示尚未采样。
+static LAST_WORKING_SET: AtomicU64 = AtomicU64::new(0);
+
+/// 记录整树工作集（字节），供存活上限的内存闸门读取。
+pub fn record_working_set(bytes: u64) {
+    LAST_WORKING_SET.store(bytes, Ordering::Relaxed);
+}
+
+/// 最近一次整树工作集读数；None 表示尚未采样。
+pub fn last_working_set() -> Option<u64> {
+    let bytes = LAST_WORKING_SET.load(Ordering::Relaxed);
+    (bytes > 0).then_some(bytes)
+}
 
 pub fn snapshot(_dirs: &crate::host::AppDirs) -> PerfSnapshot {
     let readings = process_readings();
@@ -144,6 +158,7 @@ pub fn snapshot(_dirs: &crate::host::AppDirs) -> PerfSnapshot {
         .iter()
         .map(|reading| reading.working_set_bytes)
         .sum();
+    record_working_set(working_set_bytes);
     let commit_bytes = selected.iter().map(|reading| reading.commit_bytes).sum();
     let cpu_percent = sample_cpu(ticks);
     let categories = summarize_categories(&selected, &readings, root);
@@ -919,6 +934,12 @@ mod tests {
         assert_eq!(units.units[1].scope_name, "session-1");
         assert_eq!(units.units[1].idle_ms, None);
         assert!(!units.units[1].idle_overdue);
+    }
+
+    #[test]
+    fn recorded_working_set_is_read_back() {
+        record_working_set(1234);
+        assert_eq!(last_working_set(), Some(1234));
     }
 
     #[test]

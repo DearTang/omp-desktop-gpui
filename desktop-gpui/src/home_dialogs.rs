@@ -616,6 +616,7 @@ pub struct HomeDialogs {
 
     perf_open: bool,
     perf: Option<omp_core::perf::PerfSnapshot>,
+    memory_threshold_gb: i64,
 
     remote_open: bool,
     remote_hosts: Vec<RemoteHost>,
@@ -658,9 +659,9 @@ impl HomeDialogs {
                     .collect()
             })
             .unwrap_or_default();
-        let startup_picker = crate::settings::store::load(&dirs)
-            .map(|settings| settings.startup_picker)
-            .unwrap_or(true);
+        let settings = crate::settings::store::load(&dirs).unwrap_or_default();
+        let startup_picker = settings.startup_picker;
+        let memory_threshold_gb = settings.memory_threshold_gb;
         let abnormal = session_pick_items(
             &dirs,
             &workbench.read(cx).sessions,
@@ -727,6 +728,7 @@ impl HomeDialogs {
             abnormal_selected,
             perf_open: false,
             perf: None,
+            memory_threshold_gb,
             remote_open: false,
             remote_hosts,
             remote_host_id,
@@ -1062,6 +1064,9 @@ impl HomeDialogs {
 
     pub fn open_perf(&mut self, cx: &mut Context<Self>) {
         let dirs = self.dirs.clone();
+        self.memory_threshold_gb = crate::settings::store::load(&self.dirs)
+            .map(|settings| settings.memory_threshold_gb)
+            .unwrap_or(omp_core::auto_compact::LIVE_SESSION_MEMORY_THRESHOLD_DEFAULT_GB as i64);
         self.perf_open = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2348,6 +2353,7 @@ impl Render for HomeDialogs {
                 body = body.child(crate::perf_panel::render_panel(
                     self.perf.as_ref(),
                     &labels,
+                    self.memory_threshold_gb,
                     &palette,
                 ));
             }

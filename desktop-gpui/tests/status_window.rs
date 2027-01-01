@@ -71,6 +71,34 @@ fn host() -> &'static tempfile::TempDir {
     })
 }
 
+fn host_dirs(temp: &tempfile::TempDir) -> omp_core::host::AppDirs {
+    omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    )
+}
+
+/// 每个测试开头重置共享宿主的持久化状态：会话文件、桌面会话白名单、AGENTS.md、
+/// 设置与项目表，避免前一个测试的写入污染下一个测试。
+fn fresh_host() -> &'static tempfile::TempDir {
+    let temp = host();
+    let dirs = host_dirs(temp);
+    if let Ok(omp) = dirs.omp_dir() {
+        let _ = std::fs::remove_dir_all(omp.join("sessions"));
+        let _ = std::fs::remove_dir_all(omp.join(".ompdesktop"));
+        let _ = std::fs::remove_file(omp.join("AGENTS.md"));
+    }
+    let _ = desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    );
+    let _ = omp_core::sidebar_state::ProjectsState::default().save(&dirs);
+    temp
+}
+
 fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
     cx.update(|app| my_gpui_kit::init(app));
     cx.run_until_parked();
@@ -133,7 +161,7 @@ fn open_window(
 #[my_gpui_kit::test]
 fn home_window_renders_sidebar_and_welcome_with_real_project(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -166,10 +194,7 @@ fn home_window_renders_sidebar_and_welcome_with_real_project(cx: &mut TestAppCon
         assert!(window.try_find("welcome-composer").is_some());
         assert!(window.try_find("welcome-greeting").is_some());
         assert!(window.try_find("welcome-prompt-manage").is_some());
-        assert!(window.try_find("usage-kinds").is_some());
-        assert!(window.try_find("usage-models").is_some());
         assert!(window.try_find("footer-usage").is_some());
-        assert!(window.try_find("today-usage").is_some());
         assert!(window.try_find("live-sessions-trigger").is_some());
         assert!(window.try_find("topbar-terminal").is_some());
         assert!(window.try_find("sidebar-resizer").is_some());
@@ -219,7 +244,7 @@ fn home_window_renders_sidebar_and_welcome_with_real_project(cx: &mut TestAppCon
 #[my_gpui_kit::test]
 fn footer_perf_readings_fit_default_sidebar_width(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("footer-perf.json"));
     let window = open_window(
         cx,
@@ -251,7 +276,7 @@ fn footer_perf_readings_fit_default_sidebar_width(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn window_controls_do_not_cover_the_titlebar_drag_area(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-controls.json"));
     let window = open_window(
@@ -274,7 +299,7 @@ fn window_controls_do_not_cover_the_titlebar_drag_area(cx: &mut TestAppContext) 
 #[my_gpui_kit::test]
 fn missing_omp_diagnostics_open_from_the_footer(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -313,7 +338,7 @@ fn missing_omp_diagnostics_open_from_the_footer(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn settings_state_renders_navigation_and_fields(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -470,7 +495,7 @@ fn global_shortcuts_work_without_focus_and_palette_closes_with_escape(
     cx: &mut TestAppContext,
 ) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-shortcuts.json"));
     let window = open_window(
@@ -498,7 +523,7 @@ fn global_shortcuts_work_without_focus_and_palette_closes_with_escape(
 #[my_gpui_kit::test]
 fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-settings.json"));
     let window = open_window(
@@ -562,7 +587,7 @@ fn settings_center_opens_and_search_jumps_to_proxy_port(cx: &mut TestAppContext)
 #[my_gpui_kit::test]
 fn settings_body_scrolls_without_moving_page_header(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-settings-scroll.json"));
     let window = open_window(
@@ -628,7 +653,7 @@ fn settings_body_scrolls_without_moving_page_header(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn welcome_manage_models_jumps_to_settings_providers_page(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-manage-models.json"));
     let window = open_window(
@@ -721,7 +746,7 @@ fn settings_page_fills_window_and_closes_with_button_and_escape(cx: &mut TestApp
 #[my_gpui_kit::test]
 fn default_settings_render_and_persist(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -777,7 +802,7 @@ fn default_settings_render_and_persist(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn desktop_session_setting_opens_from_search_and_persists(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -848,7 +873,7 @@ fn show_settings_page(
 #[my_gpui_kit::test]
 fn remaining_settings_pages_render_and_persist(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -990,7 +1015,7 @@ fn remaining_settings_pages_render_and_persist(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn completion_notice_setting_opens_from_search_and_persists(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1037,9 +1062,64 @@ fn completion_notice_setting_opens_from_search_and_persists(cx: &mut TestAppCont
 }
 
 #[my_gpui_kit::test]
+fn usage_settings_toggle_and_hide_details_persist(cx: &mut TestAppContext) {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let temp = fresh_host();
+    let dirs = omp_core::host::AppDirs::new(
+        "gpui-test",
+        temp.path().join("data"),
+        temp.path().join("config"),
+        temp.path().join("local"),
+        Some(temp.path().to_path_buf()),
+    );
+    desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    )
+    .unwrap();
+    let geometry =
+        my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-usage-settings.json"));
+    let window = open_window(
+        cx,
+        status(None, "未找到 omp 可执行文件", "test-data", "test-logs"),
+        geometry,
+    );
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| window.click("sidebar-settings", cx))
+        .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-domain-appearance", cx)
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        window.click("settings-page-appearance.layout", cx)
+    })
+    .unwrap();
+    render(cx, window);
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("setting-usage-visible").is_some());
+        assert!(window.try_find("setting-usage-hide-details").is_some());
+        window.click("setting-usage-visible", cx);
+        window.click("setting-usage-hide-details", cx);
+    })
+    .unwrap();
+    render(cx, window);
+    let values = desktop_gpui::settings::store::load(&dirs).unwrap();
+    assert!(values.usage_visible);
+    assert!(values.usage_hide_details);
+    desktop_gpui::settings::store::save(
+        &dirs,
+        &desktop_gpui::settings::store::SettingsValues::default(),
+    )
+    .unwrap();
+}
+
+#[my_gpui_kit::test]
 fn clicking_proxy_test_sets_state_and_polls_the_result(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1108,7 +1188,7 @@ fn clicking_proxy_test_sets_state_and_polls_the_result(cx: &mut TestAppContext) 
 #[my_gpui_kit::test]
 fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1134,12 +1214,16 @@ fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppCon
         geometry,
     );
     render(cx, window);
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find("today-usage").is_none());
+    })
+    .unwrap();
     cx.update_window(window, |_, window, cx| window.click("footer-usage", cx))
         .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, _| {
         assert!(window.try_find("welcome-composer").is_some());
-        assert!(window.try_find("today-usage").is_none());
+        assert!(window.try_find("today-usage").is_some());
         assert!(window.try_find("settings-page").is_none());
     })
     .unwrap();
@@ -1147,7 +1231,7 @@ fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppCon
         .unwrap();
     render(cx, window);
     cx.update_window(window, |_, window, _| {
-        assert!(window.try_find("today-usage").is_some());
+        assert!(window.try_find("today-usage").is_none());
         assert!(window.try_find("welcome-composer").is_some());
     })
     .unwrap();
@@ -1156,7 +1240,7 @@ fn welcome_usage_toggle_opens_and_closes_the_sidebar_summary(cx: &mut TestAppCon
 #[my_gpui_kit::test]
 fn new_session_returns_to_welcome_without_starting_a_process(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1207,7 +1291,7 @@ fn new_session_returns_to_welcome_without_starting_a_process(cx: &mut TestAppCon
 #[my_gpui_kit::test]
 fn existing_history_does_not_replace_the_welcome_layout(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1257,7 +1341,7 @@ fn existing_history_does_not_replace_the_welcome_layout(cx: &mut TestAppContext)
 #[my_gpui_kit::test]
 fn welcome_layout_fits_narrow_main_area_and_opens_prompts(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1337,7 +1421,7 @@ fn welcome_layout_fits_narrow_main_area_and_opens_prompts(cx: &mut TestAppContex
 #[my_gpui_kit::test]
 fn empty_project_plus_opens_creation_dialog(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1382,7 +1466,7 @@ fn empty_project_plus_opens_creation_dialog(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn recycle_bin_filters_by_query_and_restores_sessions(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),
@@ -1513,7 +1597,7 @@ fn recycle_bin_filters_by_query_and_restores_sessions(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn dialog_close_button_closes_flow_library(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry = my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-flow.json"));
     let window = open_window(
         cx,
@@ -1542,7 +1626,7 @@ fn dialog_close_button_closes_flow_library(cx: &mut TestAppContext) {
 #[my_gpui_kit::test]
 fn workflow_graph_editor_connects_steps_and_compiles(cx: &mut TestAppContext) {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let geometry =
         my_gpui_shell::WindowGeometryStore::new(temp.path().join("windows-flow-graph.json"));
     let window = open_window(
@@ -1649,7 +1733,7 @@ fn btw_dialog_renders_editable_composer_with_attach_and_inject_actions(
     use my_gpui_kit::{size, AnyWindowHandle, AppContext as _};
 
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let temp = host();
+    let temp = fresh_host();
     let dirs = omp_core::host::AppDirs::new(
         "gpui-test",
         temp.path().join("data"),

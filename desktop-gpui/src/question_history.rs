@@ -194,20 +194,126 @@ impl Render for QuestionHistoryDialog {
         for entry in entries.clone() {
             let view_jump = view.clone();
             let view_branch = view.clone();
+            let view_idle = view.clone();
             let text = entry.text.clone();
-            let message_id = entry.message_id.clone();
             let created_at = entry.created_at;
             let branch_text = entry.text.clone();
             // get_tree 条目的 message_id 即 tree entry id（可作 fork 的 entryId）；本地解析无此语义。
             let fork_entry =
                 (from_tree && !entry.message_id.is_empty()).then(|| entry.message_id.clone());
+            let icon_size = px(crate::ui_metrics::icon::BUTTON);
+            let jump_button = my_gpui_kit::MyIconButton::new(
+                SharedString::from(format!("history-jump-{}", entry.message_id)),
+                "Location",
+            )
+            .size(icon_size)
+            .color(p.text_secondary)
+            .disabled(jump_disabled)
+            .label("跳转到该问题")
+            .on_click(move |_, cx| {
+                // 会话运行中：完整历史可能仍在增长，按 Tauri 口径提示稍后重试。
+                let wb = view_jump.read(cx).workbench.read(cx);
+                let busy = wb
+                    .active_id
+                    .as_ref()
+                    .and_then(|id| wb.running.get(id))
+                    .copied()
+                    .unwrap_or(false);
+                if busy {
+                    my_gpui_kit::services::toast_info(
+                        cx,
+                        "会话正在运行中，暂无法加载完整历史；本轮结束后再点重试",
+                    );
+                    return;
+                }
+                view_jump.update(cx, |this, cx| {
+                    this.workbench.update(cx, |wb, cx| {
+                        jump_to_question(wb, created_at, cx);
+                        cx.notify();
+                    });
+                });
+            });
+            let copy_button = my_gpui_kit::MyIconButton::new(
+                SharedString::from(format!(
+                    "history-copy-{}-{}",
+                    entry.message_id, entry.created_at
+                )),
+                "CopyDocument",
+            )
+            .size(icon_size)
+            .color(p.text_secondary)
+            .label("复制")
+            .on_click(move |_, cx| {
+                my_gpui_kit::services::copy_text(cx, text.clone());
+                my_gpui_kit::services::toast_success(cx, "已复制");
+            });
+            let idle_button = my_gpui_kit::MyIconButton::new(
+                SharedString::from(format!(
+                    "history-idle-{}-{}",
+                    entry.message_id, entry.created_at
+                )),
+                "AlarmClock",
+            )
+            .size(icon_size)
+            .color(p.text_secondary)
+            .label("保存为闲时")
+            .on_click({
+                let workbench = workbench.clone();
+                let text = entry.text.clone();
+                move |_, cx| {
+                    workbench.update(cx, |wb, cx| wb.request_save_idle(text.clone(), cx));
+                    view_idle.update(cx, |_, cx| cx.notify());
+                }
+            });
+            let branch_button = my_gpui_kit::MyIconButton::new(
+                SharedString::from(format!(
+                    "history-branch-{}-{}",
+                    entry.message_id, entry.created_at
+                )),
+                "Share",
+            )
+            .size(icon_size)
+            .color(p.text_secondary)
+            .label("从此问题开新分支")
+            .on_click(move |_, cx| {
+                // 会话树条目带 entryId 时走 RPC `fork` 开分支；否则保留新建会话草稿降级。
+                if let Some(entry_id) = fork_entry.clone() {
+                    view_branch.update(cx, |this, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.history_open = false;
+                            wb.fork_from_entry(&entry_id, cx);
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                let text = branch_text.clone();
+                view_branch.update(cx, |this, cx| {
+                    let cwd = this
+                        .workbench
+                        .read(cx)
+                        .active_cwd
+                        .clone()
+                        .or_else(|| {
+                            this.workbench
+                                .read(cx)
+                                .active_session()
+                                .map(|session| session.cwd.clone())
+                        });
+                    this.workbench.update(cx, |wb, cx| {
+                        wb.history_open = false;
+                        wb.show_welcome(cwd, cx);
+                        wb.set_draft(text, cx);
+                    });
+                });
+            });
             body = body.child(
                 div()
                     .id(SharedString::from(format!(
                         "history-entry-{}-{}",
                         entry.message_id, entry.created_at
                     )))
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(p.border_subtle)
                     .bg(p.bg_surface)
@@ -220,6 +326,7 @@ impl Render for QuestionHistoryDialog {
                             .flex()
                             .items_center()
                             .gap_2()
+                            .w_full()
                             .child(
                                 div()
                                     .text_xs()
@@ -239,119 +346,23 @@ impl Render for QuestionHistoryDialog {
                             })
                             .child(div().flex_1())
                             .child(
-                                my_gpui_kit::MyButton::new(SharedString::from(format!(
-                                    "history-jump-{}",
-                                    entry.message_id
-                                )))
-                                .label("跳转")
-                                .ghost()
-                                .small()
-                                .disabled(jump_disabled)
-                                .on_click(move |_, cx| {
-                                    // 会话运行中：完整历史可能仍在增长，按 Tauri 口径提示稍后重试。
-                                    let wb = view_jump.read(cx).workbench.read(cx);
-                                    let busy = wb
-                                        .active_id
-                                        .as_ref()
-                                        .and_then(|id| wb.running.get(id))
-                                        .copied()
-                                        .unwrap_or(false);
-                                    if busy {
-                                        my_gpui_kit::services::toast_info(cx, "会话正在运行中，暂无法加载完整历史；本轮结束后再点重试");
-                                        return;
-                                    }
-                                    view_jump.update(cx, |this, cx| {
-                                        this.workbench.update(cx, |wb, cx| {
-                                            jump_to_question(wb, created_at, cx);
-                                            cx.notify();
-                                        });
-                                    });
-                                }),
-                            )
-                            .child(
-                                my_gpui_kit::MyButton::new(SharedString::from(format!(
-                                    "history-copy-{}-{}",
-                                    entry.message_id, entry.created_at
-                                )))
-                                .label("复制")
-                                .ghost()
-                                .small()
-                                .on_click(move |_, cx| {
-                                    my_gpui_kit::services::copy_text(cx, text.clone());
-                                    my_gpui_kit::services::toast(
-                                        cx,
-                                        "已复制",
-                                        my_gpui_kit::ToastOptions {
-                                            kind: Some(my_gpui_kit::FeedbackKind::Success),
-                                            ..Default::default()
-                                        },
-                                    );
-                                }),
-                            )
-                            .child(
-                                my_gpui_kit::MyButton::new(SharedString::from(format!(
-                                    "history-idle-{}-{}",
-                                    entry.message_id, entry.created_at
-                                )))
-                                .label("保存为闲时")
-                                .ghost()
-                                .small()
-                                .on_click({
-                                    let workbench = workbench.clone();
-                                    let text = entry.text.clone();
-                                    move |_, cx| {
-                                        workbench.update(cx, |wb, cx| {
-                                            wb.request_save_idle(text.clone(), cx)
-                                        });
-                                    }
-                                }),
-                            )
-                            .child(
-                                my_gpui_kit::MyButton::new(SharedString::from(format!(
-                                    "history-branch-{}-{}",
-                                    entry.message_id, entry.created_at
-                                )))
-                                .label("分支")
-                                .ghost()
-                                .small()
-                                .on_click(move |_, cx| {
-                                    // 会话树条目带 entryId 时走 RPC `fork` 开分支；否则保留新建会话草稿降级。
-                                    if let Some(entry_id) = fork_entry.clone() {
-                                        view_branch.update(cx, |this, cx| {
-                                            this.workbench.update(cx, |wb, cx| {
-                                                wb.history_open = false;
-                                                wb.fork_from_entry(&entry_id, cx);
-                                            });
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                    let text = branch_text.clone();
-                                    view_branch.update(cx, |this, cx| {
-                                        let cwd =
-                                            this.workbench.read(cx).active_cwd.clone().or_else(
-                                                || {
-                                                    this.workbench
-                                                        .read(cx)
-                                                        .active_session()
-                                                        .map(|session| session.cwd.clone())
-                                                },
-                                            );
-                                        this.workbench.update(cx, |wb, cx| {
-                                            wb.history_open = false;
-                                            wb.show_welcome(cwd, cx);
-                                            wb.set_draft(text, cx);
-                                        });
-                                    });
-                                }),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(jump_button)
+                                    .child(copy_button)
+                                    .child(idle_button)
+                                    .child(branch_button),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
+                            .line_height(px(20.0))
                             .text_color(p.text_primary)
                             .whitespace_normal()
-                            .child(truncate(&entry.text, 120)),
+                            .child(truncate(&entry.text, 160)),
                     ),
             );
         }

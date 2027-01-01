@@ -19,9 +19,10 @@ use my_gpui_kit::ScrollableElement as _;
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, AnyWindowHandle, App, Context, Entity, FontWeight,
     Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Render, Role, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement as _, Render, Role,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _,
     Subscription, TestSupportExt as _, Window, tabular_digits,
 };
 use omp_core::plan_detect::PlanCard;
@@ -57,6 +58,13 @@ struct LightboxState {
     offset: (f32, f32),
 }
 
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    full_render: bool,
+    follow_tail: bool,
+    item_ix: usize,
+}
+
 pub struct TranscriptView {
     workbench: Entity<Workbench>,
     window: AnyWindowHandle,
@@ -67,10 +75,11 @@ pub struct TranscriptView {
     lightbox_drag: Option<(f32, f32)>,
     pulse: Option<(String, Instant)>,
     full_render: bool,
+    full_scroll: ScrollHandle,
     pinned: bool,
     status_hide_level: u8,
-    /// 滚轮平滑滚动的目标像素位置；`None` 表示没有进行中的动画。
-    scroll_target: Option<f32>,
+    /// 尚未消化的滚轮位移（正数向下）；按位移滚动，不对抗列表重测后的像素坐标。
+    scroll_remaining: f32,
     scroll_anim: bool,
     /// 等待行开始时间：等待动画由现有 tick 驱动，不用 repeat 动画每帧重绘。
     waiting_started: Option<Instant>,
@@ -105,7 +114,9 @@ impl TranscriptView {
                 this.sync(cx);
                 if let Some(index) = this.row_of_message(id, cx) {
                     this.expand_fold_for_row(index);
+                    this.pause_following_tail();
                     this.list.scroll_to_reveal_item(index);
+                    this.pinned = false;
                 }
                 cx.notify();
             }
@@ -167,9 +178,10 @@ impl TranscriptView {
             lightbox_drag: None,
             pulse: None,
             full_render: false,
+            full_scroll: ScrollHandle::new(),
             pinned: true,
             status_hide_level: 0,
-            scroll_target: None,
+            scroll_remaining: 0.0,
             scroll_anim: false,
             waiting_started: None,
             _sub: sub,
@@ -233,6 +245,16 @@ impl TranscriptView {
     }
 
     fn sync(&mut self, cx: &App) {
+        let old_top = self.list.logical_scroll_top();
+        let old_top_key = self
+            .store
+            .rows()
+            .get(old_top.item_ix)
+            .map(|row| row.key.clone());
+        let old_full_offset = self.full_scroll.offset().y;
+        let old_full_max = self.full_scroll.max_offset().y;
+        let old_full_following = old_full_max > px(0.0)
+            && (-old_full_offset - old_full_max).abs() <= px(2.0);
         let workbench = self.workbench.read(cx);
         let active = workbench.active_id.clone();
         let Some(id) = active else {
@@ -257,27 +279,89 @@ impl TranscriptView {
             .session_ui
             .peek(&id)
             .is_some_and(|state| state.prose_only);
-        let force_expanded = workbench
+        let force_override = workbench
             .session_ui
             .peek(&id)
             .and_then(|state| state.force_expanded);
-        let force_changed = self.store.set_force_expanded(&id, force_expanded);
+        let details_expanded = if workbench.process_display == ProcessDisplay::Never {
+            true
+        } else {
+            force_override.unwrap_or(!workbench.details_default_collapsed)
+        };
+        let mut force_changed = self.store.set_force_expanded(&id, Some(details_expanded));
+        force_changed |= self
+            .store
+            .set_force_fold_expanded(&id, force_override.map(|_| true));
+        let was_following_tail = self.list.is_following_tail();
         let synced = self.store.sync_with_prose(&id, transcript, prose_only);
+        let head_trimmed = synced.head_trimmed;
+        if head_trimmed {
+            self.store.prune_collapses(&id, &transcript.messages);
+        }
         if synced.reset {
+            self.cancel_scroll_animation();
             self.list.reset(self.store.rows().len());
             self.list.set_follow_mode(my_gpui_kit::FollowMode::Tail);
         } else if let Some(patch) = synced.patch {
-            if patch.removed != 0 || patch.inserted != 0 {
+            // 头部裁剪改变的是旧行索引，不能直接按新下标 splice；保留当前可见行，
+            // 重测后把索引锚点换算成新位置，避免落到被裁区域。
+            if head_trimmed {
+                self.cancel_scroll_animation();
+                let old_key = old_top_key;
+                let new_top = old_top.item_ix.saturating_sub(patch.removed);
+                let new_count = self.store.rows().len();
+                let target = old_key
+                    .as_ref()
+                    .and_then(|key| {
+                        self.store.rows().iter().position(|row| &row.key == key)
+                    })
+                    .unwrap_or(new_top)
+                    .min(new_count.saturating_sub(1));
+                self.list.splice(0..self.list.item_count(), new_count);
+                self.remeasure_rows();
+                if was_following_tail {
+                    self.list.set_follow_mode(my_gpui_kit::FollowMode::Tail);
+                    self.list.scroll_to_end();
+                } else {
+                    self.list.scroll_to(ListOffset {
+                        item_ix: target,
+                        offset_in_item: px(0.0),
+                    });
+                }
+                self.pinned = was_following_tail;
+                if self.full_render {
+                    if old_full_following {
+                        self.full_scroll.scroll_to_bottom();
+                    } else {
+                        self.full_scroll.scroll_to_top_of_item(target);
+                    }
+                }
+            } else if patch.remeasure_count > 0 {
+                self.list
+                    .remeasure_items(patch.start..patch.start + patch.remeasure_count);
+            } else if patch.removed != 0 || patch.inserted != 0 {
                 self.list.splice(
                     patch.start..patch.start + patch.removed,
                     patch.inserted,
                 );
-            } else if force_changed {
+            }
+            if force_changed {
                 self.remeasure_rows();
             }
         } else if force_changed {
             self.remeasure_rows();
         }
+    }
+
+    fn cancel_scroll_animation(&mut self) {
+        self.scroll_remaining = 0.0;
+        self.scroll_anim = false;
+    }
+
+    fn pause_following_tail(&mut self) {
+        self.cancel_scroll_animation();
+        self.list.pause_following_tail();
+        self.pinned = false;
     }
 
     fn remeasure_rows(&self) {
@@ -296,11 +380,16 @@ impl TranscriptView {
     }
 
     fn toggle(&mut self, session: &str, key: &str, default: bool, cx: &mut Context<Self>) {
+        let anchor = self.capture_scroll_anchor();
         self.store.toggle_expanded_with_default(session, key, default);
         if key.starts_with("fold:") {
             self.remeasure_fold(key);
         } else {
             self.remeasure_rows();
+        }
+        self.restore_scroll_anchor(anchor);
+        if !self.full_render {
+            self.pinned = self.list.is_following_tail();
         }
         cx.notify();
     }
@@ -417,32 +506,31 @@ impl TranscriptView {
         self.lightbox_drag = None;
     }
 
-    fn set_scroll_px(&self, offset: f32) {
-        self.list
-            .set_offset_from_scrollbar(my_gpui_kit::point(px(0.0), px(-offset)));
-    }
-
-    /// 滚轮：放大步长（默认 20px/行偏慢）并缓动逼近目标，避免离散跳动。
+    /// 滚轮：放大步长（默认 20px/行偏慢）并按剩余位移缓动，避免离散跳动。
     fn on_wheel(&mut self, delta: &ScrollDelta, cx: &mut Context<Self>) {
-        let max = self.list.max_offset_for_scrollbar().y.as_f32().max(0.0);
-        if max <= 0.0 {
-            return;
-        }
-        let current = (-self.list.scroll_px_offset_for_scrollbar().y.as_f32()).clamp(0.0, max);
-        let base = self.scroll_target.unwrap_or(current);
         let dy = match delta {
             ScrollDelta::Lines(p) => p.y * WHEEL_PX_PER_LINE,
             ScrollDelta::Pixels(p) => p.y.as_f32(),
         };
-        let target = (base - dy).clamp(0.0, max);
-        if (target - current).abs() < 0.5 {
-            self.scroll_target = None;
+        if dy == 0.0 || self.list.max_offset_for_scrollbar().y <= px(0.0) {
             return;
         }
-        self.scroll_target = Some(target);
-        if self.scroll_anim {
+        if dy < 0.0 && self.list.is_following_tail() {
             return;
         }
+        if dy > 0.0 && self.list.is_following_tail() {
+            // 先冻结真实位置，避免流式布局在首个动画帧前把视图抢回底部。
+            self.pause_following_tail();
+        }
+        self.scroll_remaining -= dy;
+        if self.scroll_anim || self.scroll_remaining.abs() < 0.5 {
+            return;
+        }
+        // 立刻离开尾锚点，后续布局才不会在首个 16ms 帧前重新进入贴底跟随。
+        let first_step = self.scroll_remaining * WHEEL_EASE;
+        self.scroll_remaining -= first_step;
+        self.list.scroll_by(px(first_step));
+        self.pinned = self.list.is_following_tail();
         self.scroll_anim = true;
         let window = self.window;
         cx.spawn(async move |this, cx| loop {
@@ -452,23 +540,32 @@ impl TranscriptView {
                     return false;
                 };
                 view.update(cx, |view, cx| {
-                    let Some(target) = view.scroll_target else {
-                        view.scroll_anim = false;
+                    if view.list.is_scrollbar_dragging() {
+                        view.cancel_scroll_animation();
                         return false;
-                    };
+                    }
                     let max = view.list.max_offset_for_scrollbar().y.as_f32().max(0.0);
                     let current = (-view.list.scroll_px_offset_for_scrollbar().y.as_f32())
                         .clamp(0.0, max);
-                    let diff = target - current;
-                    if diff.abs() < 0.5 {
-                        view.set_scroll_px(target);
-                        view.scroll_target = None;
-                        view.scroll_anim = false;
+                    let mut step = view.scroll_remaining * WHEEL_EASE;
+                    if step > 0.0 {
+                        step = step.min((max - current).max(0.0));
+                    } else if step < 0.0 {
+                        step = step.max(-current);
+                    }
+                    if step.abs() < 0.5 {
+                        view.cancel_scroll_animation();
+                        if current + step >= max - 0.5 {
+                            view.list
+                                .set_follow_mode(my_gpui_kit::FollowMode::Tail);
+                            view.list.scroll_to_end();
+                        }
                         view.pinned = view.list.is_following_tail();
                         cx.notify();
                         return false;
                     }
-                    view.set_scroll_px(current + diff * WHEEL_EASE);
+                    view.scroll_remaining -= step;
+                    view.list.scroll_by(px(step));
                     view.pinned = view.list.is_following_tail();
                     cx.notify();
                     true
@@ -498,8 +595,80 @@ impl TranscriptView {
         cx.notify();
     }
 
+    pub(crate) fn details_expanded(&self) -> bool {
+        self.store.details_expanded()
+    }
+
+    pub(crate) fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.workbench.read(cx).active_id.clone() else {
+            return;
+        };
+        let target = !self.store.details_expanded();
+        let anchor = self.capture_scroll_anchor();
+        self.cancel_scroll_animation();
+        self.workbench.update(cx, |wb, cx| {
+            wb.session_ui
+                .mutate(&id, |state| state.force_expanded = Some(target));
+            cx.notify();
+        });
+        self.store.clear_detail_collapses(&id);
+        self.sync(cx);
+        self.restore_scroll_anchor(anchor);
+        self.pinned = if self.full_render {
+            anchor.follow_tail
+        } else {
+            self.list.is_following_tail()
+        };
+        cx.notify();
+        self.workbench.update(cx, |_, cx| cx.notify());
+    }
+
+    fn capture_scroll_anchor(&self) -> ScrollAnchor {
+        if self.full_render {
+            let offset = self.full_scroll.offset().y;
+            let max = self.full_scroll.max_offset().y;
+            let follow_tail = max > px(0.0) && (-offset - max).abs() <= px(2.0);
+            let (item_ix, _) = self.full_scroll.logical_scroll_top();
+            ScrollAnchor {
+                full_render: true,
+                follow_tail,
+                item_ix,
+            }
+        } else {
+            ScrollAnchor {
+                full_render: false,
+                follow_tail: self.list.is_following_tail(),
+                item_ix: self.list.logical_scroll_top().item_ix,
+            }
+        }
+    }
+
+    fn restore_scroll_anchor(&self, anchor: ScrollAnchor) {
+        if anchor.full_render {
+            if anchor.follow_tail {
+                self.full_scroll.scroll_to_bottom();
+            } else {
+                self.full_scroll.scroll_to_top_of_item(anchor.item_ix);
+            }
+            return;
+        }
+        if anchor.follow_tail {
+            self.list.set_follow_mode(my_gpui_kit::FollowMode::Tail);
+            self.list.scroll_to_end();
+            return;
+        }
+        let count = self.store.rows().len();
+        if count == 0 {
+            return;
+        }
+        self.list.scroll_to(ListOffset {
+            item_ix: anchor.item_ix.min(count - 1),
+            offset_in_item: px(0.0),
+        });
+    }
+
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
-        self.scroll_target = None;
+        self.cancel_scroll_animation();
         self.list.set_follow_mode(my_gpui_kit::FollowMode::Tail);
         self.list.scroll_to_end();
         self.pinned = true;
@@ -522,19 +691,18 @@ impl Render for TranscriptView {
         let workbench = self.workbench.clone();
         let image_cache = self.image_cache.clone();
 
-        let (error, starting) = {
+        let starting = {
             let wb = self.workbench.read(cx);
             let Some(transcript) = wb.transcripts.get(&session) else {
                 return div().into_any_element();
             };
-            let starting = wb.is_session_starting(&session)
+            wb.is_session_starting(&session)
                 && transcript.messages.is_empty()
                 && !transcript.busy
                 && !transcript.awaiting_response
                 && !transcript.compacting
                 && !transcript.retrying
-                && transcript.last_error.is_none();
-            (transcript.last_error.clone(), starting)
+                && transcript.last_error.is_none()
         };
 
         let session_for_rows = session.clone();
@@ -706,6 +874,7 @@ impl Render for TranscriptView {
             let cache_full = image_cache.clone();
             let pulse_full = pulse.clone();
             let font_size_full = session_font_size(&workbench, cx);
+            let full_scroll = self.full_scroll.clone();
             let mut column = div()
                 .id("transcript-full-list")
                 .test_support()
@@ -713,6 +882,7 @@ impl Render for TranscriptView {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .track_scroll(&full_scroll)
                 .overflow_y_scrollbar();
             for index in 0..row_count {
                 let Some(row) = self.store.rows().get(index).cloned() else {
@@ -800,6 +970,7 @@ impl Render for TranscriptView {
                 total_output_tokens,
                 total_output_duration_ms,
                 hide_level,
+                self.store.details_expanded(),
                 window,
                 cx,
             ))
@@ -807,32 +978,15 @@ impl Render for TranscriptView {
             None
         };
 
-        let mut root = div()
+        let root = div()
             .id("transcript-view")
             .test_support()
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .when_some(status_bar, |this, bar| this.child(bar));
-        if let Some(error) = error {
-            root = root.child(
-                div()
-                    .mx_4()
-                    .mt_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.danger)
-                    .bg(p.danger_subtle)
-                    .text_xs()
-                    .text_color(p.danger_text)
-                    .whitespace_normal()
-                    .child(error),
-            );
-        }
-        root = root.child(list);
+            .when_some(status_bar, |this, bar| this.child(bar))
+            .child(list);
         root.into_any_element()
     }
 }
@@ -1274,7 +1428,7 @@ fn message_row(
     match message.role.as_str() {
         "user" => {
             let display = strip_mode_directives(&message.text);
-            let msg_group = SharedString::from(format!("msg-group-{}", message.id));
+            // 位置固定在「>」与正文之间：右侧会被任务 HUD/悬浮工具条区域挡住点击。
             let idle_button = my_gpui_kit::MyIconButton::new(
                 SharedString::from(format!("idle-save-{}", message.id)),
                 "AlarmClock",
@@ -1318,7 +1472,6 @@ fn message_row(
             div()
                 .id(SharedString::from(format!("msg-{}", message.id)))
                 .test_support()
-                .group(msg_group.clone())
                 .w_full()
                 .px_4()
                 .py_2()
@@ -1344,14 +1497,8 @@ fn message_row(
                                 .text_color(p.accent)
                                 .child(">"),
                         )
-                        .child(main)
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .opacity(0.0)
-                                .group_hover(msg_group.clone(), |style| style.opacity(1.0))
-                                .child(idle_button),
-                        ),
+                        .child(idle_button)
+                        .child(main),
                 )
                 .into_any_element()
         }
@@ -1391,7 +1538,9 @@ fn message_row(
                             .child(crate::transcript_markdown::configure(
                                 my_gpui_kit::ext::markdown::Markdown::new(
                                     SharedString::from(format!("md-{}", message.id)),
-                                    SharedString::from(message.text.clone()),
+                                    SharedString::from(crate::transcript_markdown::linkify_paths(
+                                        &message.text,
+                                    )),
                                 )
                                 .selectable(true),
                                 view.clone(),
@@ -1650,7 +1799,9 @@ fn assistant_row(
                 crate::transcript_markdown::configure(
                     my_gpui_kit::ext::markdown::Markdown::new(
                         SharedString::from(format!("md-{}", message.id)),
-                        SharedString::from(display_text.clone()),
+                        SharedString::from(crate::transcript_markdown::linkify_paths(
+                            &display_text,
+                        )),
                     )
                     .selectable(true),
                     view.clone(),
@@ -1664,7 +1815,7 @@ fn assistant_row(
                     crate::transcript_markdown::configure(
                         my_gpui_kit::ext::markdown::Markdown::new(
                             SharedString::from(format!("md-{}-plain", message.id)),
-                            SharedString::from(plain),
+                            SharedString::from(crate::transcript_markdown::linkify_paths(&plain)),
                         )
                         .selectable(true),
                         view.clone(),
@@ -4753,7 +4904,7 @@ mod tests {
                 assert!(window.try_find(id).is_some(), "missing {id}");
             }
             assert!(
-                window.try_find("tool-group-tools:1:t1").is_none(),
+                window.try_find("tool-group-tools:t1").is_none(),
                 "完成后过程默认折叠"
             );
             assert!(window.try_find("transcript-waiting").is_none());
@@ -4769,7 +4920,7 @@ mod tests {
         }
         cx.update_window(window, |_, window, _| {
             assert!(
-                window.try_find("tool-group-tools:1:t1").is_some(),
+                window.try_find("tool-group-tools:t1").is_some(),
                 "点击摘要行后应展开过程"
             );
         })
@@ -5134,7 +5285,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             assert!(
-                window.try_find("tool-group-tools:0:a-think").is_some(),
+                window.try_find("tool-group-tools:a-think").is_some(),
                 "缺少思考步骤组"
             );
             assert!(
@@ -5151,6 +5302,441 @@ mod tests {
         cx.run_until_parked();
         let copied = cx.update(|app| app.read_from_clipboard().and_then(|item| item.text()));
         assert_eq!(copied.as_deref(), Some("可以复制的正文"));
+    }
+
+    #[my_gpui_kit::test]
+    fn wheel_scroll_streaming_preserves_viewport(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{AnyWindowHandle, AppContext as _, size};
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-scroll-stream-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = Rc::new(RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(860.0)), |window, cx| {
+                let wb = cx.new(|_| Workbench::new(dirs_for_window, status));
+                *workbench_build.borrow_mut() = Some(wb.clone());
+                my_gpui_kit::component::Root::new(wb, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+
+        let base = 1_700_000_000_000i64;
+        let mut transcript = Transcript::default();
+        transcript.session_id = "s1".into();
+        transcript.model = Some("test-model".into());
+        transcript.busy = true;
+        let mut messages = Vec::new();
+        for i in 0..30 {
+            messages.push(TranscriptMessage {
+                id: format!("u{i}"),
+                role: "user".into(),
+                text: format!("第 {i} 个问题：滚动测试"),
+                created_at: base + i * 10_000,
+                ..Default::default()
+            });
+            messages.push(TranscriptMessage {
+                id: format!("a{i}"),
+                role: "assistant".into(),
+                text: format!(
+                    "## 第 {i} 段回答\n\n正文段落 {i}。\n\n- 第一项\n- 第二项\n- 第三项\n\n收尾段落 {i}。"
+                ),
+                created_at: base + i * 10_000 + 1000,
+                completed_at: Some(base + i * 10_000 + 5000),
+                ..Default::default()
+            });
+            if i == 0 {
+                messages.push(TranscriptMessage {
+                    id: "t0".into(),
+                    role: "tool".into(),
+                    tool_name: Some("shell".into()),
+                    tool_status: Some("success".into()),
+                    tool_args: Some(serde_json::json!({"command": "seq 1 200"})),
+                    tool_result: (1..=200)
+                        .map(|line| format!("输出行 {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    created_at: base + 6000,
+                    completed_at: Some(base + 6500),
+                    ..Default::default()
+                });
+            }
+        }
+        messages.push(TranscriptMessage {
+            id: "stream".into(),
+            role: "assistant".into(),
+            text: "流式正文 ".into(),
+            streaming: true,
+            created_at: base + 300_000,
+            ..Default::default()
+        });
+        transcript.messages = messages;
+        workbench.update(cx, |wb, cx| {
+            wb.sessions.push(SessionMeta {
+                id: "s1".into(),
+                title: "流式滚动测试".into(),
+                cwd: workspace.clone(),
+                modified: base as f64 / 1000.0,
+                model: "test-model".into(),
+                ..Default::default()
+            });
+            wb.active_id = Some("s1".into());
+            wb.active_cwd = Some(workspace.clone());
+            wb.transcripts.insert("s1".into(), transcript);
+            cx.notify();
+        });
+        let render = |cx: &mut my_gpui_kit::TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        for _ in 0..3 {
+            render(cx);
+        }
+        let anchor = |cx: &mut my_gpui_kit::TestAppContext| {
+            cx.update_window(window, |_, window, _| {
+                ["msg-u29", "msg-a29", "msg-u28", "msg-a28", "msg-u27"]
+                    .into_iter()
+                    .find_map(|id| {
+                        window
+                            .try_find(id)
+                            .map(|bounds| (id.to_string(), bounds.bounds().origin.y))
+                    })
+                    .expect("视口内应有消息")
+            })
+            .unwrap()
+        };
+        let wheel = |cx: &mut my_gpui_kit::TestAppContext, lines: f32| {
+            cx.update_window(window, |_, window, cx| {
+                window.dispatch_event(
+                    my_gpui_kit::PlatformInput::Scroll(my_gpui_kit::ScrollEvent {
+                        position: my_gpui_kit::point(px(640.0), px(430.0)),
+                        delta: my_gpui_kit::ScrollDelta::Lines(my_gpui_kit::point(0.0, lines)),
+                        modifiers: my_gpui_kit::Modifiers::default(),
+                        touch_phase: my_gpui_kit::TouchPhase::Moved,
+                        source: my_gpui_kit::ScrollSource::Pointer,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        };
+
+        wheel(cx, 5.0);
+        for _ in 0..20 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            render(cx);
+        }
+        let before = anchor(cx);
+
+        for i in 0..8 {
+            workbench.update(cx, |wb, cx| {
+                if let Some(transcript) = wb.transcripts.get_mut("s1") {
+                    transcript.messages.last_mut().unwrap().text.push_str("新增流式正文。");
+                    transcript.revision += 1;
+                }
+                cx.notify();
+            });
+            render(cx);
+            let current = anchor(cx);
+            assert_eq!(
+                current.0, before.0,
+                "流式新增行不得把视口拉回底部（第 {i} 次更新）"
+            );
+            assert!(
+                (current.1 - before.1).abs() < px(1.0),
+                "流式新增行不得移动当前视口锚点 {}: {:?} -> {:?}",
+                before.0,
+                before.1,
+                current.1
+            );
+        }
+
+        let before_toggle = anchor(cx);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.try_find("transcript-details-toggle").is_some(),
+                "状态条应始终显示详情开关"
+            );
+            window.click("transcript-details-toggle", cx);
+        })
+        .unwrap();
+        render(cx);
+        assert_eq!(
+            cx.update(|app| workbench.read(app).session_ui.peek("s1").and_then(|s| s.force_expanded)),
+            Some(true)
+        );
+        let expanded = anchor(cx);
+        assert_eq!(expanded.0, before_toggle.0, "展开详情不得丢失当前阅读行");
+        assert!(
+            (expanded.1 - before_toggle.1).abs() < px(200.0),
+            "展开详情不得跳到底部或大幅移动视口: {:?} -> {:?}",
+            before_toggle,
+            expanded
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.click("transcript-details-toggle", cx);
+        })
+        .unwrap();
+        render(cx);
+        assert_eq!(
+            cx.update(|app| workbench.read(app).session_ui.peek("s1").and_then(|s| s.force_expanded)),
+            Some(false)
+        );
+        let collapsed = anchor(cx);
+        assert_eq!(collapsed.0, before_toggle.0, "收起详情不得丢失当前阅读行");
+        assert!(
+            (collapsed.1 - before_toggle.1).abs() < px(200.0),
+            "收起详情不得跳到底部或大幅移动视口: {:?} -> {:?}",
+            before_toggle,
+            collapsed
+        );
+
+        wheel(cx, -1000.0);
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            render(cx);
+        }
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("transcript-back-to-bottom").is_none());
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn head_trim_preserves_visible_row_and_follow_tail(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{AnyWindowHandle, AppContext as _, size};
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-head-trim-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = Rc::new(RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let view_cell = Rc::new(RefCell::new(None));
+        let view_build = view_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(860.0)), |window, cx| {
+                let wb = cx.new(|_| Workbench::new(dirs_for_window, status));
+                *workbench_build.borrow_mut() = Some(wb.clone());
+                let view = cx.new(|cx| {
+                    TranscriptView::new(wb.clone(), window.window_handle(), cx)
+                });
+                *view_build.borrow_mut() = Some(view.clone());
+                my_gpui_kit::component::Root::new(view, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        let view = view_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+        let base = 1_700_000_000_000i64;
+        let mut transcript = Transcript::default();
+        transcript.session_id = "s1".into();
+        transcript.model = Some("test-model".into());
+        transcript.busy = true;
+        let mut messages = Vec::new();
+        for i in 0..220 {
+            messages.push(TranscriptMessage {
+                id: format!("u{i}"),
+                role: "user".into(),
+                text: format!("问题 {i}"),
+                created_at: base + i * 1000,
+                ..Default::default()
+            });
+            messages.push(TranscriptMessage {
+                id: format!("a{i}"),
+                role: "assistant".into(),
+                text: format!("回答 {i}"),
+                created_at: base + i * 1000 + 100,
+                completed_at: Some(base + i * 1000 + 200),
+                ..Default::default()
+            });
+        }
+        transcript.messages = messages;
+        transcript.trim_history_window();
+        assert_eq!(transcript.messages.len(), 400, "夹具裁剪后应有 400 条消息");
+        workbench.update(cx, |wb, cx| {
+            wb.transcripts.insert("s1".into(), transcript);
+            wb.active_id = Some("s1".into());
+            wb.sessions.push(SessionMeta {
+                id: "s1".into(),
+                title: "窗口裁剪测试".into(),
+                cwd: workspace.clone(),
+                modified: base as f64 / 1000.0,
+                model: "test-model".into(),
+                ..Default::default()
+            });
+            wb.active_cwd = Some(workspace);
+            cx.notify();
+        });
+        let render = |cx: &mut my_gpui_kit::TestAppContext| {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+            })
+            .unwrap();
+        };
+        for _ in 0..3 {
+            render(cx);
+        }
+        assert_eq!(
+            workbench.update(cx, |wb, _| wb.transcripts.get("s1").map(|t| t.messages.len())),
+            Some(400),
+            "窗口应保留 400 条消息"
+        );
+        let row_count = view.update(cx, |view, _| view.row_count());
+        assert!(row_count > 40, "行模型应足够滚动，实际 {row_count}");
+        assert_eq!(
+            view.update(cx, |view, _| view.list.item_count()),
+            row_count,
+            "列表应同步行模型"
+        );
+        view.update(cx, |view, cx| {
+            view.list.pause_following_tail();
+            view.list.scroll_to(ListOffset {
+                item_ix: 40,
+                offset_in_item: px(0.0),
+            });
+            cx.notify();
+        });
+        render(cx);
+        let before = view.update(cx, |view, _| view.list.logical_scroll_top().item_ix);
+        assert!(before >= 20, "测试前置滚动锚点应至少为 20，实际 {before}");
+        let before_key = view.update(cx, |view, _| {
+            view.store.rows()[before].key.clone()
+        });
+        let mut transcript = workbench.update(cx, |wb, _| wb.transcripts["s1"].clone());
+        for turn in 220..230 {
+            transcript.messages.push(TranscriptMessage {
+                id: format!("u{turn}"),
+                role: "user".into(),
+                text: format!("问题 {turn}"),
+                created_at: base + turn * 1000,
+                ..Default::default()
+            });
+            transcript.messages.push(TranscriptMessage {
+                id: format!("a{turn}"),
+                role: "assistant".into(),
+                text: format!("回答 {turn}"),
+                created_at: base + turn * 1000 + 100,
+                completed_at: Some(base + turn * 1000 + 200),
+                ..Default::default()
+            });
+        }
+        transcript.trim_history_window();
+        transcript.revision += 1;
+        transcript.structure_epoch += 1;
+        workbench.update(cx, |wb, cx| {
+            wb.transcripts.insert("s1".into(), transcript);
+            cx.notify();
+        });
+        render(cx);
+        let after = view.update(cx, |view, _| view.list.logical_scroll_top().item_ix);
+        let expected_after = view.update(cx, |view, _| {
+            view.store.rows().iter().position(|row| row.key == before_key).unwrap()
+        });
+        assert!(after < before, "头部裁剪后可见行索引应前移");
+        assert_eq!(after, expected_after, "头部裁剪后可见行应保持稳定");
+        assert!(!view.update(cx, |view, _| view.is_pinned()), "阅读历史时保持非贴底");
+        view.update(cx, |view, cx| {
+            view.list.set_follow_mode(my_gpui_kit::FollowMode::Tail);
+            view.list.scroll_to_end();
+            view.pinned = true;
+            cx.notify();
+        });
+        render(cx);
+        let mut transcript = workbench.update(cx, |wb, _| wb.transcripts["s1"].clone());
+        for turn in 230..240 {
+            transcript.messages.push(TranscriptMessage {
+                id: format!("u{turn}"),
+                role: "user".into(),
+                text: format!("问题 {turn}"),
+                created_at: base + turn * 1000,
+                ..Default::default()
+            });
+            transcript.messages.push(TranscriptMessage {
+                id: format!("a{turn}"),
+                role: "assistant".into(),
+                text: format!("回答 {turn}"),
+                created_at: base + turn * 1000 + 100,
+                completed_at: Some(base + turn * 1000 + 200),
+                ..Default::default()
+            });
+        }
+        transcript.trim_history_window();
+        transcript.revision += 1;
+        transcript.structure_epoch += 1;
+        workbench.update(cx, |wb, cx| {
+            wb.transcripts.insert("s1".into(), transcript);
+            cx.notify();
+        });
+        render(cx);
+        assert!(view.update(cx, |view, _| view.is_pinned()), "底部跟随不得因裁剪丢失");
+        assert_eq!(
+            view.update(cx, |view, _| view.list.item_count()),
+            view.update(cx, |view, _| view.store.rows().len()),
+            "裁剪后列表行数必须与行模型一致"
+        );
     }
 
     #[my_gpui_kit::test]
@@ -5295,10 +5881,7 @@ mod tests {
         // 向上滚 3 行（正 delta 为向上）：事件本身不直接跳位置，等 16ms 缓动第一帧才离开底部。
         wheel(cx, 3.0);
         render(cx);
-        assert!(!has_back_to_bottom(cx), "滚轮事件不应立即跳变");
-        tick(cx, 16);
-        render(cx);
-        assert!(has_back_to_bottom(cx), "缓动开始后应脱离贴底跟随");
+        assert!(has_back_to_bottom(cx), "滚轮事件应立即脱离贴底跟随");
 
         // 缓动收敛后仍停在中间，不回弹。
         for _ in 0..20 {
@@ -5441,7 +6024,7 @@ mod tests {
             );
             assert!(window.try_find("transcript-running-status").is_none());
             status_height_before = f32::from(window.find("turn-fold-u1").bounds().size.height);
-            height_before = f32::from(window.find("tool-group-tools:1:think-1").bounds().size.height);
+            height_before = f32::from(window.find("tool-group-tools:think-1").bounds().size.height);
         })
         .unwrap();
         // 正文开始流式：思考默认收成单行「深度思考」，状态行切到生成回复中。
@@ -5475,7 +6058,7 @@ mod tests {
                 status_height_before, status_height_after,
                 "状态行切换活动文案时高度必须保持不变"
             );
-            let height_after = f32::from(window.find("tool-group-tools:1:think-1").bounds().size.height);
+            let height_after = f32::from(window.find("tool-group-tools:think-1").bounds().size.height);
             assert!(
                 height_after < height_before,
                 "思考收起后过程行应重测变矮: {height_before} -> {height_after}"
@@ -5512,7 +6095,7 @@ mod tests {
         cx.update_window(window, |_, window, _| {
             assert!(window.try_find("turn-fold-u1").is_some());
             assert!(
-                window.try_find("tool-group-tools:1:think-1").is_some(),
+                window.try_find("tool-group-tools:think-1").is_some(),
                 "当前进行中的过程行应保留单行标题"
             );
             assert!(
@@ -5571,7 +6154,7 @@ mod tests {
                 window.try_find("turn-fold-u1").is_some(),
                 "四种展示模式都保留单行状态行"
             );
-            assert!(window.try_find("tool-group-tools:1:think-1").is_some());
+            assert!(window.try_find("tool-group-tools:think-1").is_some());
             assert!(
                 window.try_find("thinking-body-think-1").is_some(),
                 "完全不折叠时思考正文展开"
@@ -5627,7 +6210,7 @@ mod tests {
         let (_temp, _workbench, window) = open_transcript_window(cx, transcript, "compact");
         cx.update_window(window, |_, window, _| {
             assert!(window.try_find("turn-fold-u1").is_some());
-            assert!(window.try_find("tool-group-tools:1:think-1").is_some());
+            assert!(window.try_find("tool-group-tools:think-1").is_some());
             assert!(
                 window.try_find("thinking-body-think-1").is_none(),
                 "简洁模式不展开思考正文"

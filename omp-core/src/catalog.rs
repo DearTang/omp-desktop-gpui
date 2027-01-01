@@ -1,5 +1,6 @@
 //! 会话目录：优先复用桌面端索引，缺失或刷新时仅读取 JSONL 头尾窗口。
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
 #[cfg(test)]
@@ -147,7 +148,8 @@ fn content_text_flat(content: Option<&serde_json::Value>) -> String {
 }
 
 /// 与 Tauri 版共用的索引版本号；写回时保持同格式，两边可互读。
-const SESSION_INDEX_VERSION: u32 = 7;
+/// v8：修复大文件中段 model_change 未被读到时索引缓存了旧模型（v7 索引作废重扫）。
+const SESSION_INDEX_VERSION: u32 = 8;
 
 #[derive(Deserialize)]
 struct SessionHeader {
@@ -250,13 +252,27 @@ pub fn list_sessions(
             .map_err(|error| format!("读取会话索引失败：{}：{error}", path.display()))?;
         // 索引只是缓存，损坏或过期时退回真实目录扫描，不让缓存阻断启动。
         if let Ok(index) = serde_json::from_str::<SessionIndex>(&text) {
-            if index_is_fresh(dirs, index.updated_at) {
-                let mut sessions = index.sessions;
-                sort_sessions(&mut sessions);
-                sessions.truncate(cap);
-                crate::desktop_sessions::annotate(dirs, &mut sessions);
-                resolve_workspace_aliases(dirs, &mut sessions);
-                return Ok(sessions);
+            if index.version == SESSION_INDEX_VERSION {
+                if index_is_fresh(dirs, index.updated_at, &index.sessions) {
+                    let mut sessions = index.sessions;
+                    sort_sessions(&mut sessions);
+                    sessions.truncate(cap);
+                    crate::desktop_sessions::annotate(dirs, &mut sessions);
+                    resolve_workspace_aliases(dirs, &mut sessions);
+                    return Ok(sessions);
+                }
+                // 索引部分过期（活跃会话追加内容等）：只重读变化的会话文件并补齐增删，
+                // 不再为此全量扫描所有会话文件。
+                if let Some((mut sessions, changed)) = refresh_sessions_index(dirs, index) {
+                    if changed && sessions.len() < cap {
+                        write_sessions_index(dirs, &sessions);
+                    }
+                    sort_sessions(&mut sessions);
+                    sessions.truncate(cap);
+                    crate::desktop_sessions::annotate(dirs, &mut sessions);
+                    resolve_workspace_aliases(dirs, &mut sessions);
+                    return Ok(sessions);
+                }
             }
         }
     }
@@ -285,8 +301,10 @@ fn resolve_workspace_aliases(dirs: &AppDirs, sessions: &mut [SessionMeta]) {
 
 /// 索引是否仍然新鲜：任何会话桶目录在索引写盘之后有新增或删除文件时，
 /// 桶目录 mtime 会晚于 `updated_at`，视为过期并退回全量扫描。
-/// 只 stat 桶目录、不读会话文件，冷启动开销很小。
-fn index_is_fresh(dirs: &AppDirs, updated_at: f64) -> bool {
+/// 已有会话文件被追加内容不会改桶目录 mtime，需再比对索引记录的文件大小，
+/// 否则活跃会话的活动时间会一直冻结在索引写盘那一刻。
+/// 只 stat 目录和会话文件、不读内容，冷启动开销很小。
+fn index_is_fresh(dirs: &AppDirs, updated_at: f64, sessions: &[SessionMeta]) -> bool {
     let Ok(root) = dirs.omp_dir().map(|dir| dir.join("sessions")) else {
         return false;
     };
@@ -307,7 +325,101 @@ fn index_is_fresh(dirs: &AppDirs, updated_at: f64) -> bool {
             return false;
         }
     }
+    for session in sessions {
+        if session.file.is_empty() {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&session.file) else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() != session.size {
+            return false;
+        }
+    }
     true
+}
+
+/// 增量刷新索引：未变化的条目直接复用，只重读大小变化的会话文件，并扫描会话桶目录
+/// 补齐新增/移除的文件。返回 `None` 表示会话目录不可读，需退回全量扫描。
+fn refresh_sessions_index(
+    dirs: &AppDirs,
+    index: SessionIndex,
+) -> Option<(Vec<SessionMeta>, bool)> {
+    let root = dirs.omp_dir().ok()?.join("sessions");
+    let buckets = match fs::read_dir(&root) {
+        Ok(buckets) => buckets,
+        // 没有会话目录时没有文件可扫，现有索引视为权威。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some((index.sessions, false));
+        }
+        Err(_) => return None,
+    };
+    let mut files: HashMap<String, SessionFile> = HashMap::new();
+    for bucket in buckets.flatten() {
+        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let entries = match fs::read_dir(bucket.path()) {
+            Ok(entries) => entries,
+            Err(error) => {
+                log::warn!("读取会话桶失败：{}：{error}", bucket.path().display());
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            files.insert(
+                path.to_string_lossy().into_owned(),
+                SessionFile {
+                    path,
+                    modified: modified_of(&metadata),
+                    size: metadata.len(),
+                },
+            );
+        }
+    }
+    let mut changed = false;
+    let mut sessions = Vec::with_capacity(files.len());
+    let mut used: HashSet<String> = HashSet::new();
+    for existing in index.sessions {
+        // 文件已删除、或索引里重复登记的条目丢弃（与全量扫描结果一致）。
+        let Some(file) = files.get(&existing.file) else {
+            changed = true;
+            continue;
+        };
+        if !used.insert(existing.file.clone()) {
+            changed = true;
+            continue;
+        }
+        if existing.size == file.size {
+            sessions.push(existing);
+        } else {
+            changed = true;
+            if let Some(meta) = read_session_meta(file) {
+                sessions.push(meta);
+            }
+        }
+    }
+    // 目录里新增（索引未收录）的文件：只对这些文件读 meta。
+    for (key, file) in &files {
+        if used.contains(key) {
+            continue;
+        }
+        changed = true;
+        if let Some(meta) = read_session_meta(file) {
+            sessions.push(meta);
+        }
+    }
+    Some((sessions, changed))
 }
 
 /// 写回 `sessions-index.json`；失败不影响本次结果，下次冷启动退化为全量扫描。
@@ -433,15 +545,20 @@ fn read_window(file: &mut File, start: u64, len: u64) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn collect_model(line: &str, model: &mut String) {
-    if !line.contains("model_change") {
-        return;
-    }
-    if let Ok(event) = serde_json::from_str::<ModelChange>(line) {
-        if event.kind == "model_change" && !event.model.is_empty() {
-            *model = event.model;
+/// 窗口里最后一条 `model_change`；窗口可能从行中间开始，截断行解析失败自动跳过。
+fn last_model_change(window: &str) -> Option<String> {
+    let mut model = None;
+    for line in window.lines() {
+        if !line.contains("model_change") {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<ModelChange>(line) {
+            if event.kind == "model_change" && !event.model.is_empty() {
+                model = Some(event.model);
+            }
         }
     }
+    model
 }
 
 fn read_session_meta(file: &SessionFile) -> Option<SessionMeta> {
@@ -469,11 +586,8 @@ fn read_session_meta(file: &SessionFile) -> Option<SessionMeta> {
     } else {
         header.timestamp
     };
-    let mut model = String::new();
+    let mut model = last_model_change(&head).unwrap_or_default();
     // 先看头部，再用较靠后的尾部事件覆盖，确保返回最近一次模型切换。
-    for line in head.lines() {
-        collect_model(line, &mut model);
-    }
     let mut tail_len = TAIL_BYTES.min(file.size);
     let (tail, activity) = loop {
         let tail = read_window(&mut handle, file.size - tail_len, tail_len)?;
@@ -483,8 +597,25 @@ fn read_session_meta(file: &SessionFile) -> Option<SessionMeta> {
         }
         tail_len = (tail_len * 2).min(file.size).min(TAIL_SCAN_LIMIT);
     };
-    for line in tail.lines() {
-        collect_model(line, &mut model);
+    if let Some(recent) = last_model_change(&tail) {
+        model = recent;
+    } else if file.size > tail_len {
+        // 大文件末尾只有消息时，最后一条 model_change 可能落在头尾窗口之间：向前扩窗找回最近的模型切换，
+        // 否则会沿用头部最早的那条（新会话初始模型），导致会话列表与重启参数都用错模型。
+        let mut scan = tail_len;
+        loop {
+            scan = (scan * 2).min(file.size);
+            let Some(window) = read_window(&mut handle, file.size - scan, scan) else {
+                break;
+            };
+            if let Some(recent) = last_model_change(&window) {
+                model = recent;
+                break;
+            }
+            if scan >= file.size {
+                break;
+            }
+        }
     }
     let modified = activity.unwrap_or(file.modified);
     Some(SessionMeta {
@@ -556,7 +687,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
-            r#"{"version":7,"sessions":[{"id":"s","title":"","cwd":"F:/demo","file":"s.jsonl","timestamp":"t","modified":2,"size":10},{"id":"old","file":"old.jsonl","modified":1,"size":1}]}"#,
+            r#"{"version":8,"sessions":[{"id":"s","title":"","cwd":"F:/demo","file":"s.jsonl","timestamp":"t","modified":2,"size":10},{"id":"old","file":"old.jsonl","modified":1,"size":1}]}"#,
         )
         .unwrap();
         assert!(has_sessions_index(&dirs));
@@ -607,6 +738,76 @@ mod tests {
         fs::create_dir_all(index.parent().unwrap()).unwrap();
         fs::write(&index, "broken").unwrap();
         assert_eq!(list_sessions(&dirs, 10, false).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn reads_latest_model_change_between_head_and_tail_windows() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        // 头尾两个 64KB 窗口都看不到最后一条 model_change（中段一次切换，末尾只有消息）。
+        let filler = "x".repeat(200 * 1024);
+        let tail = format!(
+            "{filler}\n{{\"type\":\"model_change\",\"model\":\"newest/model\"}}\n{}\n",
+            "y".repeat(200 * 1024)
+        );
+        write_session(&root, "bucket", "a.jsonl", "big", "大文件", 10, &tail);
+        let sessions = list_sessions(&dirs, 10, true).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].model, "newest/model");
+    }
+
+    #[test]
+    fn stale_index_version_is_rescanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let path = sessions_index_path(&dirs).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 旧版本索引里的模型可能是错的：必须作废并重新扫描真实会话目录。
+        fs::write(
+            &path,
+            r#"{"version":7,"sessions":[{"id":"stale","title":"","cwd":"F:/demo","file":"s.jsonl","timestamp":"t","modified":2,"size":10}]}"#,
+        )
+        .unwrap();
+        assert!(list_sessions(&dirs, 10, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn partially_stale_index_refreshes_only_changed_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        let first = write_session(&root, "bucket", "a.jsonl", "a", "会话甲", 100, "");
+        write_session(&root, "bucket", "b.jsonl", "b", "会话乙", 200, "");
+        let sessions = list_sessions(&dirs, 10, true).unwrap();
+        assert_eq!(sessions.len(), 2);
+        let index_path = sessions_index_path(&dirs).unwrap();
+        let before = fs::read_to_string(&index_path).unwrap();
+        // 无变化：走索引快速路径，不改写索引文件。
+        assert_eq!(list_sessions(&dirs, 10, false).unwrap().len(), 2);
+        assert_eq!(fs::read_to_string(&index_path).unwrap(), before);
+
+        // a 追加内容（size 变化 + 新模型），b 不动：索引部分过期 → 增量刷新只重读 a。
+        let mut text = fs::read_to_string(&first).unwrap();
+        text.push_str("{\"type\":\"model_change\",\"model\":\"next/model\"}\n");
+        fs::write(&first, text).unwrap();
+        let sessions = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(sessions.len(), 2);
+        let a = sessions.iter().find(|s| s.id == "a").unwrap();
+        assert_eq!(a.model, "next/model");
+        let b = sessions.iter().find(|s| s.id == "b").unwrap();
+        assert_eq!(b.title, "会话乙");
+        let refreshed = fs::read_to_string(&index_path).unwrap();
+        assert!(refreshed.contains("next/model"));
+
+        // 删除 b、新增 c：增量补齐增删。
+        fs::remove_file(root.join("bucket/b.jsonl")).unwrap();
+        write_session(&root, "bucket", "c.jsonl", "c", "会话丙", 300, "");
+        let sessions = list_sessions(&dirs, 10, false).unwrap();
+        let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"a"));
+        assert!(ids.contains(&"c"));
     }
 
     #[test]
@@ -783,6 +984,42 @@ mod tests {
             sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["c", "b", "a"]
         );
+    }
+
+    #[test]
+    fn stale_index_is_rescanned_when_existing_session_appends() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        let path = write_session(
+            &root,
+            "bucket",
+            "a.jsonl",
+            "a",
+            "A",
+            1_800_000_000,
+            "{\"type\":\"message\",\"id\":\"m1\",\"timestamp\":\"2026-12-21T03:12:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"旧\"}}\n",
+        );
+        let expected_old = chrono::DateTime::parse_from_rfc3339("2026-12-21T03:12:00.000Z")
+            .unwrap()
+            .timestamp_millis() as f64
+            / 1000.0;
+        assert_eq!(list_sessions(&dirs, 10, false).unwrap()[0].modified, expected_old);
+        // 向已存在的会话文件追加内容：桶目录 mtime 不变，但活动时间必须刷新。
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write as _;
+        writeln!(
+            file,
+            "{{\"type\":\"message\",\"id\":\"m2\",\"timestamp\":\"2026-12-22T03:12:00.000Z\",\"message\":{{\"role\":\"assistant\",\"content\":\"新\"}}}}"
+        )
+        .unwrap();
+        drop(file);
+        let expected_new = chrono::DateTime::parse_from_rfc3339("2026-12-22T03:12:00.000Z")
+            .unwrap()
+            .timestamp_millis() as f64
+            / 1000.0;
+        let sessions = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(sessions[0].modified, expected_new);
     }
 
     #[test]

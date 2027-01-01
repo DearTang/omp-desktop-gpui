@@ -217,7 +217,14 @@ fn paint_arc(
             px(center.y.as_f32() + radius * angle.sin()),
         )
     };
-    let mut path = my_gpui_kit::PathBuilder::stroke(px(stroke));
+    // 方案 A「紧邻双环」：进度弧圆头收尾。
+    let mut path = my_gpui_kit::PathBuilder::stroke(px(stroke)).with_style(
+        my_gpui_kit::PathStyle::Stroke(my_gpui_kit::StrokeOptions {
+            line_width: stroke,
+            line_cap: my_gpui_kit::LineCap::Round,
+            ..Default::default()
+        }),
+    );
     path.move_to(at(start));
     path.arc_to(
         point(px(radius), px(radius)),
@@ -285,17 +292,37 @@ fn pulse_level(phase: f32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UsageTone {
     Idle,
-    Accent,
+    Ok,
     Warning,
     Danger,
+}
+
+/// 用量分档固定配色（绿 / 黄 / 红）：浅一档给外环与面板，深一档给内环。
+fn tone_colors(tone: UsageTone) -> Option<(my_gpui_kit::Hsla, my_gpui_kit::Hsla)> {
+    let (light, dark) = match tone {
+        UsageTone::Idle => return None,
+        UsageTone::Ok => (0x34d399, 0x10b981),
+        UsageTone::Warning => (0xfbbf24, 0xf59e0b),
+        UsageTone::Danger => (0xfb7185, 0xf43f5e),
+    };
+    Some((my_gpui_kit::rgb(light).into(), my_gpui_kit::rgb(dark).into()))
 }
 
 fn tone_color(tone: UsageTone, p: my_gpui_kit::Palette) -> my_gpui_kit::Hsla {
     match tone {
         UsageTone::Idle => p.text_tertiary,
-        UsageTone::Accent => p.accent,
-        UsageTone::Warning => p.warning,
-        UsageTone::Danger => p.danger,
+        _ => tone_colors(tone)
+            .map(|(light, _)| light)
+            .unwrap_or(p.accent),
+    }
+}
+
+/// 悬浮球环色：外环浅一档、内环深一档。
+fn ring_tone_color(tone: UsageTone, inner: bool) -> my_gpui_kit::Hsla {
+    match tone_colors(tone) {
+        Some((_, dark)) if inner => dark,
+        Some((light, _)) => light,
+        None => my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.55),
     }
 }
 
@@ -309,12 +336,12 @@ fn metric_percent(metric: &QuotaMetric) -> Option<f64> {
         .map(|percent| percent.clamp(0.0, 100.0))
 }
 
-fn usage_tone(percent: Option<f64>) -> UsageTone {
+fn usage_tone(percent: Option<f64>, warn_at: f64, danger_at: f64) -> UsageTone {
     match percent {
         None => UsageTone::Idle,
-        Some(percent) if percent >= 90.0 => UsageTone::Danger,
-        Some(percent) if percent >= 70.0 => UsageTone::Warning,
-        Some(_) => UsageTone::Accent,
+        Some(percent) if percent >= danger_at => UsageTone::Danger,
+        Some(percent) if percent >= warn_at => UsageTone::Warning,
+        Some(_) => UsageTone::Ok,
     }
 }
 
@@ -1270,6 +1297,68 @@ impl FloatBallView {
     }
 }
 
+/// 球心百分比：外圈值在上、内圈值在下（单圈时只有一行）。
+fn ball_center_label(outer: f32, inner: Option<f32>) -> impl IntoElement {
+    div()
+        .id("float-ball-center")
+        .test_support()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(1.0))
+        .font_family(crate::MONO_FONT_FAMILY)
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.95))
+                        .child(format!("{}", outer.round() as i64)),
+                )
+                .child(
+                    div()
+                        .text_size(px(7.0))
+                        .line_height(px(7.0))
+                        .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.6))
+                        .child("%"),
+                ),
+        )
+        .when_some(inner, |column, inner| {
+            column.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(1.0))
+                    .opacity(0.82)
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.95))
+                            .child(format!("{}", inner.round() as i64)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(6.0))
+                            .line_height(px(6.0))
+                            .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.5))
+                            .child("%"),
+                    ),
+            )
+        })
+}
+
 /// 只有脉冲实际可见时才需要推进动画与重绘。
 fn should_animate_pulse(hovered: bool, panel_open: bool, pinned: bool, dragging: bool) -> bool {
     hovered || panel_open || pinned || dragging
@@ -1318,8 +1407,15 @@ impl Render for FloatBallView {
         } else {
             1.0
         };
-        let default_model = self.settings.read(cx).values.default_model.clone();
-        let display_mode = self.settings.read(cx).values.floating_quota_display.clone();
+        let (default_model, display_mode, warn_at, danger_at) = {
+            let values = &self.settings.read(cx).values;
+            (
+                values.default_model.clone(),
+                values.floating_quota_display.clone(),
+                values.floating_warn_threshold as f64,
+                values.floating_danger_threshold as f64,
+            )
+        };
         let ring_items: Vec<(f32, f32, UsageTone)> = {
             let store = self.quota.read(cx);
             store
@@ -1332,7 +1428,7 @@ impl Render for FloatBallView {
                             (
                                 ring_share(metric, &display_mode),
                                 ring_display_percent(metric, &display_mode) as f32,
-                                usage_tone(metric_percent(metric)),
+                                usage_tone(metric_percent(metric), warn_at, danger_at),
                             )
                         })
                         .collect()
@@ -1359,14 +1455,11 @@ impl Render for FloatBallView {
         } else {
             let outer = ring_items[0];
             let inner = ring_items.get(1).copied();
-            let track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.18);
-            let ball_palette = p;
-            let ball_tone = |tone: UsageTone| match tone {
-                UsageTone::Idle => my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.55),
-                _ => tone_color(tone, ball_palette),
-            };
-            let outer_color = ball_tone(outer.2);
-            let inner_color = inner.map(|item| ball_tone(item.2));
+            // 方案 A「紧邻双环」：等宽 3px、间距 1.9px；外环浅一档、内环深一档。
+            let outer_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.14);
+            let inner_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.11);
+            let outer_color = ring_tone_color(outer.2, false);
+            let inner_color = inner.map(|item| ring_tone_color(item.2, true));
             div()
                 .relative()
                 .size_full()
@@ -1377,40 +1470,15 @@ impl Render for FloatBallView {
                             px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
                             px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
                         );
-                        paint_ring(window, center, 21.0, 3.5, 1.0, track);
-                        paint_ring(window, center, 21.0, 3.5, outer.0, outer_color);
+                        paint_ring(window, center, 20.2, 3.0, 1.0, outer_track);
+                        paint_ring(window, center, 20.2, 3.0, outer.0, outer_color);
                         if let (Some(inner), Some(inner_color)) = (inner, inner_color) {
-                            paint_ring(window, center, 14.5, 2.5, 1.0, track);
-                            paint_ring(window, center, 14.5, 2.5, inner.0, inner_color);
+                            paint_ring(window, center, 15.3, 3.0, 1.0, inner_track);
+                            paint_ring(window, center, 15.3, 3.0, inner.0, inner_color);
                         }
                     },
                 ).size_full())
-                .child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.95))
-                                .child(format!("{}%", outer.1.round() as i64)),
-                        )
-                        .when_some(inner, |column, inner| {
-                            column.child(
-                                div()
-                                    .text_size(px(9.0))
-                                    .line_height(px(10.0))
-                                    .text_color(my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.72))
-                                    .child(format!("{}%", inner.1.round() as i64)),
-                            )
-                        }),
-                )
+                .child(ball_center_label(outer.1, inner.map(|item| item.1)))
                 .into_any_element()
         };
         let pinned = self.pinned;
@@ -1529,8 +1597,15 @@ impl Render for FloatBallPanelView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = my_gpui_kit::palette(cx);
         let pinned = self.state.borrow().pinned;
-        let default_model = self.settings.read(cx).values.default_model.clone();
-        let display_mode = self.settings.read(cx).values.floating_quota_display.clone();
+        let (default_model, display_mode, warn_at, danger_at) = {
+            let values = &self.settings.read(cx).values;
+            (
+                values.default_model.clone(),
+                values.floating_quota_display.clone(),
+                values.floating_warn_threshold as f64,
+                values.floating_danger_threshold as f64,
+            )
+        };
         let loading = self.quota.read(cx).loading();
         let snapshots: Vec<QuotaSnapshot> = self
             .quota
@@ -1676,7 +1751,7 @@ impl Render for FloatBallPanelView {
                     }
                     for metric in metrics {
                         let percent = metric_percent(metric);
-                        let tone = usage_tone(percent);
+                        let tone = usage_tone(percent, warn_at, danger_at);
                         let color = tone_color(tone, p);
                         let share = ring_share(metric, &display_mode);
                         let value_color = match tone {
@@ -1754,7 +1829,7 @@ impl Render for FloatBallPanelView {
                                 .child("补充指标"),
                         );
                         for metric in sort_metrics(&snapshot.supplements) {
-                            let tone = usage_tone(metric_percent(metric));
+                            let tone = usage_tone(metric_percent(metric), warn_at, danger_at);
                             let value_color = match tone {
                                 UsageTone::Idle => p.text_secondary,
                                 _ => tone_color(tone, p),
@@ -2034,11 +2109,25 @@ mod tests {
     }
 
     #[test]
-    fn usage_tone_thresholds_follow_used_percent() {
-        assert_eq!(usage_tone(None), UsageTone::Idle);
-        assert_eq!(usage_tone(Some(69.9)), UsageTone::Accent);
-        assert_eq!(usage_tone(Some(70.0)), UsageTone::Warning);
-        assert_eq!(usage_tone(Some(90.0)), UsageTone::Danger);
+    fn usage_tone_thresholds_follow_configured_boundaries() {
+        assert_eq!(usage_tone(None, 70.0, 90.0), UsageTone::Idle);
+        assert_eq!(usage_tone(Some(69.9), 70.0, 90.0), UsageTone::Ok);
+        assert_eq!(usage_tone(Some(70.0), 70.0, 90.0), UsageTone::Warning);
+        assert_eq!(usage_tone(Some(90.0), 70.0, 90.0), UsageTone::Danger);
+        assert_eq!(usage_tone(Some(59.9), 60.0, 85.0), UsageTone::Ok);
+        assert_eq!(usage_tone(Some(64.0), 60.0, 85.0), UsageTone::Warning);
+        assert_eq!(usage_tone(Some(88.0), 60.0, 85.0), UsageTone::Danger);
+    }
+
+    #[test]
+    fn tone_colors_map_green_yellow_red_with_darker_inner_ring() {
+        for tone in [UsageTone::Ok, UsageTone::Warning, UsageTone::Danger] {
+            let (light, dark) = tone_colors(tone).expect("有数据的档位必须有配色");
+            assert_ne!(light, dark);
+            assert_eq!(ring_tone_color(tone, false), light);
+            assert_eq!(ring_tone_color(tone, true), dark);
+        }
+        assert!(tone_colors(UsageTone::Idle).is_none());
     }
 
     #[test]
@@ -2113,5 +2202,42 @@ mod tests {
         let ball = ball_bounds_of(window);
         assert_eq!(ball.origin, point(px(106.0), px(206.0)));
         assert_eq!(ball.size, size(px(52.0), px(52.0)));
+    }
+
+    struct CenterLabelHarness {
+        outer: f32,
+        inner: Option<f32>,
+    }
+
+    impl Render for CenterLabelHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(ball_center_label(self.outer, self.inner))
+        }
+    }
+
+    #[my_gpui_kit::test]
+    fn center_label_covers_the_ball_instead_of_flowing_below_it(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::{
+            AnyWindowHandle, test::TestQueryExt as _, test::TestWindowExt as _,
+        };
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(52.0), px(52.0)), |_, _| CenterLabelHarness {
+                outer: 17.0,
+                inner: Some(4.0),
+            })
+            .into();
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = window.find("float-ball-center").bounds();
+            assert_eq!(bounds.origin, point(px(0.0), px(0.0)));
+            assert_eq!(bounds.size, size(px(52.0), px(52.0)));
+        })
+        .unwrap();
     }
 }

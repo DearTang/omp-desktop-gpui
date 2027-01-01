@@ -33,6 +33,7 @@ pub enum SettingsEvent {
     SidebarCollapsed(bool),
     TerminalDockHeight(f32),
     UsageVisible(bool),
+    UsageHideDetails(bool),
     UsageTheme(String),
     DoneNotice(bool),
     AskTimeoutEnabled(bool),
@@ -677,6 +678,7 @@ impl SettingsState {
                 self.values.terminal_dock_height = *value;
             }
             SettingsEvent::UsageVisible(value) => self.values.usage_visible = *value,
+            SettingsEvent::UsageHideDetails(value) => self.values.usage_hide_details = *value,
             SettingsEvent::UsageTheme(value) => self.values.usage_theme = value.clone(),
             SettingsEvent::DoneNotice(value) => self.values.done_notice_enabled = *value,
             SettingsEvent::AskTimeoutEnabled(value) => self.values.ask_timeout_enabled = *value,
@@ -1098,6 +1100,9 @@ impl SettingsState {
             "appearance.layout.processDisplay" => {
                 self.values.process_display = value.to_string()
             }
+            "appearance.layout.detailsDefault" => {
+                self.values.details_default = value.to_string()
+            }
             _ => {}
         }
     }
@@ -1120,12 +1125,32 @@ impl SettingsState {
         match id {
             "general.runtime.idleExitMinutes" => self.values.idle_exit_minutes = value.round() as i64,
             "general.runtime.maxSessions" => self.values.max_sessions = value.round() as i64,
-            "general.runtime.memoryThreshold" => self.values.memory_threshold = value.round() as i64,
+            "general.runtime.memoryThreshold" => {
+                self.values.memory_threshold_gb = value.round().clamp(1.0, 32.0) as i64
+            }
             "appearance.typography.opacity" => self.values.opacity = value as f32,
             "appearance.typography.popupOpacity" => self.values.popup_opacity = value as f32,
             "appearance.window.frost" => self.values.frost = value as f32,
             "appearance.window.backgroundIntensity" => {
                 self.values.background_intensity = value as f32
+            }
+            "appearance.floating.warnThreshold" => {
+                let warn = value.round().clamp(1.0, 99.0) as i64;
+                self.values.floating_warn_threshold = warn;
+                if self.values.floating_danger_threshold <= warn {
+                    // 阈值滑块步长为 5，联动值也对齐到 5 的倍数。
+                    self.values.floating_danger_threshold =
+                        (((warn / 5) + 1) * 5).min(100);
+                }
+            }
+            "appearance.floating.dangerThreshold" => {
+                let danger = value.round().clamp(2.0, 100.0) as i64;
+                self.values.floating_danger_threshold = danger;
+                if self.values.floating_warn_threshold >= danger {
+                    // 阈值滑块步长为 5，联动值也对齐到 5 的倍数。
+                    self.values.floating_warn_threshold =
+                        (((danger - 1) / 5) * 5).max(1);
+                }
             }
             _ => {}
         }
@@ -1329,10 +1354,10 @@ impl SettingsState {
             }
             "liveSessionMemoryThresholdGb" => {
                 let threshold = number(value).round() as i64;
-                if !(10..=100).contains(&threshold) {
-                    return Err("会话内存阈值必须在 10 到 100 之间".into());
+                if !(1..=32).contains(&threshold) {
+                    return Err("内存阈值必须在 1 到 32 GB 之间".into());
                 }
-                self.values.memory_threshold = threshold;
+                self.values.memory_threshold_gb = threshold;
             }
             "promptHistoryLimit" => {
                 self.values.recycle_prompt_history_limit = number(value).max(0.0) as u32
@@ -2508,7 +2533,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 58);
+        assert_eq!(count, 63);
     }
 
     #[my_gpui_kit::test]
@@ -2545,6 +2570,13 @@ mod tests {
                 ),
                 cx,
             );
+            state.on_event(
+                SettingsEvent::SetString(
+                    "appearance.layout.detailsDefault".into(),
+                    "expanded".into(),
+                ),
+                cx,
+            );
             assert_eq!(state.values.accent, "blue");
             assert_eq!(state.values.accent_hue, 210.0);
             assert!(state.values.autostart);
@@ -2555,6 +2587,7 @@ mod tests {
             );
             assert_eq!(state.values.prose_theme, "serif");
             assert_eq!(state.values.process_display, "compact");
+            assert_eq!(state.values.details_default, "expanded");
             assert!(state.error.is_none());
         });
         let loaded = store::load(&dirs).unwrap();
@@ -2563,6 +2596,7 @@ mod tests {
         assert_eq!(loaded.max_sessions, 4);
         assert_eq!(loaded.prose_theme, "serif");
         assert_eq!(loaded.process_display, "compact");
+        assert_eq!(loaded.details_default, "expanded");
     }
 
     #[my_gpui_kit::test]

@@ -16,6 +16,7 @@ pub mod connection_banner;
 pub mod dialogs;
 pub mod events;
 pub mod extension_widgets;
+pub mod file_dialog_backend;
 pub mod file_tree_panel;
 pub mod flow_panel;
 pub mod float_ball;

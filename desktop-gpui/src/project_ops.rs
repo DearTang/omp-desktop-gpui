@@ -63,12 +63,45 @@ pub struct WorktreeRemovalConditions {
     pub has_sessions: bool,
 }
 
+thread_local! {
+    /// 测试隔离用的线程级环境覆盖（键, 值）：只作用于本线程发起的 git 子进程与 `dirs_home`，
+    /// 不改进程全局环境（并行测试下 set_var 会污染其它用例）。
+    static SCOPED_ENV: std::cell::RefCell<Vec<(&'static str, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn apply_scoped_env(command: &mut Command) {
+    SCOPED_ENV.with(|overrides| {
+        for (key, value) in overrides.borrow().iter() {
+            match value {
+                Some(value) => {
+                    command.env(key, value);
+                }
+                None => {
+                    command.env_remove(key);
+                }
+            }
+        }
+    });
+}
+
+/// 读取线程级覆盖（优先）或进程环境变量。
+fn scoped_env_var(key: &str) -> Option<String> {
+    SCOPED_ENV.with(|overrides| {
+        if let Some((_, value)) = overrides.borrow().iter().rev().find(|(name, _)| *name == key) {
+            return value.clone();
+        }
+        std::env::var(key).ok()
+    })
+}
+
 fn git(cwd: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     command
         .current_dir(cwd)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    apply_scoped_env(&mut command);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     command
@@ -82,6 +115,7 @@ fn git_at(root: &Path, args: &[String]) -> Result<std::process::Output, String> 
         .current_dir(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0");
+    apply_scoped_env(&mut command);
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
     command
@@ -738,34 +772,29 @@ pub fn switch_branch(workspace: &str, branch: &str) -> Result<(), String> {
 }
 
 fn dirs_home() -> Result<PathBuf, String> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+    scoped_env_var("USERPROFILE")
         .filter(|value| !value.is_empty())
+        .or_else(|| scoped_env_var("HOME").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
         .ok_or_else(|| "无法确定用户目录，无法创建 worktree".into())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use std::ffi::OsString;
     use std::sync::{LazyLock, Mutex, MutexGuard};
 
     static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct EnvGuard {
         _lock: MutexGuard<'static, ()>,
-        previous: Vec<(&'static str, Option<OsString>)>,
+        previous: Vec<(&'static str, Option<String>)>,
     }
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
-            for (key, value) in self.previous.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
+            let previous = std::mem::take(&mut self.previous);
+            SCOPED_ENV.with(|overrides| *overrides.borrow_mut() = previous);
         }
     }
 
@@ -782,38 +811,31 @@ mod tests {
         (temp, path)
     }
 
-    fn isolated_env(home: &Path) -> EnvGuard {
-        let lock = ENV_LOCK
+    /// 全局环境变量锁：所有会改写 GIT_*/HOME 环境变量或调用 `git` 子进程的测试都必须持有，
+    /// 否则并行全量测试下 `valid_branch` 的 `git check-ref-format` 会被别的测试改坏的
+    /// `GIT_DIR` 等变量影响（workbench 分支校验用例曾因此随机失败）。
+    pub(crate) fn env_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keys = [
-            "GIT_CONFIG_NOSYSTEM",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "USERPROFILE",
-            "HOME",
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn isolated_env(home: &Path) -> EnvGuard {
+        let lock = env_lock();
+        let previous = SCOPED_ENV.with(|overrides| overrides.borrow().clone());
+        let home = home.to_string_lossy().into_owned();
+        let settings: Vec<(&'static str, Option<String>)> = vec![
+            ("GIT_CONFIG_NOSYSTEM", Some("1".into())),
+            ("GIT_CONFIG_GLOBAL", Some(String::new())),
+            ("GIT_DIR", None),
+            ("GIT_WORK_TREE", None),
+            ("GIT_INDEX_FILE", None),
+            ("GIT_OBJECT_DIRECTORY", None),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES", None),
+            ("USERPROFILE", Some(home.clone())),
+            ("HOME", Some(home)),
         ];
-        let previous = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect::<Vec<_>>();
-        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-        std::env::set_var("GIT_CONFIG_GLOBAL", "");
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("USERPROFILE", home);
-        std::env::set_var("HOME", home);
+        SCOPED_ENV.with(|overrides| *overrides.borrow_mut() = settings);
         EnvGuard {
             _lock: lock,
             previous,

@@ -651,11 +651,11 @@ fn capacity_line(used: u64, window: Option<u64>, percent: Option<f64>) -> String
         })
 }
 
-/// 输出速度「均 X tok/s ｜ 现 Y tok/s」（Tauri tokensPerSecondAvgShort / NowShort）。
+/// 输出速度「平均 X tok/s ｜ 实时 Y tok/s」（Tauri tokensPerSecondAvgShort / NowShort）。
 fn speed_line(summary: &ContextSummary) -> String {
     [
-        summary.average_speed.filter(|speed| *speed > 0.0).map(|speed| ("均", speed)),
-        summary.speed.filter(|speed| *speed > 0.0).map(|speed| ("现", speed)),
+        summary.average_speed.filter(|speed| *speed > 0.0).map(|speed| ("平均", speed)),
+        summary.speed.filter(|speed| *speed > 0.0).map(|speed| ("实时", speed)),
     ]
     .into_iter()
     .flatten()
@@ -1277,9 +1277,9 @@ mod tests {
         let mut summary = ContextSummary::default();
         assert_eq!(speed_line(&summary), "");
         summary.average_speed = Some(40.0);
-        assert_eq!(speed_line(&summary), "均 40 tok/s");
+        assert_eq!(speed_line(&summary), "平均 40 tok/s");
         summary.speed = Some(54.0);
-        assert_eq!(speed_line(&summary), "均 40 tok/s ｜ 现 54 tok/s");
+        assert_eq!(speed_line(&summary), "平均 40 tok/s ｜ 实时 54 tok/s");
     }
 
     #[test]

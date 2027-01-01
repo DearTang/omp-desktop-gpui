@@ -8,6 +8,7 @@ pub mod model;
 pub mod models_view;
 pub mod prompts_view;
 pub mod reliability;
+pub mod slider;
 pub mod state;
 pub mod store;
 pub mod usage_view;

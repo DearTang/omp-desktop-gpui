@@ -6,6 +6,7 @@ use my_gpui_kit::{
 use super::{
     model::Catalog,
     reliability::{AutoSwitchKind, FallbackMode},
+    slider,
     state::{chain_input_id, rule_input_id, window_input_id, SettingsEvent, SettingsState},
 };
 
@@ -60,13 +61,16 @@ pub fn render_field(
                 })
                 .into_any_element()
         }
-        "appearance.theme.accentHue" => my_gpui_kit::MySlider::new("setting-accent-hue")
-            .min(0.0)
-            .max(360.0)
-            .step(1.0)
-            .value(state.values.accent_hue)
-            .suffix("°")
-            .on_change({
+        "appearance.theme.accentHue" => slider::scale_slider(
+            "setting-accent-hue",
+            state.values.accent_hue,
+            0.0,
+            360.0,
+            10.0,
+            "°",
+            false,
+            &p,
+            {
                 let entity = entity.clone();
                 move |value, _, cx| {
                     if let Some(entity) = entity.upgrade() {
@@ -75,15 +79,18 @@ pub fn render_field(
                         });
                     }
                 }
-            })
-            .into_any_element(),
-        "appearance.typography.fontSize" => my_gpui_kit::MySlider::new("setting-font-scale")
-            .min(0.5)
-            .max(2.0)
-            .step(0.05)
-            .value(state.values.font_size_scale)
-            .suffix("×")
-            .on_change({
+            },
+        ),
+        "appearance.typography.fontSize" => slider::scale_slider(
+            "setting-font-scale",
+            state.values.font_size_scale,
+            0.5,
+            2.0,
+            0.05,
+            "×",
+            false,
+            &p,
+            {
                 let entity = entity.clone();
                 move |value, _, cx| {
                     if let Some(entity) = entity.upgrade() {
@@ -92,27 +99,28 @@ pub fn render_field(
                         });
                     }
                 }
-            })
-            .into_any_element(),
-        "appearance.typography.sessionFontSize" => {
-            my_gpui_kit::MySlider::new("setting-session-font-size")
-                .min(10.0)
-                .max(32.0)
-                .step(1.0)
-                .value(state.values.session_font_size)
-                .suffix("px")
-                .on_change({
-                    let entity = entity.clone();
-                    move |value, _, cx| {
-                        if let Some(entity) = entity.upgrade() {
-                            entity.update(cx, |this, cx| {
-                                this.on_event(SettingsEvent::SessionFontSize(value), cx)
-                            });
-                        }
+            },
+        ),
+        "appearance.typography.sessionFontSize" => slider::scale_slider(
+            "setting-session-font-size",
+            state.values.session_font_size,
+            10.0,
+            32.0,
+            1.0,
+            "px",
+            false,
+            &p,
+            {
+                let entity = entity.clone();
+                move |value, _, cx| {
+                    if let Some(entity) = entity.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.on_event(SettingsEvent::SessionFontSize(value), cx)
+                        });
                     }
-                })
-                .into_any_element()
-        }
+                }
+            },
+        ),
         "appearance.typography.motion" => my_gpui_kit::MyToggle::new("setting-motion")
             .checked(state.values.motion)
             .label("启用界面动效")
@@ -128,13 +136,16 @@ pub fn render_field(
             })
             .into_any_element(),
         "appearance.layout.split" => {
-            let split = my_gpui_kit::MySlider::new("setting-split")
-                .min(20.0)
-                .max(60.0)
-                .step(1.0)
-                .value(state.values.side_window_split)
-                .suffix("%")
-                .on_change({
+            let split = slider::scale_slider(
+                "setting-split",
+                state.values.side_window_split,
+                20.0,
+                60.0,
+                1.0,
+                "%",
+                false,
+                &p,
+                {
                     let entity = entity.clone();
                     move |value, _, cx| {
                         if let Some(entity) = entity.upgrade() {
@@ -143,8 +154,8 @@ pub fn render_field(
                             });
                         }
                     }
-                })
-                .into_any_element();
+                },
+            );
             return field_row(id, label, description, split, p, selected);
         }
         "appearance.layout.usageWidget" => my_gpui_kit::MyToggle::new("setting-usage-visible")
@@ -156,6 +167,20 @@ pub fn render_field(
                     if let Some(entity) = entity.upgrade() {
                         entity.update(cx, |this, cx| {
                             this.on_event(SettingsEvent::UsageVisible(value), cx)
+                        });
+                    }
+                }
+            })
+            .into_any_element(),
+        "appearance.layout.usageHideDetails" => my_gpui_kit::MyToggle::new("setting-usage-hide-details")
+            .checked(state.values.usage_hide_details)
+            .label("隐藏具体用量列表")
+            .on_change({
+                let entity = entity.clone();
+                move |value, _, cx| {
+                    if let Some(entity) = entity.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.on_event(SettingsEvent::UsageHideDetails(value), cx)
                         });
                     }
                 }
@@ -204,6 +229,38 @@ pub fn render_field(
                                 this.on_event(
                                     SettingsEvent::SetString(
                                         "appearance.layout.processDisplay".into(),
+                                        value.into(),
+                                    ),
+                                    cx,
+                                )
+                            });
+                        }
+                    }
+                })
+                .into_any_element()
+        }
+        "appearance.layout.detailsDefault" => {
+            const OPTIONS: [(&str, &str); 2] = [("collapsed", "收起"), ("expanded", "展开")];
+            let index = if state.values.details_default == "expanded" {
+                1
+            } else {
+                0
+            };
+            let mut select = my_gpui_kit::MySelect::new("setting-details-default");
+            for (value, label) in OPTIONS {
+                select = select.option(value, label);
+            }
+            select
+                .selected(Some(index))
+                .on_change({
+                    let entity = entity.clone();
+                    move |index, _, cx| {
+                        let value = OPTIONS[index].0;
+                        if let Some(entity) = entity.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.on_event(
+                                    SettingsEvent::SetString(
+                                        "appearance.layout.detailsDefault".into(),
                                         value.into(),
                                     ),
                                     cx,
@@ -295,26 +352,26 @@ pub fn render_field(
                 }
             })
             .into_any_element(),
-        "general.runtime.askTimeoutMinutes" => {
-            my_gpui_kit::MySlider::new("setting-ask-timeout-minutes")
-                .min(1.0)
-                .max(30.0)
-                .step(1.0)
-                .value(state.values.ask_timeout_minutes as f32)
-                .suffix("分钟")
-                .disabled(!state.values.ask_timeout_enabled)
-                .on_change({
-                    let entity = entity.clone();
-                    move |value, _, cx| {
-                        if let Some(entity) = entity.upgrade() {
-                            entity.update(cx, |this, cx| {
-                                this.on_event(SettingsEvent::AskTimeoutMinutes(value as i64), cx)
-                            });
-                        }
+        "general.runtime.askTimeoutMinutes" => slider::scale_slider(
+            "setting-ask-timeout-minutes",
+            state.values.ask_timeout_minutes as f32,
+            1.0,
+            30.0,
+            1.0,
+            "分钟",
+            !state.values.ask_timeout_enabled,
+            &p,
+            {
+                let entity = entity.clone();
+                move |value, _, cx| {
+                    if let Some(entity) = entity.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.on_event(SettingsEvent::AskTimeoutMinutes(value as i64), cx)
+                        });
                     }
-                })
-                .into_any_element()
-        }
+                }
+            },
+        ),
         "general.notifications.done" => my_gpui_kit::MyToggle::new("setting-done-notice")
             .checked(state.values.done_notice_enabled)
             .label("完成提醒")
@@ -350,13 +407,16 @@ pub fn render_field(
             "block-rules",
             "每行一条关键字或 /正则/flags",
         ),
-        "model.reliability.retryAttempts" => my_gpui_kit::MySlider::new("setting-retry-attempts")
-            .min(1.0)
-            .max(5.0)
-            .step(1.0)
-            .value(state.reliability_draft.retry_max_attempts as f32)
-            .suffix("次")
-            .on_change({
+        "model.reliability.retryAttempts" => slider::scale_slider(
+            "setting-retry-attempts",
+            state.reliability_draft.retry_max_attempts as f32,
+            1.0,
+            5.0,
+            1.0,
+            "次",
+            false,
+            &p,
+            {
                 let entity = entity.clone();
                 move |value, _, cx| {
                     if let Some(entity) = entity.upgrade() {
@@ -365,15 +425,18 @@ pub fn render_field(
                         });
                     }
                 }
-            })
-            .into_any_element(),
-        "model.reliability.retryInterval" => my_gpui_kit::MySlider::new("setting-retry-interval")
-            .min(1.0)
-            .max(10.0)
-            .step(1.0)
-            .value(state.reliability_draft.retry_interval_seconds as f32)
-            .suffix("秒")
-            .on_change({
+            },
+        ),
+        "model.reliability.retryInterval" => slider::scale_slider(
+            "setting-retry-interval",
+            state.reliability_draft.retry_interval_seconds as f32,
+            1.0,
+            10.0,
+            1.0,
+            "秒",
+            false,
+            &p,
+            {
                 let entity = entity.clone();
                 move |value, _, cx| {
                     if let Some(entity) = entity.upgrade() {
@@ -382,8 +445,8 @@ pub fn render_field(
                         });
                     }
                 }
-            })
-            .into_any_element(),
+            },
+        ),
         "model.reliability.fallbackEnabled" => reliability_toggle(
             &entity,
             "fallbackEnabled",
@@ -597,10 +660,11 @@ pub fn render_field(
             &entity,
             id,
             state.values.idle_exit_minutes as f64,
-            1.0,
-            1440.0,
-            1.0,
+            5.0,
+            240.0,
+            5.0,
             " 分钟",
+            &p,
         ),
         "general.runtime.crossSession" => toggle_control(
             state,
@@ -631,19 +695,21 @@ pub fn render_field(
             id,
             state.values.max_sessions as f64,
             1.0,
-            64.0,
+            32.0,
             1.0,
             " 个",
+            &p,
         ),
         "general.runtime.memoryThreshold" => slider_control(
             state,
             &entity,
             id,
-            state.values.memory_threshold as f64,
-            10.0,
-            100.0,
-            5.0,
-            "%",
+            state.values.memory_threshold_gb as f64,
+            1.0,
+            32.0,
+            1.0,
+            " GB",
+            &p,
         ),
         "general.shortcuts.search"
         | "general.shortcuts.newSession"
@@ -733,6 +799,7 @@ pub fn render_field(
             1.0,
             0.05,
             "×",
+            &p,
         ),
         "appearance.typography.popupOpacity" => slider_control(
             state,
@@ -743,6 +810,7 @@ pub fn render_field(
             1.0,
             0.05,
             "×",
+            &p,
         ),
         "appearance.layout.infoBar" => toggle_control(
             state,
@@ -769,6 +837,7 @@ pub fn render_field(
             100.0,
             5.0,
             "%",
+            &p,
         ),
         "appearance.window.backgroundMode" => select_control(
             state,
@@ -854,6 +923,7 @@ pub fn render_field(
             100.0,
             5.0,
             "%",
+            &p,
         ),
         "appearance.floating.ball" => toggle_control(
             state,
@@ -886,6 +956,28 @@ pub fn render_field(
                 })
                 .into_any_element()
         }
+        "appearance.floating.warnThreshold" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.floating_warn_threshold as f64,
+            5.0,
+            95.0,
+            5.0,
+            "%",
+            &p,
+        ),
+        "appearance.floating.dangerThreshold" => slider_control(
+            state,
+            &entity,
+            id,
+            state.values.floating_danger_threshold as f64,
+            10.0,
+            100.0,
+            5.0,
+            "%",
+            &p,
+        ),
         _ => unavailable(id).into_any_element(),
     };
     field_row(id, label, description, body, p, selected)
@@ -971,28 +1063,30 @@ fn slider_control(
     max: f64,
     step: f64,
     suffix: &'static str,
+    p: &my_gpui_kit::theme::Palette,
 ) -> my_gpui_kit::AnyElement {
     let field_id = id.to_string();
-    my_gpui_kit::MySlider::new(format!("setting-slider-{id}"))
-        .min(min as f32)
-        .max(max as f32)
-        .step(step as f32)
-        .value(value as f32)
-        .suffix(suffix)
-        .on_change({
-            let entity = entity.clone();
-            move |value, _, cx| {
-                if let Some(entity) = entity.upgrade() {
-                    entity.update(cx, |this, cx| {
-                        this.on_event(
-                            SettingsEvent::SetNumber(field_id.clone(), value as f64),
-                            cx,
-                        )
-                    });
-                }
+    let entity = (*entity).clone();
+    slider::scale_slider(
+        format!("setting-slider-{id}"),
+        value as f32,
+        min as f32,
+        max as f32,
+        step as f32,
+        suffix,
+        false,
+        p,
+        move |value, _, cx| {
+            if let Some(entity) = entity.upgrade() {
+                entity.update(cx, |this, cx| {
+                    this.on_event(
+                        SettingsEvent::SetNumber(field_id.clone(), value as f64),
+                        cx,
+                    )
+                });
             }
-        })
-        .into_any_element()
+        },
+    )
 }
 
 fn reliability_toggle(

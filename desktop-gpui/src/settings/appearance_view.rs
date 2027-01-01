@@ -77,7 +77,7 @@ pub fn render_page(
         }
         "appearance.floating" => {
             content = content.child(note(
-                "悬浮球为独立 64×64 透明置顶小窗：拖拽移动（位置落盘）、悬停显示配额面板、单击固定/取消固定、双击唤起主界面、右键菜单可隐藏。配额每 30 秒自动刷新，球心双环展示主配额源前两档占比，面板可切换配额源并查看各档用量与补充指标。",
+                "悬浮球为独立 64×64 透明置顶小窗：拖拽移动（位置落盘）、悬停显示配额面板、单击固定/取消固定、双击唤起主界面、右键菜单可隐藏。配额每 30 秒自动刷新，球心等宽紧邻双环展示主配额源前两档占比（外环浅、内环深；正常绿 / 告警黄 / 严重红，阈值可配），面板可切换配额源并查看各档用量与补充指标。",
                 p,
             ));
         }
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn pet_fields_do_not_exist_in_catalog() {
         let catalog = Catalog::get();
-        assert_eq!(catalog.fields.len(), 151);
+        assert_eq!(catalog.fields.len(), 155);
         assert_eq!(catalog.pages.len(), 35);
         for field in &catalog.fields {
             let lower = field.id.to_ascii_lowercase();
@@ -219,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn floating_page_only_has_ball_and_quota_display() {
+    fn floating_page_has_ball_quota_display_and_thresholds() {
         let catalog = Catalog::get();
         let ids: Vec<&str> = catalog
             .fields_on("appearance.floating")
@@ -230,7 +230,9 @@ mod tests {
             ids,
             vec![
                 "appearance.floating.ball",
-                "appearance.floating.quotaDisplay"
+                "appearance.floating.quotaDisplay",
+                "appearance.floating.warnThreshold",
+                "appearance.floating.dangerThreshold"
             ]
         );
     }
