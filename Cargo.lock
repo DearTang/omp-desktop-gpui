@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-gpui"
-version = "2.22.0"
+version = "2.22.1"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",

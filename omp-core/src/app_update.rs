@@ -808,7 +808,7 @@ set \"LOG=%~dp0update-apply.log\"\r\n\
 echo === update apply %DATE% %TIME% === > \"%LOG%\"\r\n\
 echo pid=%TARGET_PID% installer=\"%INSTALLER%\" app=\"%APP%\" >> \"%LOG%\"\r\n\
 rem Wait for main process to exit before NSIS replaces the exe\r\n\
-powershell -NoProfile -Command \"Wait-Process -Id %TARGET_PID% -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
+powershell -NoProfile -Command \"Wait-Process -Id %TARGET_PID% -Timeout 30 -ErrorAction SilentlyContinue\" >nul 2>&1\r\n\
 set \"ATTEMPT=0\"\r\n\
 set \"INSTALL_RC=1\"\r\n\
 :install_loop\r\n\
@@ -850,7 +850,6 @@ pub fn install_update(dirs: &AppDirs, installer: &Path, app_exe: &Path) -> Resul
     {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
 
         let config_dir = dirs.config_dir();
         let expected = config_dir.join(platform_asset_file_name());
@@ -886,7 +885,9 @@ pub fn install_update(dirs: &AppDirs, installer: &Path, app_exe: &Path) -> Resul
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            // 不能用 DETACHED_PROCESS：无控制台时 powershell 立即退出，Wait-Process 不等待，
+            // 安装器在旧进程仍占用 exe 时运行，NSIS 静默安装自动忽略覆盖失败并返回 0。
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|error| format!("启动更新脚本失败：{error}"))?;
         Ok(script)
