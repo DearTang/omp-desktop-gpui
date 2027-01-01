@@ -2144,7 +2144,7 @@
         "desktop-gpui/src/settings/prompts_view.rs",
         "desktop-gpui/src/welcome_view.rs"
       ],
-      "note": "人格下拉可切换角色（welcome_view::persona_menu）；未实现搜索过滤（name/body）与 market 市场入口，chip 显示当前 persona 名称；选中后生效逻辑已接。未影子验收。"
+      "note": "输入窗口的人格下拉已按需求移除；人格仍在会话信息栏展示，选中/生效逻辑保留（session_prompt / prompts_view）；未影子验收。"
     },
     "src/views/workbench/components/ProjectMenu.vue": {
       "status": "partial",

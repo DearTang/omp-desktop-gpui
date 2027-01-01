@@ -393,6 +393,7 @@ impl SidebarView {
         settings: Entity<crate::settings::state::SettingsState>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let t_new = std::time::Instant::now();
         let weak = cx.weak_entity();
         SIDEBAR_VIEW.with(|cell| *cell.borrow_mut() = Some(weak));
         let dirs = workbench.read(cx).dirs.clone();
@@ -480,6 +481,7 @@ impl SidebarView {
             },
         );
         let _ = crate::management::reap_interrupted_runs(&dirs);
+        log::info!("启动计时：SidebarView::new {}ms", t_new.elapsed().as_millis());
         Self {
             workbench,
             settings,
@@ -5722,76 +5724,119 @@ impl SidebarView {
                     .children(children)
                     .into_any_element()
             } else {
-                // 经典档：左侧 56px 环形图 + 分段控件，右侧明细列表。
+                // 经典档：顶部总量与维度切换一行；下方 56px 环形图 + 右侧明细列表。
                 div()
                     .flex()
+                    .flex_col()
                     .gap_2()
-                    .items_center()
                     .child(
                         div()
-                            .w(px(76.0))
                             .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .child(usage_ring(&bar_rows, total_tokens)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
+                            .items_baseline()
                             .gap_1()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .font_family(crate::MONO_FONT_FAMILY)
-                                            .text_size(px(16.0))
-                                            .font_weight(my_gpui_kit::FontWeight::BOLD)
-                                            .child(token_count(total_tokens)),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(p.text_tertiary).child("tokens"),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child(format!("{messages} 条对话")),
-                                    ),
+                                    .text_sm()
+                                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("今日用量"),
                             )
-                            .when(!self.usage_hide_details, |this| {
-                                this.child(
-                                    div()
-                                        .id("usage-details")
-                                        .test_support()
-                                        .max_h(px(70.0))
-                                        .overflow_y_scrollbar()
-                                        .pr(px(16.0))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .children(rows.iter().enumerate().map(
-                                            |(index, (name, provider, value, percent))| {
-                                                usage_row(
-                                                    index,
-                                                    name,
-                                                    provider,
-                                                    *value,
-                                                    *percent,
-                                                    self.usage_dim,
-                                                    p,
-                                                )
-                                            },
-                                        )),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .font_family(crate::MONO_FONT_FAMILY)
+                                    .text_size(px(18.0))
+                                    .font_weight(my_gpui_kit::FontWeight::BOLD)
+                                    .child(token_count(total_tokens)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .child("tokens"),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{messages} 条对话")),
+                            )
+                            .child(
+                                div()
+                                    .ml_1()
+                                    .flex_none()
+                                    .flex()
+                                    .child(usage_dim_tab(
+                                        "usage-kinds",
+                                        "类型",
+                                        matches!(self.usage_dim, UsageDim::Kinds),
+                                        UsageDim::Kinds,
+                                        weak,
+                                        cx,
+                                    ))
+                                    .child(usage_dim_tab(
+                                        "usage-models",
+                                        "模型",
+                                        matches!(self.usage_dim, UsageDim::Models),
+                                        UsageDim::Models,
+                                        weak,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("usage-classic-side")
+                            .test_support()
+                            .w_full()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(56.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(usage_ring(&bar_rows, p)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .when(!self.usage_hide_details, |this| {
+                                        this.child(
+                                            div()
+                                                .id("usage-details")
+                                                .test_support()
+                                                .max_h(px(70.0))
+                                                .overflow_y_scrollbar()
+                                                .pr(px(16.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.0))
+                                                .children(rows.iter().enumerate().map(
+                                                    |(index, (name, provider, value, percent))| {
+                                                        usage_row(
+                                                            index,
+                                                            name,
+                                                            provider,
+                                                            *value,
+                                                            *percent,
+                                                            self.usage_dim,
+                                                            p,
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            ),
                     )
                     .into_any_element()
             })
@@ -7404,10 +7449,12 @@ impl SidebarView {
             .expect("模型搜索输入");
         let model_query = self.management.model_query.trim().to_string();
         let model_active = self.management.model_picker_active.clone();
-        let model_width = if model_query.is_empty() {
+        let model_width = if !model_query.is_empty() {
+            px(360.0)
+        } else if model_active.is_some() {
             px(500.0)
         } else {
-            px(360.0)
+            px(270.0)
         };
         let select_weak = weak.clone();
         let provider_weak = weak.clone();
@@ -8810,17 +8857,44 @@ fn local_today() -> String {
 fn chrono_now_date() -> String {
     local_today()
 }
-fn usage_ring(rows: &[(String, u64)], total: u64) -> impl IntoElement {
-    let shares: Vec<f32> = rows
+fn usage_chart_segments(rows: &[(String, u64)]) -> Vec<(String, u64, f32)> {
+    let chart_total: u64 = rows.iter().map(|(_, value)| *value).sum();
+    let nonzero: Vec<_> = rows.iter().filter(|(_, value)| *value > 0).collect();
+    let mut items: Vec<(String, u64, f32)> = nonzero
         .iter()
-        .take(6)
-        .map(|(_, value)| (*value as f32 / total.max(1) as f32).max(0.0))
+        .take(5)
+        .map(|(label, value)| {
+            (
+                (*label).clone(),
+                *value,
+                share_percent(*value, chart_total),
+            )
+        })
         .collect();
-    div()
+    let other: u64 = nonzero.iter().skip(5).map(|(_, value)| *value).sum();
+    if other > 0 {
+        items.push((
+            "其他".into(),
+            other,
+            share_percent(other, chart_total),
+        ));
+    }
+    items
+}
+
+fn usage_ring(rows: &[(String, u64)], p: my_gpui_kit::Palette) -> impl IntoElement {
+    let items = usage_chart_segments(rows);
+    let chart_total: u64 = items.iter().map(|(_, value, _)| *value).sum();
+    let shares: Vec<f32> = items
+        .iter()
+        .map(|(_, value, _)| *value as f32 / chart_total.max(1) as f32)
+        .collect();
+    let ring = div()
         .id("usage-ring")
         .test_support()
         .w(px(56.0))
         .h(px(56.0))
+        .flex_none()
         .child(my_gpui_kit::canvas(
             move |_, _, _| (),
             move |bounds, (), window, _| {
@@ -8829,36 +8903,104 @@ fn usage_ring(rows: &[(String, u64)], total: u64) -> impl IntoElement {
                     px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
                 );
                 let radius = 24.5;
-                let mut start = -std::f32::consts::FRAC_PI_2;
-                for (index, share) in shares.iter().enumerate() {
-                    if *share <= 0.0 {
-                        continue;
-                    }
-                    let end = start + std::f32::consts::TAU * share;
-                    let from = my_gpui_kit::point(
-                        px(center.x.as_f32() + radius * start.cos()),
-                        px(center.y.as_f32() + radius * start.sin()),
-                    );
-                    let to = my_gpui_kit::point(
-                        px(center.x.as_f32() + radius * end.cos()),
-                        px(center.y.as_f32() + radius * end.sin()),
-                    );
+                let at = |angle: f32| {
+                    my_gpui_kit::point(
+                        px(center.x.as_f32() + radius * angle.cos()),
+                        px(center.y.as_f32() + radius * angle.sin()),
+                    )
+                };
+                let mut paint_arc = |start: f32, share: f32, color| {
                     let mut path = my_gpui_kit::PathBuilder::stroke(px(7.0));
-                    path.move_to(from);
+                    path.move_to(at(start));
                     path.arc_to(
                         my_gpui_kit::point(px(radius), px(radius)),
                         px(0.0),
-                        *share > 0.5,
+                        share > 0.5,
                         true,
-                        to,
+                        at(start + std::f32::consts::TAU * share),
                     );
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, chart_color(index));
+                        window.paint_path(path, color);
                     }
-                    start = end;
+                };
+                paint_arc(-std::f32::consts::FRAC_PI_2, 0.5, p.bg_elevated);
+                paint_arc(std::f32::consts::FRAC_PI_2, 0.5, p.bg_elevated);
+                let mut start = -std::f32::consts::FRAC_PI_2;
+                for (index, share) in shares.iter().enumerate() {
+                    if *share >= 0.999 {
+                        paint_arc(-std::f32::consts::FRAC_PI_2, 0.5, chart_color(index));
+                        paint_arc(std::f32::consts::FRAC_PI_2, 0.5, chart_color(index));
+                    } else {
+                        paint_arc(start, *share, chart_color(index));
+                    }
+                    start += std::f32::consts::TAU * share;
                 }
             },
-        ))
+        ).size_full());
+    let items = items.clone();
+    let p = p.clone();
+    my_gpui_kit::MyTooltip::new("usage-ring-tip", "")
+        .content(move |_, _| {
+            let empty = items.is_empty();
+            div()
+                .id("usage-ring-tip-panel")
+                .test_support()
+                .w(px(280.0))
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when(empty, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("今日暂无用量"),
+                    )
+                })
+                .children(items.iter().enumerate().map(|(index, (label, value, percent))| {
+                    div()
+                        .id(format!("usage-ring-tip-row-{index}"))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(chart_color(index)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.text_primary)
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(crate::MONO_FONT_FAMILY)
+                                .text_color(p.text_secondary)
+                                .child(token_count(*value)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(40.0))
+                                .text_right()
+                                .font_family(crate::MONO_FONT_FAMILY)
+                                .text_color(p.text_tertiary)
+                                .child(format_percent(*percent)),
+                        )
+                }))
+                .into_any_element()
+        })
+        .child(ring)
 }
 
 fn chart_color(index: usize) -> my_gpui_kit::Hsla {
@@ -8890,6 +9032,40 @@ mod tests {
         assert_eq!(token_count(999_600), "1M");
         assert_eq!(token_count(2_500_000_000), "2.5B");
         assert_eq!(token_count(42), "42");
+    }
+    #[test]
+    fn usage_ring_segments_cover_all_nonzero_rows() {
+        let rows = vec![
+            ("模型一".to_string(), 40),
+            ("模型二".to_string(), 30),
+            ("模型三".to_string(), 20),
+            ("模型四".to_string(), 10),
+            ("零值".to_string(), 0),
+        ];
+        let items = usage_chart_segments(&rows);
+        assert_eq!(items.iter().map(|(_, value, _)| *value).sum::<u64>(), 100);
+        assert!(!items.iter().any(|(label, _, _)| label == "零值"));
+        assert!((items.iter().map(|(_, _, percent)| *percent).sum::<f32>() - 100.0).abs() < 0.001);
+        assert!(usage_chart_segments(&[]).is_empty());
+    }
+
+    #[test]
+    fn usage_ring_merges_rows_beyond_the_six_color_limit() {
+        let rows: Vec<(String, u64)> = (0..8)
+            .map(|index| (format!("模型{index}"), 10))
+            .collect();
+        let items = usage_chart_segments(&rows);
+        assert_eq!(items.len(), 6);
+        assert_eq!(items.last().map(|(label, value, _)| (label.as_str(), *value)), Some(("其他", 30)));
+        assert_eq!(items.iter().map(|(_, value, _)| *value).sum::<u64>(), 80);
+        assert!((items.iter().map(|(_, _, percent)| *percent).sum::<f32>() - 100.0).abs() < 0.001);
+    }
+    #[test]
+    fn usage_ring_single_segment_covers_the_full_circle() {
+        let items = usage_chart_segments(&[("唯一模型".into(), 10)]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1, 10);
+        assert_eq!(items[0].2, 100.0);
     }
     #[test]
     fn management_session_ids_do_not_collide_within_one_millisecond() {
@@ -9162,6 +9338,72 @@ mod tests {
             "{id} must stay inside the viewport: {dialog:?} / {viewport:?}"
         );
         assert_dialog_centered(window, id, dialog);
+    }
+
+    #[my_gpui_kit::test]
+    fn usage_ring_is_centered_and_hover_shows_model_breakdown(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        use my_gpui_kit::{Modifiers, VisualTestContext};
+
+        let (_temp, _settings, sidebar, window) = open_dialog_test_window(cx);
+        let today = local_today();
+        sidebar.update(cx, |sidebar, cx| {
+            sidebar.usage = Some(omp_core::usage::UsageStats {
+                buckets: vec![
+                    omp_core::usage::UsageBucket {
+                        date: today.clone(),
+                        model: "vendor/deepseek-v4.1-flash".into(),
+                        provider: "auto".into(),
+                        total: 80,
+                        input: 40,
+                        output: 40,
+                        ..Default::default()
+                    },
+                    omp_core::usage::UsageBucket {
+                        date: today,
+                        model: "glm-5.4".into(),
+                        provider: "custom".into(),
+                        total: 60,
+                        input: 30,
+                        output: 30,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            });
+            sidebar.usage_open = true;
+            sidebar.usage_theme = UsageTheme::Classic;
+            sidebar.usage_error = None;
+            sidebar.usage_loading = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let ring_bounds = visual.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let ring_bounds = window.find("usage-ring").bounds();
+            assert_eq!(
+                ring_bounds.size,
+                my_gpui_kit::size(my_gpui_kit::px(56.0), my_gpui_kit::px(56.0))
+            );
+            ring_bounds
+        });
+        visual.simulate_mouse_move(ring_bounds.center(), None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.run_until_parked();
+        cx.executor().advance_clock(std::time::Duration::from_millis(700));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find("usage-ring-tip-panel").is_some());
+            assert!(window.try_find("usage-ring-tip-row-0").is_some());
+            assert!(window.try_find("usage-ring-tip-row-1").is_some());
+        })
+        .unwrap();
     }
 
     #[my_gpui_kit::test]

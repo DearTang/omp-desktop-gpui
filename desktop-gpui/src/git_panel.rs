@@ -524,10 +524,18 @@ impl Render for GitPanel {
         if let Some(path) = preselect { let cwd = self.cwd(cx); if let Some(relative) = git_ops::to_workspace_relative(&cwd, &cwd, &path) { if let Some((section, path)) = self.status.changes.iter().find(|c| c.path == relative).map(|c| (c.section.clone(), c.path.clone())) { self.tab = GitTab::Changes; self.toggle_diff(&section, &path, cx); } else { self.error = Some(format!("当前没有未提交的改动：{relative}")); } } }
         let usable = self.remote.is_none() && self.status.is_repo && self.status.git_available;
         let mut root = div().id("side-panel-git-body").flex().flex_col().w_full().min_h_0().flex_1();
-        let mut toolbar = div().flex().items_center().gap_1().px_2().flex_wrap();
+        // 卡片式标签页：选中标签与内容区同色并盖住底线，未选中标签淡色底
+        let mut toolbar = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .flex_wrap()
+            .child(div().absolute().left_0().right_0().bottom_0().h(px(1.0)).bg(p.border_subtle));
         let w = weak.clone();
         let tabs = my_gpui_kit::MyTabs::new("git-tabs", ["变更", "分支", "历史"])
-            .variant(my_gpui_kit::TabsVariant::Fused)
+            .variant(my_gpui_kit::TabsVariant::Card)
             .selected(match self.tab { GitTab::Changes => 0, GitTab::Branches => 1, GitTab::History => 2 })
             .overflow_menu(false)
             .on_change(move |index, _, cx| {
@@ -538,7 +546,7 @@ impl Render for GitPanel {
                     });
                 }
             });
-        toolbar = toolbar.child(tabs).child(div().flex_1()).child(div().max_w(px(150.0)).truncate().text_xs().text_color(p.text_secondary).child(if self.status.branch.is_empty() { " detached ".into() } else { format!(" {}", self.status.branch) }));
+        toolbar = toolbar.child(div().flex_shrink_0().child(tabs)).child(div().flex_1()).child(div().max_w(px(150.0)).truncate().text_xs().text_color(p.text_secondary).child(if self.status.branch.is_empty() { " detached ".into() } else { format!(" {}", self.status.branch) }));
         if self.status.ahead > 0 { toolbar = toolbar.child(div().text_xs().text_color(p.accent).child(format!("↑{}", self.status.ahead))); } if self.status.behind > 0 { toolbar = toolbar.child(div().text_xs().text_color(p.danger_text).child(format!("↓{}", self.status.behind))); }
         for (label, action, enabled) in [("抓取", GitAction::Fetch, usable), ("拉取", GitAction::Pull, usable), ("推送", GitAction::Push(false), usable && !self.status.detached)] { let w = weak.clone(); let disabled = !enabled || self.busy; toolbar = toolbar.child(MyButton::new(format!("git-remote-{label}")).label(label).disabled(disabled).on_click(move |_, cx| { if let Some(e) = w.upgrade() { e.update(cx, |this, cx| this.start_action(action.clone(), cx)); } })); }
         let w = weak.clone(); toolbar = toolbar.child(MyButton::new("git-refresh").label("刷新").on_click(move |_, cx| { if let Some(e) = w.upgrade() { e.update(cx, |this, cx| { this.generation += 1; this.refresh(cx); }); } }));

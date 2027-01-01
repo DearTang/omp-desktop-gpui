@@ -583,12 +583,12 @@ fn merge_welcome_drafts(
         {
             draft.insert("objective".into(), json!(objective));
         }
-        if let Some(max_cost) = goal
+        if let Some(budget) = goal
             .as_ref()
             .and_then(|value| value.get("tokenBudget"))
-            .and_then(Value::as_f64)
+            .and_then(Value::as_u64)
         {
-            draft.insert("maxCost".into(), json!(max_cost));
+            draft.insert("tokenBudget".into(), json!(budget));
         }
         pending.push((cwd.to_string(), Value::Object(draft)));
     }
@@ -710,8 +710,16 @@ fn source_len(source: &Map<String, Value>, ledger_key: &str) -> usize {
 /// 只补目标缺失且未同步过的条目；已有条目与删除都不覆盖。同步账本记录已同步 id，
 /// 避免 GPUI 内删除的条目在下次启动被重新导入。设置项由 desktop-gpui 侧单独映射。
 pub fn sync_from_webview(dirs: &AppDirs) -> Result<Value, String> {
-    app_state::require_writer(dirs)?;
     let storage = crate::webview_storage::read_tauri_local_storage(dirs)?;
+    sync_from_webview_with_storage(dirs, &storage)
+}
+
+/// 与 `sync_from_webview` 相同，但复用调用方已读出的 localStorage，避免重复解析 LevelDB。
+pub fn sync_from_webview_with_storage(
+    dirs: &AppDirs,
+    storage: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, String> {
+    app_state::require_writer(dirs)?;
     let root = prompts_root(dirs);
     let mut ledger = load_ledger(dirs);
     let mut imported: Vec<String> = Vec::new();
@@ -725,7 +733,7 @@ pub fn sync_from_webview(dirs: &AppDirs) -> Result<Value, String> {
     ] {
         match sync_store(
             &root,
-            &storage,
+            storage,
             key,
             ledger_key,
             &mut ledger,
@@ -761,7 +769,7 @@ pub fn sync_from_webview(dirs: &AppDirs) -> Result<Value, String> {
     }
 
     let mut synced_drafts = ledger_ids(&ledger, "welcomeDrafts");
-    let draft_count = merge_welcome_drafts(dirs, &storage, &mut synced_drafts)?;
+    let draft_count = merge_welcome_drafts(dirs, storage, &mut synced_drafts)?;
     ledger_set(&mut ledger, "welcomeDrafts", &synced_drafts);
     details.insert("welcomeDrafts".into(), json!(draft_count));
     if draft_count > 0 {
@@ -1035,7 +1043,8 @@ mod tests {
         let draft = &settings["gpuiWelcomeDrafts"]["projects"]["F:/demo"];
         assert_eq!(draft["text"], "本地草稿");
         assert_eq!(draft["objective"], "目标");
-        assert_eq!(draft["maxCost"], 1000.0);
+        assert_eq!(draft["tokenBudget"], 1000);
+        assert!(draft.get("maxCost").is_none());
 
         // GPUI 内编辑 p1、删除 p2，再同步：不覆盖编辑、不复活删除，新 p3 被导入。
         let mut state = prompt_data::load_prompts(&root).unwrap();

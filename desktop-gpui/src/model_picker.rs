@@ -428,6 +428,14 @@ pub fn render_model_menu(
         children
     };
 
+    let trimmed = query.trim();
+    let active_group = if trimmed.is_empty() {
+        data.groups
+            .iter()
+            .find(|group| active == Some(group.provider_id.as_str()))
+    } else {
+        None
+    };
     let mut body = div()
         .id(format!("{menu_id}-body"))
         .flex()
@@ -447,7 +455,6 @@ pub fn render_model_menu(
             ),
     );
 
-    let trimmed = query.trim();
     if !trimmed.is_empty() {
         let hits = data.search(trimmed);
         let mut list = div()
@@ -481,17 +488,6 @@ pub fn render_model_menu(
         }
         body = body.child(list);
     } else {
-        let active_group = data
-            .groups
-            .iter()
-            .find(|group| active == Some(group.provider_id.as_str()))
-            .or_else(|| {
-                data.groups
-                    .iter()
-                    .find(|group| group.models.iter().any(|(_, selector)| selector == selected))
-            })
-            .or_else(|| data.groups.first());
-
         let mut left = div()
             .flex_shrink_0()
             .w(px(252.))

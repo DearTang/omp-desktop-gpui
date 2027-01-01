@@ -75,6 +75,18 @@ fn transcript_message_count(messages: &[Value]) -> usize {
         .sum()
 }
 
+/// 取走历史分页响应里的 messages 数组（支持顶层与 data.messages），避免整页深拷贝。
+fn take_message_page(payload: &mut Value) -> Option<Vec<Value>> {
+    let value = match payload.get_mut("messages") {
+        Some(value) => value,
+        None => payload.get_mut("data")?.get_mut("messages")?,
+    };
+    match value.take() {
+        Value::Array(items) => Some(items),
+        _ => None,
+    }
+}
+
 fn local_date(now: i64) -> String {
     chrono::DateTime::from_timestamp_millis(now)
         .map(|value| {
@@ -143,6 +155,8 @@ const PUBLISH_THROTTLE: Duration = Duration::from_millis(80);
 const HISTORY_RETRY_BUDGET: Duration = Duration::from_secs(60);
 const HISTORY_RETRY_BASE: Duration = Duration::from_millis(500);
 const HISTORY_RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
+/// 历史分页每页条数：omp get_messages_page 公开上限 256（页字节上限 768 KiB 先于条数生效）。
+const HISTORY_PAGE_LIMIT: usize = 256;
 
 fn prompt_texts(payload: &Value, keys: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
@@ -190,7 +204,6 @@ pub enum Command {
         approval_mode: Option<String>,
         run_id: Option<String>,
         lean: bool,
-        max_cost: Option<f64>,
         /// 启动时要用的模型选择（用户在该会话/欢迎页选过的模型）；None 时回退缓存与磁盘会话模型。
         model: Option<String>,
         /// 恢复已有会话时随行的磁盘模型（来自会话列表，避免 actor 再全量查索引）。
@@ -202,7 +215,6 @@ pub enum Command {
         model: Option<String>,
         thinking: Option<String>,
         images: Vec<PromptImage>,
-        max_cost: Option<f64>,
         steer: bool,
     },
     /// 中止当前回合并紧接着发送新消息（队列「立即执行」）。
@@ -519,6 +531,10 @@ struct Actor {
     history_retry_started: HashMap<String, Instant>,
     /// 本次历史加载是否已因 stale_cursor 从第一页重启过一次。
     history_stale_reset: HashSet<String>,
+    /// 攒页缓冲：分页期间先收页，末页一次性恢复（避免每页重建整份转录与界面行模型）。
+    history_pages: HashMap<String, Vec<Value>>,
+    /// 攒页已提前提交（实时帧到达触发 flush），后续页退回逐页追加。
+    history_flushed: HashSet<String>,
     model_options: HashMap<String, Vec<(String, String)>>,
     pending_fast_mode: HashMap<String, (String, bool)>,
     fast_mode_latest: HashMap<String, String>,
@@ -528,7 +544,6 @@ struct Actor {
     lean_tabs: HashSet<String>,
     pending_goals: HashMap<String, PendingGoal>,
     goal_states: HashMap<String, Value>,
-    max_costs: HashMap<String, f64>,
     reliability: crate::settings::reliability::ReliabilitySettings,
     autoswitch: crate::settings::reliability::AutoSwitchData,
     retry_states: HashMap<String, crate::reliability::RetryState>,
@@ -661,6 +676,8 @@ impl Actor {
             history_retry_counts: HashMap::new(),
             history_retry_started: HashMap::new(),
             history_stale_reset: HashSet::new(),
+            history_pages: HashMap::new(),
+            history_flushed: HashSet::new(),
             model_options: HashMap::new(),
             pending_fast_mode: HashMap::new(),
             fast_mode_latest: HashMap::new(),
@@ -669,7 +686,6 @@ impl Actor {
             after_response: HashMap::new(),
             lean_tabs: HashSet::new(),
             pending_goals: HashMap::new(),
-            max_costs: HashMap::new(),
             reliability: crate::settings::store::load(&dirs)
                 .map(|values| values.reliability.clone())
                 .unwrap_or_default(),
@@ -1744,6 +1760,8 @@ impl Actor {
         self.history_retry_counts.remove(&tab_id);
         self.history_retry_started.remove(&tab_id);
         self.history_stale_reset.remove(&tab_id);
+        self.history_pages.remove(&tab_id);
+        self.history_flushed.remove(&tab_id);
         self.goal_states.remove(&tab_id);
     }
 
@@ -1876,6 +1894,8 @@ impl Actor {
         self.history_retry_counts.remove(task_id);
         self.history_retry_started.remove(task_id);
         self.history_stale_reset.remove(task_id);
+        self.history_pages.remove(task_id);
+        self.history_flushed.remove(task_id);
         // 重开/重载时丢弃上一代未返回的分页请求，旧响应到达后不再按新状态追加或误报游标重复。
         self.pending.retain(|_, request| {
             !(request.tab_id == task_id && request.command == "get_messages_page")
@@ -1892,7 +1912,7 @@ impl Actor {
     }
 
     fn request_history_page(&mut self, task_id: &str) -> Result<(), String> {
-        let mut payload = serde_json::json!({"limit": 100, "retainAll": true});
+        let mut payload = serde_json::json!({"limit": HISTORY_PAGE_LIMIT});
         if let Some(Some(cursor)) = self.history_cursors.get(task_id) {
             payload["cursor"] = serde_json::Value::String(cursor.clone());
         }
@@ -1930,6 +1950,8 @@ impl Actor {
         self.history_cursors.insert(task_id.into(), None);
         self.history_seen_cursors.remove(task_id);
         self.history_loaded.insert(task_id.into(), 0);
+        self.history_pages.remove(task_id);
+        self.history_flushed.remove(task_id);
         self.history_retry_due.remove(task_id);
         self.history_retry_counts.remove(task_id);
         self.history_retry_started.remove(task_id);
@@ -1955,14 +1977,18 @@ impl Actor {
         }
     }
 
-    /// 把 actor 累积的已载条数 / 总数写回转录并发布。
-    fn sync_history_progress(&mut self, task_id: &str, loading: bool) {
+    /// 把 actor 累积的已载条数 / 总数写回转录；仅进度变化时发布，返回是否已发布。
+    fn sync_history_progress(&mut self, task_id: &str, loading: bool) -> bool {
         let loaded = self.history_loaded.get(task_id).copied();
         let total = self.history_total.get(task_id).copied();
-        if let Some(transcript) = self.transcripts.get_mut(task_id) {
-            transcript.set_history_progress(loading, loaded, total);
+        let changed = self
+            .transcripts
+            .get_mut(task_id)
+            .is_some_and(|transcript| transcript.set_history_progress(loading, loaded, total));
+        if changed {
+            self.publish(task_id);
         }
-        self.publish(task_id);
+        changed
     }
 
     fn mark_ready(&mut self, tab_id: &str) {
@@ -2024,10 +2050,14 @@ impl Actor {
         self.restored.remove(task_id);
         self.expecting_history.remove(task_id);
         self.history_cursors.insert(task_id.into(), None);
+        self.history_pages.remove(task_id);
+        self.history_flushed.remove(task_id);
         self.history_retry_due.remove(task_id);
         self.history_retry_counts.remove(task_id);
         self.history_retry_started.remove(task_id);
-        self.sync_history_progress(task_id, false);
+        if !self.sync_history_progress(task_id, false) {
+            self.publish(task_id);
+        }
         if let Some(prompts) = self.history_waiters.remove(task_id) {
             for (id, payload) in prompts {
                 if let Err(error) = self.send(&id, "prompt", payload) {
@@ -2083,7 +2113,7 @@ impl Actor {
         }
     }
 
-    fn restore_response(&mut self, task_id: &str, payload: &Value) {
+    fn restore_response(&mut self, task_id: &str, payload: &mut Value) {
         // 分页恢复会连续多次回调本函数：restored 必须保留到 finish_history 才清。
         if !self.restored.contains(task_id) {
             return;
@@ -2092,81 +2122,125 @@ impl Actor {
         self.history_retry_due.remove(task_id);
         self.history_retry_counts.remove(task_id);
         self.history_retry_started.remove(task_id);
-        let messages = payload
-            .get("messages")
-            .and_then(Value::as_array)
-            .or_else(|| {
-                payload
-                    .get("data")
-                    .and_then(|data| data.get("messages"))
-                    .and_then(Value::as_array)
-            });
-        if let Some(messages) = messages {
-            let full = self.history_full.contains(task_id);
-            let mut messages = messages.clone();
-            let session_id = self
-                .transcripts
+        let messages = take_message_page(payload);
+        let full = self.history_full.contains(task_id);
+        // 首页（cursor 为空）或已有攒页缓冲时走攒页：攒到末页一次性恢复，
+        // 避免每页重建整份转录与界面行模型；实时帧到达会提前提交并退回逐页追加。
+        let buffering = !self.history_flushed.contains(task_id)
+            && (self
+                .history_cursors
                 .get(task_id)
-                .map(|transcript| transcript.session_id.clone())
-                .filter(|id| !id.is_empty())
-                .or_else(|| self.identities.get(task_id).cloned())
-                .unwrap_or_else(|| task_id.to_owned());
-            let spilled = omp_core::tool_output::spill_history_tool_outputs(
-                &self.dirs,
-                &session_id,
-                &mut messages,
-            );
-            if spilled > 0 {
-                log::info!("历史工具输出已落盘：{spilled} 条");
+                .is_none_or(|cursor| cursor.is_none())
+                || self.history_pages.contains_key(task_id));
+        let page_len = messages
+            .as_deref()
+            .map(|items| transcript_message_count(items) as u32)
+            .unwrap_or(0);
+        if let Some(messages) = messages {
+            if buffering {
+                self.history_pages
+                    .entry(task_id.into())
+                    .or_default()
+                    .extend(messages);
+            } else {
+                self.apply_history_page(task_id, messages, full);
             }
-            if let Some(transcript) = self.transcripts.get_mut(task_id) {
-                transcript.retain_history_all = full;
-                if self
-                    .history_cursors
-                    .get(task_id)
-                    .is_some_and(|cursor| cursor.is_some())
-                {
-                    transcript.append_messages_with_policy(&messages, !full);
-                } else {
-                    transcript.restore_messages(&messages);
-                    transcript.trim_history_window();
-                }
-                self.publish(task_id);
-            }
-            let page_len = transcript_message_count(&messages) as u32;
+        }
+        if page_len > 0 {
             let loaded = self.history_loaded.entry(task_id.into()).or_insert(0);
             *loaded = loaded.saturating_add(page_len);
-            if let Some(total) = payload
-                .get("totalMessages")
-                .or_else(|| payload.get("total_messages"))
-                .or_else(|| payload.get("total"))
-                .and_then(Value::as_u64)
-            {
-                self.history_total.insert(task_id.into(), total as u32);
-            }
-            self.sync_history_progress(task_id, true);
+        }
+        if let Some(total) = payload
+            .get("totalMessages")
+            .or_else(|| payload.get("total_messages"))
+            .or_else(|| payload.get("total"))
+            .and_then(Value::as_u64)
+        {
+            self.history_total.insert(task_id.into(), total as u32);
         }
         let next = payload
             .get("nextCursor")
             .or_else(|| payload.get("next_cursor"))
             .and_then(Value::as_str)
-            .filter(|cursor| !cursor.is_empty());
+            .filter(|cursor| !cursor.is_empty())
+            .map(str::to_owned);
         if let Some(cursor) = next {
             let seen = self.history_seen_cursors.entry(task_id.into()).or_default();
-            if !seen.insert(cursor.to_string()) {
+            if !seen.insert(cursor.clone()) {
                 self.set_error(task_id, "历史分页游标重复，已停止加载".into());
                 self.finish_history(task_id);
                 return;
             }
-            self.history_cursors
-                .insert(task_id.into(), Some(cursor.into()));
+            self.history_cursors.insert(task_id.into(), Some(cursor));
+            self.sync_history_progress(task_id, true);
             if let Err(error) = self.request_history_page(task_id) {
                 self.set_error(task_id, error);
                 self.finish_history(task_id);
             }
         } else {
+            if buffering {
+                self.commit_history_pages(task_id, full);
+            }
             self.finish_history(task_id);
         }
+    }
+
+    /// 直通模式（攒页提前提交后的后续页 / 无缓冲续页）：落盘后按游标逐页恢复或追加。
+    fn apply_history_page(&mut self, task_id: &str, mut messages: Vec<Value>, full: bool) {
+        let session_id = self.history_session_id(task_id);
+        let spilled = omp_core::tool_output::spill_history_tool_outputs(
+            &self.dirs,
+            &session_id,
+            &mut messages,
+        );
+        if spilled > 0 {
+            log::info!("历史工具输出已落盘：{spilled} 条");
+        }
+        if let Some(transcript) = self.transcripts.get_mut(task_id) {
+            transcript.retain_history_all = full;
+            if self
+                .history_cursors
+                .get(task_id)
+                .is_some_and(|cursor| cursor.is_some())
+            {
+                transcript.append_messages_with_policy(&messages, !full);
+            } else {
+                transcript.restore_messages(&messages);
+                transcript.trim_history_window();
+            }
+        }
+        self.publish(task_id);
+    }
+
+    /// 提交攒页缓冲：落盘工具输出后一次性恢复并裁剪窗口（不发布，由调用方发布）。
+    fn commit_history_pages(&mut self, task_id: &str, full: bool) {
+        let Some(mut messages) = self.history_pages.remove(task_id) else {
+            return;
+        };
+        self.history_flushed.remove(task_id);
+        let session_id = self.history_session_id(task_id);
+        let spilled = omp_core::tool_output::spill_history_tool_outputs(
+            &self.dirs,
+            &session_id,
+            &mut messages,
+        );
+        if spilled > 0 {
+            log::info!("历史工具输出已落盘：{spilled} 条");
+        }
+        if let Some(transcript) = self.transcripts.get_mut(task_id) {
+            transcript.retain_history_all = full;
+            transcript.restore_messages(&messages);
+            transcript.trim_history_window();
+        }
+    }
+
+    fn history_session_id(&self, task_id: &str) -> String {
+        self.transcripts
+            .get(task_id)
+            .map(|transcript| transcript.session_id.clone())
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.identities.get(task_id).cloned())
+            .unwrap_or_else(|| task_id.to_owned())
     }
 
     fn finish_management_run(&mut self, task_id: &str, succeeded: bool, error: &str) {
@@ -2240,16 +2314,9 @@ impl Actor {
                 approval_mode,
                 run_id,
                 lean,
-                max_cost,
                 model,
                 resume_model,
             } => {
-                if max_cost.is_some_and(|value| !value.is_finite() || value <= 0.0) {
-                    return Err("会话费用上限必须是大于 0 的有限金额（USD）".into());
-                }
-                if let Some(cost) = max_cost {
-                    self.max_costs.insert(task_id.clone(), cost);
-                }
                 if lean {
                     self.lean_tabs.insert(task_id.clone());
                 }
@@ -2365,7 +2432,6 @@ impl Actor {
                                 .or_else(|| (!session_model.is_empty()).then_some(session_model)),
                             approval_mode,
                             thinking: lean.then(|| "medium".to_owned()),
-                            max_cost,
                             cli_flags: lean.then(|| lean_cli_flags()),
                             allowed_tools: lean.then(|| lean_allowed_tools()),
                             excluded_tools: settings_values
@@ -2429,7 +2495,6 @@ impl Actor {
                 model,
                 thinking,
                 images,
-                max_cost: _,
                 steer,
             } => {
                 let result: Result<(), String> = (|| {
@@ -2614,6 +2679,8 @@ impl Actor {
                 self.history_retry_counts.remove(&task_id);
                 self.history_retry_started.remove(&task_id);
                 self.history_stale_reset.remove(&task_id);
+                self.history_pages.remove(&task_id);
+                self.history_flushed.remove(&task_id);
                 self.pending.retain(|_, request| {
                     !(request.tab_id == task_id
                         && request.command == "get_messages_page")
@@ -3112,10 +3179,10 @@ impl Actor {
                     .unwrap_or_default()
                     .to_owned();
                 let mut skip_transcript_frame = false;
-                if let Some(id) = value.get("id").and_then(Value::as_str) {
-                    if let Some(request) = self.pending.remove(id) {
+                if let Some(id) = value.get("id").and_then(Value::as_str).map(str::to_owned) {
+                    if let Some(request) = self.pending.remove(&id) {
                         let command = request.command;
-                        if let Some((tab_id, rpc_command, tag)) = self.rpc_waiters.remove(id) {
+                        if let Some((tab_id, rpc_command, tag)) = self.rpc_waiters.remove(&id) {
                             let task_id = self.identities.get(&tab_id).cloned().unwrap_or(tab_id);
                             let result = if response_failed(&value) {
                                 Err(response_error(&value, "请求失败"))
@@ -3171,7 +3238,7 @@ impl Actor {
                                     transcript.awaiting_response = false;
                                 }
                                 self.defer_publish(&tab_id);
-                                if let Some(recovery) = self.recovery_requests.remove(id) {
+                                if let Some(recovery) = self.recovery_requests.remove(&id) {
                                     if response_failed(&value) {
                                         self.finish_recovery_restart(&recovery.tab_id);
                                     } else {
@@ -3190,7 +3257,7 @@ impl Actor {
                                 if let Some((goal_tab, _)) = self
                                     .pending_goals
                                     .iter()
-                                    .find(|(_, goal)| goal.request_id.as_deref() == Some(id))
+                                    .find(|(_, goal)| goal.request_id.as_deref() == Some(id.as_str()))
                                 {
                                     let goal_tab = goal_tab.clone();
                                     if response_succeeded(&value) {
@@ -3208,9 +3275,9 @@ impl Actor {
                                 }
                             }
                             if command == "get_messages_page" {
-                                if let Some(payload) =
-                                    value.get("payload").or_else(|| value.get("data"))
-                                {
+                                if let Some(payload) = value.get_mut("payload") {
+                                    self.restore_response(&tab_id, payload);
+                                } else if let Some(payload) = value.get_mut("data") {
                                     self.restore_response(&tab_id, payload);
                                 }
                             }
@@ -3244,7 +3311,7 @@ impl Actor {
                             }
                             if command == "set_model" {
                                 if let Some((target_tab, recovery, restoring, requested)) =
-                                    self.pending_model_switch.remove(id)
+                                    self.pending_model_switch.remove(&id)
                                 {
                                     if response_succeeded(&value) {
                                         let reported = value
@@ -3313,9 +3380,9 @@ impl Actor {
                             }
                             if command == "set_fast_mode"
                                 && self.fast_mode_latest.get(&tab_id).map(String::as_str)
-                                    == Some(id)
+                                    == Some(id.as_str())
                             {
-                                if let Some((task_id, enabled)) = self.pending_fast_mode.remove(id)
+                                if let Some((task_id, enabled)) = self.pending_fast_mode.remove(&id)
                                 {
                                     self.fast_mode_latest.remove(&tab_id);
                                     let task_id =
@@ -3341,9 +3408,9 @@ impl Actor {
                             }
                             if command == "set_slow_mode"
                                 && self.slow_mode_latest.get(&tab_id).map(String::as_str)
-                                    == Some(id)
+                                    == Some(id.as_str())
                             {
-                                if let Some((task_id, enabled)) = self.pending_slow_mode.remove(id)
+                                if let Some((task_id, enabled)) = self.pending_slow_mode.remove(&id)
                                 {
                                     self.slow_mode_latest.remove(&tab_id);
                                     let task_id =
@@ -3432,7 +3499,7 @@ impl Actor {
                                     }
                                 }
                             }
-                            if let Some(mut deferred) = self.after_response.remove(id) {
+                            if let Some(mut deferred) = self.after_response.remove(&id) {
                                 let failed = response_failed(&value);
                                 if failed {
                                     // 切模型/思考等级失败不应该吃掉用户的消息：
@@ -3786,19 +3853,16 @@ impl Actor {
                     }
                     self.finish_management_run(&tab_id, true, "");
                 }
-                if kind == "agent_end"
-                    && terminal
-                    && !restoring_history
-                    && self.active_turns.remove(&tab_id)
-                {
-                    let task_id = self
-                        .identities
-                        .get(&tab_id)
-                        .cloned()
-                        .unwrap_or_else(|| tab_id.clone());
-                    let _ = self.updates.send(Update::TurnFinished { task_id });
-                }
                 let system_line = crate::reliability::frame_system_line(&kind, &value, retry_takeover);
+                // 攒页期间到达会改转录的实时帧：先把已攒页提交进转录，后续页退回逐页追加。
+                if self.history_pages.contains_key(&tab_id)
+                    && kind != "response"
+                    && (!skip_transcript_frame || system_line.is_some())
+                {
+                    let full = self.history_full.contains(&tab_id);
+                    self.commit_history_pages(&tab_id, full);
+                    self.history_flushed.insert(tab_id.clone());
+                }
                 if let Some(transcript) = self.transcripts.get_mut(&tab_id) {
                     if !skip_transcript_frame {
                         transcript.apply_frame(&value);
@@ -3832,6 +3896,34 @@ impl Actor {
                     let failure_at = snapshot
                         .last_failure_at
                         .unwrap_or_else(crate::workbench::now_ms);
+                    // 回合以错误收尾（用户主动中断/取消重试除外）：运行态记 Failed，
+                    // 状态条与侧栏据此标红「异常」，而不是被 TurnFinished 写成「已完成」。
+                    let cancelled = snapshot
+                        .last_stop_reason
+                        .as_deref()
+                        .is_some_and(|reason| {
+                            matches!(reason, "aborted" | "interrupted" | "cancelled")
+                        })
+                        || snapshot.last_error.as_deref().is_some_and(|error| {
+                            error.trim().to_ascii_lowercase().starts_with("retry cancel")
+                        });
+                    let abnormal = !cancelled
+                        && (snapshot.last_error.is_some()
+                            || snapshot
+                                .last_stop_reason
+                                .as_deref()
+                                .is_some_and(omp_core::session_transcript::is_failure_stop_reason));
+                    if abnormal {
+                        let reason = if error_text.is_empty() {
+                            "本轮执行失败".to_owned()
+                        } else {
+                            error_text.clone()
+                        };
+                        self.set_run_state(&tab_id, false, Some(reason));
+                    }
+                    if self.active_turns.remove(&tab_id) {
+                        let _ = self.updates.send(Update::TurnFinished { task_id });
+                    }
                     let settings = self.reliability.clone();
                     let available = self.model_candidates(&tab_id);
                     let current = self.current_model(&tab_id);
@@ -3888,7 +3980,6 @@ impl Actor {
                         self.maybe_repair_max_tokens(&tab_id, &error_text, &current);
                     }
                     self.finish_management_run(&tab_id, !failed, &error_text);
-                    let _ = task_id;
                 }
             }
             omp_core::host::Event::Exit {
@@ -4025,7 +4116,6 @@ impl Actor {
                     .retain(|_, request| request.task_id != tab_id);
                 self.lean_tabs.remove(&tab_id);
                 self.pending_goals.remove(&tab_id);
-                self.max_costs.remove(&tab_id);
                 // 进程没了但界面可能还挂着「已发送」的提示词：
                 // 把失败显式回填，界面才会清掉发送态并把草稿还原回来。
                 let exit_error = detail
@@ -4887,7 +4977,6 @@ mod tests {
             approval_mode: None,
             run_id: None,
             lean: false,
-            max_cost: None,
             model: None,
             resume_model: None,
         });
@@ -4908,7 +4997,6 @@ mod tests {
             approval_mode: None,
             run_id: None,
             lean: false,
-            max_cost: None,
             model: None,
             resume_model: None,
         }).unwrap();
@@ -5116,7 +5204,7 @@ mod tests {
         }
         actor.restore_response(
             tab_id,
-            &serde_json::json!({"messages": messages, "totalMessages": 420}),
+            &mut serde_json::json!({"messages": messages, "totalMessages": 420}),
         );
         let transcript = &actor.transcripts[tab_id];
         assert_eq!(transcript.messages.len(), 400);
@@ -5132,7 +5220,7 @@ mod tests {
         actor.history_full.insert(tab_id.into());
         actor.restore_response(
             tab_id,
-            &serde_json::json!({"messages": messages, "totalMessages": 420}),
+            &mut serde_json::json!({"messages": messages, "totalMessages": 420}),
         );
         let transcript = &actor.transcripts[tab_id];
         assert_eq!(transcript.messages.len(), 420);
@@ -5224,7 +5312,7 @@ mod tests {
         actor.history_loaded.insert(tab_id.into(), 1);
         actor.restore_response(
             tab_id,
-            &serde_json::json!({
+            &mut serde_json::json!({
                 "messages": [{"role": "assistant", "id": "a1", "content": "结果"}],
                 "totalMessages": 2
             }),
@@ -5241,6 +5329,95 @@ mod tests {
     }
 
     #[test]
+    fn history_pages_buffer_until_last_page_and_commit_once() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-history-buffer";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.transcripts.insert(tab_id.into(), Transcript::default());
+        actor.restored.insert(tab_id.into());
+        actor.expecting_history.insert(tab_id.into());
+        actor.history_cursors.insert(tab_id.into(), None);
+        actor.history_loaded.insert(tab_id.into(), 0);
+        // 模拟已收到第一页（含下一页游标）：攒在缓冲里，不碰转录。
+        actor.history_pages.insert(
+            tab_id.into(),
+            vec![
+                serde_json::json!({"role": "user", "id": "u1", "content": "问题"}),
+                serde_json::json!({"role": "assistant", "id": "a1", "content": "回答"}),
+            ],
+        );
+        actor.history_cursors.insert(tab_id.into(), Some("p2".into()));
+        actor.history_loaded.insert(tab_id.into(), 2);
+        assert!(actor.transcripts[tab_id].messages.is_empty());
+        // 末页到达：一次性合并两页并提交。
+        actor.restore_response(
+            tab_id,
+            &mut serde_json::json!({
+                "messages": [{"role": "user", "id": "u2", "content": "追问"}],
+                "totalMessages": 3
+            }),
+        );
+        let ids = actor.transcripts[tab_id]
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["u1", "a1", "u2"]);
+        assert!(actor.history_done.contains(tab_id));
+        assert!(!actor.history_pages.contains_key(tab_id));
+        assert_eq!(actor.history_loaded[tab_id], 3);
+        assert!(!actor.transcripts[tab_id].history_loading);
+    }
+
+    #[test]
+    fn live_frame_flushes_buffered_history_and_later_pages_append() {
+        let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
+        let tab_id = "gpui-history-flush";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.transcripts.insert(tab_id.into(), Transcript::default());
+        actor.restored.insert(tab_id.into());
+        actor.expecting_history.insert(tab_id.into());
+        actor.history_cursors.insert(tab_id.into(), Some("p2".into()));
+        actor.history_pages.insert(
+            tab_id.into(),
+            vec![serde_json::json!({"role": "user", "id": "u1", "content": "旧问题"})],
+        );
+        actor.history_loaded.insert(tab_id.into(), 1);
+        // 攒页期间到达实时帧：先提交已攒页，再应用该帧。
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type": "message_end",
+                "message": {"role": "user", "id": "live-1", "content": "实时消息"}
+            }),
+        );
+        assert!(actor.history_flushed.contains(tab_id));
+        assert!(!actor.history_pages.contains_key(tab_id));
+        let ids = actor.transcripts[tab_id]
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["u1", "live-1"]);
+        // 后续页退回逐页追加。
+        actor.restore_response(
+            tab_id,
+            &mut serde_json::json!({
+                "messages": [{"role": "assistant", "id": "a2", "content": "后续页"}],
+                "totalMessages": 3
+            }),
+        );
+        let ids = actor.transcripts[tab_id]
+            .messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["u1", "live-1", "a2"]);
+        assert!(actor.history_done.contains(tab_id));
+    }
+
+    #[test]
     fn history_restored_flag_survives_until_finish_history() {
         let (mut actor, _dirs, _temp, _updates) = actor_with_updates();
         let tab_id = "gpui-history-restored";
@@ -5252,7 +5429,7 @@ mod tests {
         actor.history_loaded.insert(tab_id.into(), 0);
         actor.restore_response(
             tab_id,
-            &serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "totalMessages": 1}),
+            &mut serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "totalMessages": 1}),
         );
         assert!(actor.history_done.contains(tab_id));
         assert!(!actor.restored.contains(tab_id));
@@ -5260,7 +5437,7 @@ mod tests {
         // 收尾后迟到的页响应必须忽略，不能把旧历史再塞一遍。
         actor.restore_response(
             tab_id,
-            &serde_json::json!({"messages": [{"role": "user", "content": "stale"}], "totalMessages": 1}),
+            &mut serde_json::json!({"messages": [{"role": "user", "content": "stale"}], "totalMessages": 1}),
         );
         assert_eq!(actor.history_loaded.get(tab_id).copied(), Some(1));
     }
@@ -5575,27 +5752,6 @@ mod tests {
     }
 
     #[test]
-    fn open_cost_validation_accepts_only_positive_finite_amounts() {
-        let (mut actor, _dirs, _temp) = actor();
-        let mut open = |cost| {
-            actor.handle(Command::Open {
-                task_id: "gpui-new-cost".into(),
-                cwd: "Z:/missing".into(),
-                resume: String::new(),
-                restore: false,
-                approval_mode: None,
-                run_id: None,
-                lean: false,
-                max_cost: cost,
-                model: None,
-                resume_model: None,
-            })
-        };
-        assert!(open(Some(f64::NAN)).is_err());
-        assert!(open(Some(0.0)).is_err());
-    }
-
-    #[test]
     fn prompt_to_missing_process_reports_failure_to_the_ui() {
         // 进程没注册时发提示词：必须回填可见错误，而不是只写日志。
         let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
@@ -5615,7 +5771,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 images: Vec::new(),
-                max_cost: None,
                 steer: false,
             })
             .unwrap_err();
@@ -5697,7 +5852,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_images_keep_omp_rpc_shape_and_cost_is_start_only() {
+    fn prompt_images_keep_omp_rpc_shape() {
         let (mut actor, _dirs, _temp) = actor();
         let tab_id = "gpui-new-images";
         actor.tabs.insert(tab_id.into(), tab_id.into());
@@ -5715,7 +5870,6 @@ mod tests {
                     mime_type: "image/png".into(),
                     data: "aGVsbG8=".into(),
                 }],
-                max_cost: None,
                 steer: false,
             })
             .unwrap();
@@ -5734,7 +5888,6 @@ mod tests {
             queued["images"],
             serde_json::json!([{"type": "image", "mimeType": "image/png", "data": "aGVsbG8="}])
         );
-        assert!(queued.get("maxCost").is_none());
     }
 
     #[test]
@@ -5820,7 +5973,6 @@ mod tests {
                 approval_mode: Some("yolo".into()),
                 run_id: Some(run_id.clone()),
                 lean: false,
-                max_cost: None,
                 model: None,
                 resume_model: None,
             })
@@ -5861,7 +6013,6 @@ mod tests {
                 model: Some("missing-model".into()),
                 thinking: None,
                 images: vec![],
-                max_cost: None,
                 steer: false,
             })
             .unwrap_err();
@@ -6363,5 +6514,69 @@ mod tests {
             Update::ModelSwitched { task_id, selector }
                 if task_id == "real-switch" && selector == "prov/a"
         )));
+    }
+
+    #[test]
+    fn agent_end失败回合先发运行态失败再发回合结束() {
+        let (mut actor, _dirs, _temp, updates) = actor_with_updates();
+        let tab_id = "gpui-failed-turn";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.transcripts.insert(tab_id.into(), Transcript::default());
+        actor.reliability.retry_enabled = false;
+        apply_frame(&mut actor, tab_id, serde_json::json!({"type":"agent_start"}));
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type":"message_end",
+                "message":{
+                    "id":"a1","role":"assistant","content":"",
+                    "stopReason":"error","errorMessage":"429 频率限制","status":429
+                }
+            }),
+        );
+        let _ = updates.try_iter().count();
+        apply_frame(&mut actor, tab_id, serde_json::json!({"type":"agent_end","isTerminal":true}));
+        let updates: Vec<_> = updates.try_iter().collect();
+        let failed_at = updates
+            .iter()
+            .position(|update| {
+                matches!(update, Update::RunState { error: Some(error), running: false, .. } if error.contains("429"))
+            })
+            .expect("失败回合应发出带错误的运行态");
+        let finished_at = updates
+            .iter()
+            .position(|update| matches!(update, Update::TurnFinished { .. }))
+            .expect("应发出回合结束");
+        assert!(
+            failed_at < finished_at,
+            "失败运行态必须先于 TurnFinished，否则 Done 先落终态后 Failed 写不进去"
+        );
+    }
+
+    #[test]
+    fn agent_end用户中断回合不标运行态失败() {
+        let (mut actor, _dirs, _temp, updates) = actor_with_updates();
+        let tab_id = "gpui-aborted-turn";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor.transcripts.insert(tab_id.into(), Transcript::default());
+        apply_frame(&mut actor, tab_id, serde_json::json!({"type":"agent_start"}));
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type":"message_end",
+                "message":{"id":"a1","role":"assistant","content":"","stopReason":"aborted"}
+            }),
+        );
+        let _ = updates.try_iter().count();
+        apply_frame(&mut actor, tab_id, serde_json::json!({"type":"agent_end","isTerminal":true}));
+        let updates: Vec<_> = updates.try_iter().collect();
+        assert!(
+            !updates
+                .iter()
+                .any(|update| matches!(update, Update::RunState { error: Some(_), .. })),
+            "用户主动中断不算异常"
+        );
     }
 }

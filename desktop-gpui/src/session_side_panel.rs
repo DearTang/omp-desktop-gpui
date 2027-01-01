@@ -103,6 +103,7 @@ impl Render for SessionSidePanel {
         let git_panel = window.use_keyed_state("side-panel-git", cx, |window, cx| {
             crate::git_panel::GitPanel::new(workbench.clone(), window, cx)
         });
+        // 卡片式标签页：选中标签与内容面板同色并盖住底线，未选中标签淡色底
         let mut header = div()
             .h(px(32.0))
             .flex_shrink_0()
@@ -111,27 +112,28 @@ impl Render for SessionSidePanel {
             .gap_1()
             .px_2()
             .min_w_0()
-            .border_b_1()
-            .border_color(p.border_subtle);
+            .relative()
+            .child(div().absolute().left_0().right_0().bottom_0().h(px(1.0)).bg(p.border_subtle));
+        let mut tab_strip = div().h_full().flex().items_end().gap_1().min_w_0();
         for other in &visible_tabs {
             let other = *other;
             let active = other == tab;
             let entity = view.clone();
             let close_entity = view.clone();
-            header = header.child(
+            tab_strip = tab_strip.child(
                 div()
                     .id(SharedString::from(format!("side-panel-tab-{}", other.label())))
-                    .h(px(24.0))
+                    .h(px(28.0))
                     .flex()
                     .items_center()
                     .gap_1()
                     .px_2()
-                    .rounded(px(6.0))
+                    .rounded_t(px(8.0))
                     .flex_shrink_0()
                     .cursor_pointer()
                     .text_xs()
-                    .bg(if active { p.accent_subtle } else { p.bg_elevated })
-                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .when(active, |this| this.bg(p.bg_surface).text_color(p.accent).border_t_1().border_l_1().border_r_1().border_color(p.border_subtle))
+                    .when(!active, |this| this.bg(p.accent_subtle).text_color(p.text_secondary).border_b_1().border_color(p.border_subtle).hover(|style| style.bg(p.bg_elevated).text_color(p.text_primary)))
                     .child(other.label())
                     .on_click(move |_, _, cx| {
                         entity.update(cx, |this, cx| {
@@ -174,6 +176,7 @@ impl Render for SessionSidePanel {
                     ),
             );
         }
+        header = header.child(tab_strip);
         header = header.child(div().flex_1());
         if !overflow_tabs.is_empty() {
             let mut menu = my_gpui_kit::MyDropdown::new(

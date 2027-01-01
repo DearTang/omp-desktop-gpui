@@ -538,6 +538,14 @@ fn apply_value_vec(
 /// 返回实际写入的字段名列表。
 pub fn sync_settings_from_webview(dirs: &AppDirs) -> Result<Vec<String>, String> {
     let storage = omp_core::webview_storage::read_tauri_local_storage(dirs)?;
+    sync_settings_from_webview_with_storage(dirs, &storage)
+}
+
+/// 与 `sync_settings_from_webview` 相同，但复用调用方已读出的 localStorage，避免重复解析 LevelDB。
+pub fn sync_settings_from_webview_with_storage(
+    dirs: &AppDirs,
+    storage: &std::collections::BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
     let Some(raw) = storage.get("ompdesktop-settings") else {
         return Ok(Vec::new());
     };

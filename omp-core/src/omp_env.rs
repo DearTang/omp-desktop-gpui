@@ -881,17 +881,22 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 读落盘缓存：过期、损坏或上次探测失败都返回 None（调用方退回同步探测）。
-pub fn read_version_disk_cache(dirs: &crate::host::AppDirs) -> Option<String> {
+/// 读落盘缓存（忽略 TTL）：返回 `(版本, 是否过期)`；损坏或上次探测失败返回 None。
+fn read_version_disk_cache_entry(dirs: &crate::host::AppDirs) -> Option<(String, bool)> {
     let text = std::fs::read_to_string(version_disk_cache_path(dirs)).ok()?;
     let cache: VersionDiskCache = serde_json::from_str(&text).ok()?;
-    if unix_ms().saturating_sub(cache.probed_at_ms) > VERSION_DISK_CACHE_TTL.as_millis() as u64 {
-        return None;
-    }
     if cache.version.trim().is_empty() || cache.version.starts_with("探测失败") {
         return None;
     }
-    Some(cache.version)
+    let expired = unix_ms().saturating_sub(cache.probed_at_ms) > VERSION_DISK_CACHE_TTL.as_millis() as u64;
+    Some((cache.version, expired))
+}
+
+/// 读落盘缓存：过期、损坏或上次探测失败都返回 None（调用方退回同步探测）。
+pub fn read_version_disk_cache(dirs: &crate::host::AppDirs) -> Option<String> {
+    read_version_disk_cache_entry(dirs)
+        .filter(|(_, expired)| !expired)
+        .map(|(version, _)| version)
 }
 
 /// 写回落盘缓存；失败或探测失败不落盘（下次冷启动退回同步探测）。
@@ -913,7 +918,7 @@ pub fn write_version_disk_cache(dirs: &crate::host::AppDirs, version: &str) {
     let _ = std::fs::write(&path, text);
 }
 
-/// 冷启动快路径：内存缓存 → 落盘缓存 → 都没有才同步探测并写回落盘缓存。
+/// 冷启动快路径：内存缓存 → 落盘缓存（过期也先用旧值）→ 都没有才同步探测并写回落盘缓存。
 pub fn version_probe_cached_fast(dirs: &crate::host::AppDirs) -> String {
     if let Ok(guard) = VERSION_PROBE_CACHE.lock() {
         if let Some((value, at)) = guard.as_ref() {
@@ -922,7 +927,14 @@ pub fn version_probe_cached_fast(dirs: &crate::host::AppDirs) -> String {
             }
         }
     }
-    if let Some(cached) = read_version_disk_cache(dirs) {
+    if let Some((cached, expired)) = read_version_disk_cache_entry(dirs) {
+        // 未过期：写入内存缓存，后台 probe 直接复用，不再起 `omp --version` 子进程。
+        // 已过期：只用于首屏展示，不写内存缓存，让后台 probe 真正刷新一次。
+        if !expired {
+            if let Ok(mut guard) = VERSION_PROBE_CACHE.lock() {
+                *guard = Some((cached.clone(), Instant::now()));
+            }
+        }
         return cached;
     }
     let probed = version_probe_cached();
@@ -5039,6 +5051,22 @@ mod tests {
         assert_eq!(
             read_version_disk_cache(&dirs).as_deref(),
             Some("omp/19.8.11（退出码 Some(0)）")
+        );
+        // 过期缓存：read_version_disk_cache 视为无有效缓存，快路径入口仍能拿到旧值
+        // （首屏不再同步等 `omp --version`，由后台 probe 刷新）。
+        let expired_at = unix_ms()
+            .saturating_sub(VERSION_DISK_CACHE_TTL.as_millis() as u64 + 60_000);
+        std::fs::write(
+            version_disk_cache_path(&dirs),
+            format!(
+                "{{\"version\":\"omp/19.8.11（退出码 Some(0)）\",\"probed_at_ms\":{expired_at}}}"
+            ),
+        )
+        .unwrap();
+        assert!(read_version_disk_cache(&dirs).is_none(), "过期缓存不作为有效结果");
+        assert_eq!(
+            read_version_disk_cache_entry(&dirs),
+            Some(("omp/19.8.11（退出码 Some(0)）".to_string(), true))
         );
     }
 }

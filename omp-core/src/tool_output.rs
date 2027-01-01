@@ -136,9 +136,13 @@ fn write_output(
     text: &str,
 ) -> Result<String, String> {
     let dir = output_dir(dirs, session_id);
+    let path = dir.join(format!("{}-{}.txt", safe_name(call_id), text.len()));
+    // 重开历史会话会再次走落盘：同 call_id、同字节数的文件已存在时直接复用，不再重写。
+    if path.is_file() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
     std::fs::create_dir_all(&dir).map_err(|error| format!("创建工具输出目录失败：{error}"))?;
     prune(&dir, TOOL_OUTPUT_MAX_FILES - 1);
-    let path = dir.join(format!("{}-{}.txt", safe_name(call_id), text.len()));
     atomic_write(&path, text.as_bytes())?;
     Ok(path.to_string_lossy().into_owned())
 }
@@ -336,6 +340,24 @@ mod tests {
                 .is_some(),
             "4001 字节单行也要落盘"
         );
+    }
+
+    #[test]
+    fn 同callid同长度重复落盘复用已存在文件() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(&temp);
+        let text = lines(RAW_OUTPUT_LINES + 1);
+        let first = spill_tool_output(&dirs, "s1", "c1", &text)
+            .unwrap()
+            .expect("首次落盘");
+        // 同 call_id、同字节数（路径相同）时复用已有文件，不重写内容。
+        let replaced = text.replace("line 0", "LINE 0");
+        assert_eq!(replaced.len(), text.len());
+        let second = spill_tool_output(&dirs, "s1", "c1", &replaced)
+            .unwrap()
+            .expect("复用路径");
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), text);
     }
 
     #[test]

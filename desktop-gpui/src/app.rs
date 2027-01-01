@@ -102,17 +102,22 @@ impl StatusSnapshot {
         )
     }
 
-    /// 冷启动快路径：版本号先读落盘缓存（缺失/过期才同步探测 `omp --version`），
-    /// 窗口不必等这个 ~1s 的子进程；窗口起来后由后台 `probe()` 刷新并回填。
+    /// 冷启动快路径：版本号先读落盘缓存（过期也用旧值展示，只有完全没有缓存才同步探测
+    /// `omp --version`），窗口不必等这个 ~1s 的子进程；窗口起来后由后台 `probe()` 刷新并回填。
     pub fn probe_fast() -> Self {
+        let t = std::time::Instant::now();
         #[cfg(windows)]
         let executable = omp_core::omp_bin::ensure_omp_visible();
         #[cfg(not(windows))]
         let executable = None;
+        log::info!("启动计时：probe_fast ensure_omp_visible {}ms", t.elapsed().as_millis());
         let dirs = host::host().dirs().clone();
+        let t = std::time::Instant::now();
+        let probe = omp_core::omp_env::version_probe_cached_fast(&dirs);
+        log::info!("启动计时：probe_fast version_probe_cached_fast {}ms", t.elapsed().as_millis());
         Self::from_probe(
             APP_VERSION,
-            omp_core::omp_env::version_probe_cached_fast(&dirs),
+            probe,
             executable,
             dirs.data_dir().to_path_buf(),
             dirs.log_dir().to_path_buf(),
@@ -306,10 +311,14 @@ impl OmpDesktopApp {
         let appearance = my_gpui_kit::track_window_appearance(window, cx);
         let geometry_observer = None;
         let dirs = host::host().dirs().clone();
+        let t = std::time::Instant::now();
         let settings = cx.new(|_| crate::settings::state::SettingsState::new(dirs.clone(), status.clone()));
+        log::info!("启动计时：SettingsState::new {}ms", t.elapsed().as_millis());
         let quota_store = cx.new(|_| crate::quota_store::QuotaStore::new(dirs.clone()));
         let values = settings.read(cx).values.clone();
+        let t = std::time::Instant::now();
         crate::settings::view::apply_kit(&values, cx);
+        log::info!("启动计时：apply_kit {}ms", t.elapsed().as_millis());
         Self {
             window: window.window_handle(),
             status,
@@ -341,9 +350,14 @@ impl OmpDesktopApp {
             frame_scheduled: false,
             schedule_tick_scheduled: false,
             control_loop_scheduled: false,
-            control: crate::control::ControlRuntime::start(dirs.clone())
-                .map_err(|error| log::warn!("启动应用控制服务失败：{error}"))
-                .ok(),
+            control: {
+                let t = std::time::Instant::now();
+                let control = crate::control::ControlRuntime::start(dirs.clone())
+                    .map_err(|error| log::warn!("启动应用控制服务失败：{error}"))
+                    .ok();
+                log::info!("启动计时：ControlRuntime::start {}ms", t.elapsed().as_millis());
+                control
+            },
             sidebar_drawer: false,
             sidebar_resize: None,
             pending_focus_search: false,
@@ -1489,7 +1503,6 @@ impl OmpDesktopApp {
             E::ToggleAutoSendPrompt => {
                 workbench.update(cx, |wb, cx| wb.toggle_auto_send_prompt(cx))
             }
-            E::SelectPersona(id) => workbench.update(cx, |wb, cx| wb.select_persona(id, cx)),
             E::CommitGoal => {
                 if let Some(dialog) = &self.goal_dialog {
                     dialog.update(cx, |dialog, cx| dialog.commit(window, cx));
@@ -1616,44 +1629,6 @@ impl OmpDesktopApp {
                             wb.update(cx, |wb, cx| {
                                 let value = value.trim().to_owned();
                                 wb.draft_goal = (!value.is_empty()).then_some(value);
-                                cx.notify();
-                            });
-                        }
-                    },
-                );
-            }
-            E::EditMaxCost => {
-                let initial = workbench
-                    .read(cx)
-                    .max_cost
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                let weak = weak.clone();
-                my_gpui_kit::prompt_dialog(
-                    window,
-                    cx,
-                    my_gpui_kit::PromptDialogOptions {
-                        title: "会话费用上限".into(),
-                        message: "输入大于 0 的美元金额，留空表示不限".into(),
-                        default_value: initial,
-                        confirm_button_text: None,
-                        cancel_button_text: None,
-                    },
-                    move |value, _, cx| {
-                        if let Some(wb) = weak.upgrade() {
-                            wb.update(cx, |wb, cx| {
-                                let value = value.trim();
-                                wb.max_cost = if value.is_empty() {
-                                    None
-                                } else {
-                                    match value.parse::<f64>() {
-                                        Ok(v) if v.is_finite() && v > 0.0 => Some(v),
-                                        _ => {
-                                            wb.error = Some("费用上限必须是大于 0 的金额".into());
-                                            None
-                                        }
-                                    }
-                                };
                                 cx.notify();
                             });
                         }
@@ -1842,6 +1817,8 @@ impl OmpDesktopApp {
                         closable: Some(true),
                     },
                 );
+                // toast 服务只改全局 overlay 状态、不主动通知视图；不重绘会看不到卡片。
+                cx.notify();
             }
             E::OpenFolder | E::OpenInVsCode => {
                 let cwd = workbench.read(cx).active_cwd.clone().unwrap_or_default();

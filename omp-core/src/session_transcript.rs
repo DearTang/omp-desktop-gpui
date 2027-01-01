@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 use crate::session_changes::{
     is_file_change_tool, FileChangeTool, MAX_FILE_CHANGE_RECORDS,
@@ -33,9 +34,6 @@ pub struct TranscriptMessage {
     /// 首个输出 token 等待（TTFT 毫秒，omp `message.ttft`）：decode 窗口 = duration - ttft。
     #[serde(default)]
     pub ttft_ms: Option<i64>,
-    /// 输出内容字节（正文 + 思考 + 工具名与参数）：实时速度按内容字节 × 学到的 token/字节比例估算。
-    #[serde(default)]
-    pub content_bytes: i64,
     /// 消息内嵌图片（data URI 或 URL），用于缩略图与放大预览。
     #[serde(default)]
     pub images: Vec<String>,
@@ -381,9 +379,6 @@ pub struct Transcript {
     pub context_window: Option<u64>,
     #[serde(default)]
     pub context_percent: Option<f64>,
-    /// 引擎上报的实时输出速度（tok/s）；缺失即无数据。
-    #[serde(default)]
-    pub tokens_per_second: Option<f64>,
     /// 当前流式助手消息的实时输出 token（来自 partial.usage.output）。
     #[serde(default, skip)]
     pub live_output_tokens: Option<i64>,
@@ -499,6 +494,11 @@ impl Transcript {
                 // 新回合开始 = 退避已结束、请求在途：撤掉倒计时与顾问等待占位。
                 self.retry_deadline = None;
                 self.advisor_catchup = false;
+                // 上一轮的失败状态不延续到本回合。
+                self.last_error = None;
+                self.last_error_status = None;
+                self.last_failure_at = None;
+                self.last_stop_reason = None;
             }
             "agent_end" => {
                 self.busy = false;
@@ -544,7 +544,8 @@ impl Transcript {
                     self.set_pending_async_work(!settled);
                 }
                 let ok = frame.get("success").and_then(Value::as_bool) != Some(false)
-                    && frame.get("ok").and_then(Value::as_bool) != Some(false);
+                    && frame.get("ok").and_then(Value::as_bool) != Some(false)
+                    && frame.get("status").and_then(Value::as_str) != Some("error");
                 if !ok {
                     self.last_error = error_text(frame).or_else(|| Some("发送失败".into()));
                     self.last_error_status = error_status(frame);
@@ -609,9 +610,18 @@ impl Transcript {
                 self.retry_attempt = None;
                 self.retry_reason = None;
                 self.retry_deadline = None;
-                if frame.get("success").and_then(Value::as_bool) == Some(false) {
-                    self.last_error = error_text(frame).or_else(|| Some("自动重试失败".into()));
-                    self.last_failure_at = Some(timestamp(frame).unwrap_or_else(now_ms));
+                match frame.get("success").and_then(Value::as_bool) {
+                    Some(false) => {
+                        self.last_error = error_text(frame).or_else(|| Some("自动重试失败".into()));
+                        self.last_failure_at = Some(timestamp(frame).unwrap_or_else(now_ms));
+                    }
+                    Some(true) => {
+                        // 重试成功：清掉退避前失败帧留下的错误，本轮恢复正常收尾。
+                        self.last_error = None;
+                        self.last_error_status = None;
+                        self.last_failure_at = None;
+                    }
+                    None => {}
                 }
             }
             "auto_compaction_start" | "manual_compaction_start" => {
@@ -986,14 +996,6 @@ impl Transcript {
         {
             self.context_percent = Some(percent);
         }
-        if let Some(speed) = value
-            .get("tokensPerSecond")
-            .or_else(|| value.get("tokens_per_second"))
-            .or_else(|| value.pointer("/stats/tokensPerSecond"))
-        {
-            // 显式 null 清空旧读数；键缺失保持原值。
-            self.tokens_per_second = speed.as_f64().filter(|speed| *speed > 0.0);
-        }
         if let Some(limit) = value.get("usageLimit").or_else(|| value.get("usage_limit")) {
             self.usage_limit = parse_usage_limit(limit);
         }
@@ -1151,8 +1153,9 @@ impl Transcript {
         self.file_changes.clear();
         self.file_changes_revision = self.file_changes_revision.wrapping_add(1);
         let mut index = 0;
+        let mut seen = HashSet::new();
         for raw in messages {
-            self.restore_batch(raw, &mut index);
+            self.restore_batch(raw, &mut index, &mut seen);
         }
         self.background_jobs = self.count_background_jobs();
         self.revision = self.revision.wrapping_add(1);
@@ -1178,8 +1181,9 @@ impl Transcript {
         trim: bool,
     ) -> usize {
         let mut index = self.messages.len();
+        let mut seen: HashSet<String> = self.messages.iter().map(|m| m.id.clone()).collect();
         for raw in messages {
-            self.restore_batch(raw, &mut index);
+            self.restore_batch(raw, &mut index, &mut seen);
         }
         self.background_jobs = self.count_background_jobs();
         self.revision = self.revision.wrapping_add(1);
@@ -1289,21 +1293,21 @@ impl Transcript {
         cut
     }
 
-    fn restore_batch(&mut self, raw: &Value, index: &mut usize) {
+    fn restore_batch(&mut self, raw: &Value, index: &mut usize, seen: &mut HashSet<String>) {
         if let Some(items) = raw
             .get("payload")
             .and_then(|payload| payload.get("messages"))
             .and_then(Value::as_array)
         {
             for item in items {
-                self.restore_one(item, index);
+                self.restore_one(item, index, seen);
             }
         } else {
-            self.restore_one(raw, index);
+            self.restore_one(raw, index, seen);
         }
     }
 
-    fn restore_one(&mut self, raw: &Value, index: &mut usize) {
+    fn restore_one(&mut self, raw: &Value, index: &mut usize, seen: &mut HashSet<String>) {
         let kind = raw.get("type").and_then(Value::as_str).unwrap_or_default();
         if matches!(
             kind,
@@ -1440,7 +1444,7 @@ impl Transcript {
             message_id(message).unwrap_or_else(|| format!("history-{role}-{created_at}-{}", fnv(&text)))
         });
         // 分页重叠时同一消息可能再带回一次：按 id 去重（无 id 的合成 id 含 role/时间/正文指纹）。
-        if self.messages.iter().any(|existing| existing.id == id) {
+        if !seen.insert(id.clone()) {
             *index += 1;
             return;
         }
@@ -1469,7 +1473,6 @@ impl Transcript {
                 .and_then(Value::as_f64)
                 .map(|value| value.round() as i64),
             ttft_ms: ttft_ms(message),
-            content_bytes: content_output_bytes(message.get("content").unwrap_or(&Value::Null)),
             images,
             completed_at: Some(created_at),
             streaming: false,
@@ -1638,7 +1641,6 @@ impl Transcript {
                     tool_result: String::new(),
                     duration_ms: None,
                     ttft_ms: None,
-                    content_bytes: 0,
                     images,
                     completed_at: None,
                     streaming: false,
@@ -1694,7 +1696,6 @@ impl Transcript {
         let has_content = message.get("content").is_some();
         if kind == "message_start" && role == "assistant" {
             self.live_output_tokens = None;
-            self.tokens_per_second = None;
         }
         if let Some(partial) = frame
             .pointer("/assistantMessageEvent/partial")
@@ -1702,14 +1703,6 @@ impl Transcript {
         {
             if let Some(output) = usage_output_tokens(partial) {
                 self.live_output_tokens = Some(output.max(0));
-            }
-            // message 带全量 content 时也要读：引擎若在 partial 里报了实时速度，优先用它。
-            if let Some(speed) = partial
-                .get("tokensPerSecond")
-                .or_else(|| partial.get("tokens_per_second"))
-                .and_then(Value::as_f64)
-            {
-                self.tokens_per_second = if speed > 0.0 { Some(speed) } else { None };
             }
         }
         if has_content {
@@ -1719,7 +1712,6 @@ impl Transcript {
             self.messages[index].thinking = thinking_text(content);
             self.messages[index].thinking_duration_ms = thinking_duration_ms(content);
             self.messages[index].images = content_images(content);
-            self.messages[index].content_bytes = content_output_bytes(content);
         } else if let Some(event) = frame
             .get("assistantMessageEvent")
             .or_else(|| frame.get("data"))
@@ -1734,7 +1726,6 @@ impl Transcript {
                         .iter()
                         .find_map(|key| text_value(event.get(*key)))
                         .unwrap_or_default();
-                    self.messages[index].content_bytes += delta.len() as i64;
                     self.messages[index].text.push_str(&delta);
                 }
                 "thinking_delta" => {
@@ -1742,7 +1733,6 @@ impl Transcript {
                         .iter()
                         .find_map(|key| text_value(event.get(*key)))
                         .unwrap_or_default();
-                    self.messages[index].content_bytes += delta.len() as i64;
                     self.messages[index].thinking.push_str(&delta);
                 }
                 "toolcall_start" | "toolcall_end" => {
@@ -1765,14 +1755,6 @@ impl Transcript {
                     self.upsert_tool(&frame);
                 }
                 // toolcall_delta 是模型生成参数时的增量，不是工具输出；等执行帧或 message_end 补全。
-                "toolcall_delta" => {
-                    if let Some(delta) = ["delta", "text"]
-                        .iter()
-                        .find_map(|key| text_value(event.get(*key)))
-                    {
-                        self.messages[index].content_bytes += delta.len() as i64;
-                    }
-                }
                 _ => {}
             }
         }
@@ -1817,7 +1799,6 @@ impl Transcript {
                     }
                 }
                 self.live_output_tokens = None;
-                self.tokens_per_second = None;
             }
             let aborted = matches!(
                 self.messages[index].stop_reason.as_deref(),
@@ -1827,6 +1808,29 @@ impl Transcript {
                 self.messages[index].interrupted = true;
             }
             if role == "assistant" {
+                if self.messages[index]
+                    .stop_reason
+                    .as_deref()
+                    .is_some_and(is_failure_stop_reason)
+                {
+                    let detail = ["errorMessage", "error"].iter().find_map(|key| {
+                        message
+                            .get(*key)
+                            .or_else(|| frame.get(*key))
+                            .and_then(|value| match value {
+                                Value::String(text) => Some(text.trim().to_owned()),
+                                Value::Object(_) => error_text(value),
+                                _ => None,
+                            })
+                            .filter(|text| !text.is_empty())
+                    });
+                    let reason = self.messages[index].stop_reason.clone().unwrap_or_default();
+                    self.last_error =
+                        Some(detail.unwrap_or_else(|| format!("模型请求失败（{reason}）")));
+                    self.last_error_status =
+                        error_status(message).or_else(|| error_status(frame));
+                    self.last_failure_at = Some(timestamp(message).unwrap_or_else(now_ms));
+                }
                 self.restore_tool_calls(message, created_at.unwrap_or_default());
                 if self.messages[index].interrupted {
                     self.close_running_tools();
@@ -2143,16 +2147,13 @@ impl Transcript {
     fn find_tool(&self, call_id: Option<&str>, name: Option<&str>) -> Option<usize> {
         if let Some(call_id) = call_id {
             // toolCallId 存在时只允许严格匹配，避免重名工具串线。
-            if self.messages.iter().any(|message| message.id == call_id) {
-                return self
-                    .messages
-                    .iter()
-                    .rposition(|message| message.id == call_id);
-            }
+            return self
+                .messages
+                .iter()
+                .rposition(|message| message.id == call_id);
         }
         self.messages.iter().rposition(|message| {
             message.tool_name.is_some()
-                && call_id.is_none_or(|call_id| message.id == call_id)
                 && name.is_none_or(|name| message.tool_name.as_deref() == Some(name))
         })
     }
@@ -2179,7 +2180,6 @@ impl Transcript {
             tool_result: String::new(),
             duration_ms: None,
             ttft_ms: None,
-            content_bytes: 0,
             images: Vec::new(),
             completed_at: None,
             streaming: false,
@@ -2941,46 +2941,6 @@ fn usage_tokens(value: &Value) -> Option<i64> {
     }
 }
 
-/// 输出内容字节（magpie liveRates 的 content 口径）：正文、思考、工具名与参数。
-fn content_output_bytes(content: &Value) -> i64 {
-    let Some(parts) = content.as_array() else {
-        return content_text(Some(content)).len() as i64;
-    };
-    let mut bytes = 0usize;
-    for part in parts {
-        let kind = part
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let text = |keys: &[&str]| -> usize {
-            keys.iter()
-                .find_map(|key| part.get(*key).and_then(Value::as_str))
-                .map_or(0, str::len)
-        };
-        match kind {
-            "text" | "output_text" => bytes += text(&["text"]),
-            "thinking" | "reasoning" | "redacted_thinking" => {
-                bytes += text(&["thinking", "text"])
-            }
-            "toolCall" | "tool_call" | "tool_use" | "toolUse" => {
-                bytes += text(&["name", "toolName", "tool_name"]);
-                if let Some(args) = part
-                    .get("arguments")
-                    .or_else(|| part.get("input"))
-                    .or_else(|| part.get("args"))
-                {
-                    bytes += match args {
-                        Value::String(text) => text.len(),
-                        other => serde_json::to_string(other).map_or(0, |text| text.len()),
-                    };
-                }
-            }
-            _ => {}
-        }
-    }
-    bytes as i64
-}
-
 /// 首个输出 token 等待（TTFT 毫秒）；缺失返回 None。
 fn ttft_ms(value: &Value) -> Option<i64> {
     value
@@ -3080,8 +3040,14 @@ fn text_value(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// 助手消息以错误收尾的 stopReason（error / failed 等；aborted / interrupted / cancelled 不算）。
+pub fn is_failure_stop_reason(reason: &str) -> bool {
+    let lower = reason.trim().to_ascii_lowercase();
+    lower.contains("error") || lower.contains("fail")
+}
+
 fn error_text(frame: &Value) -> Option<String> {
-    ["error", "message", "detail"].into_iter().find_map(|key| {
+    ["finalError", "error", "message", "detail"].into_iter().find_map(|key| {
         let value = frame.get(key)?;
         if let Some(text) = value.as_str() {
             return Some(text.into());
@@ -3637,7 +3603,7 @@ mod tests {
     }
 
     #[test]
-    fn history_restore_reads_duration_ttft_and_content_bytes() {
+    fn history_restore_reads_duration_and_ttft() {
         let mut transcript = Transcript::default();
         transcript.restore_messages(&[json!({
             "role": "assistant",
@@ -3651,29 +3617,6 @@ mod tests {
         let message = &transcript.messages[0];
         assert_eq!(message.duration_ms, Some(2_401));
         assert_eq!(message.ttft_ms, Some(900));
-        assert_eq!(message.content_bytes, 2);
-    }
-
-    #[test]
-    fn message_content_bytes_cover_text_thinking_and_tool_args() {
-        let mut transcript = Transcript::default();
-        transcript.apply_frame(&json!({
-            "type": "message_update",
-            "message": {
-                "role": "assistant",
-                "content": [
-                    {"type": "text", "text": "abcd"},
-                    {"type": "thinking", "thinking": "想想"},
-                    {"type": "toolCall", "id": "c1", "name": "read", "arguments": {"path": "a"}}
-                ]
-            }
-        }));
-        let message = &transcript.messages[0];
-        assert_eq!(
-            message.content_bytes,
-            (4 + 6 + 4 + r#"{"path":"a"}"#.len()) as i64,
-            "正文 + 思考 + 工具名与参数"
-        );
     }
 
     #[test]
@@ -3805,17 +3748,12 @@ mod tests {
     }
 
     #[test]
-    fn state_snapshot_parses_speed_usage_limit_and_history_progress() {
+    fn state_snapshot_parses_usage_limit_and_history_progress() {
         let mut transcript = Transcript::default();
         transcript.apply_state_snapshot(&json!({
-            "tokensPerSecond": 42.5,
             "usageLimit": {"stage": "wrap_up", "resetsAtSec": 1700000000u64, "extraUsage": true},
             "historyProgress": {"retained": 120, "total": 400}
         }));
-        assert_eq!(transcript.tokens_per_second, Some(42.5));
-        // 显式 null 清空旧读数；键缺失保持原值。
-        transcript.apply_state_snapshot(&json!({"tokensPerSecond": null}));
-        assert!(transcript.tokens_per_second.is_none());
         let limit = transcript.usage_limit.clone().expect("收尾宽限应被解析");
         assert_eq!(limit.stage, "wrap_up");
         assert_eq!(limit.resets_at_sec, Some(1700000000));
@@ -3856,7 +3794,7 @@ mod tests {
         assert_eq!(boundaries.speculation_percent, Some(65.0));
 
         // 键缺失保持旧值；显式 null 清空边界/预设；active=null 表示未启用预设。
-        transcript.apply_state_snapshot(&json!({"tokensPerSecond": 12.0}));
+        transcript.apply_state_snapshot(&json!({"model": "m"}));
         assert!(transcript.model_presets.is_some());
         assert!(transcript.plan_mode_enabled);
         assert!(transcript.compaction_boundaries.is_some());
@@ -3873,7 +3811,7 @@ mod tests {
     }
 
     #[test]
-    fn message_update_reads_partial_tokens_per_second() {
+    fn message_update_reads_partial_live_output_tokens() {
         let mut transcript = Transcript::default();
         transcript.apply_frame(&json!({
             "type": "message_update",
@@ -3881,11 +3819,11 @@ mod tests {
             "assistantMessageEvent": {
                 "type": "text_delta",
                 "delta": "hi",
-                "partial": {"usage": {"output": 12}, "tokensPerSecond": 33.0}
+                "partial": {"usage": {"output": 12}}
             }
         }));
-        assert_eq!(transcript.tokens_per_second, Some(33.0));
-        // 真实合流帧的 message 带全量 content：partial 里的速度同样要读。
+        assert_eq!(transcript.live_output_tokens, Some(12));
+        // 真实合流帧的 message 带全量 content：partial 里的输出 token 同样要读。
         let mut full = Transcript::default();
         full.apply_frame(&json!({
             "type": "message_update",
@@ -3893,18 +3831,25 @@ mod tests {
             "assistantMessageEvent": {
                 "type": "text_delta",
                 "delta": "hi",
-                "partial": {"usage": {"output": 12}, "tokensPerSecond": 48.0}
+                "partial": {"usage": {"output": 12}}
             }
         }));
-        assert_eq!(full.tokens_per_second, Some(48.0));
-        // 缺失时保持无数据，不造 0。
+        assert_eq!(full.live_output_tokens, Some(12));
+        // message_end 落定 output_usage 后清空实时读数。
+        full.apply_frame(&json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "usage": {"output": 12}}
+        }));
+        assert_eq!(full.messages[0].output_usage, Some(12));
+        assert!(full.live_output_tokens.is_none());
+        // 新请求 message_start 重新起算；缺失时保持无数据，不造 0。
         let mut fresh = Transcript::default();
         fresh.apply_frame(&json!({
             "type": "message_update",
             "message": {"role": "assistant"},
             "assistantMessageEvent": {"type": "text_delta", "delta": "x"}
         }));
-        assert!(fresh.tokens_per_second.is_none());
+        assert!(fresh.live_output_tokens.is_none());
     }
 
     #[test]
@@ -4659,5 +4604,35 @@ mod tests {
         ]));
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].subcommands, vec!["info", "restart"]);
+    }
+
+    #[test]
+    fn message_end错误收尾写入失败状态且新回合清空() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({"type":"turn_end","stopReason":"error"}));
+        transcript.apply_frame(&json!({
+            "type":"message_end",
+            "message":{
+                "id":"a1","role":"assistant","content":"",
+                "stopReason":"error","errorMessage":"429 频率限制","status":429,
+                "timestamp":1700000000000_i64
+            }
+        }));
+        assert_eq!(transcript.last_error.as_deref(), Some("429 频率限制"));
+        assert_eq!(transcript.last_error_status, Some(429));
+        assert_eq!(transcript.last_failure_at, Some(1700000000000));
+        assert!(is_failure_stop_reason("error"));
+        assert!(!is_failure_stop_reason("aborted"));
+
+        transcript.apply_frame(&json!({
+            "type":"auto_retry_end","success":false,"finalError":"429 频率限制"
+        }));
+        assert_eq!(transcript.last_error.as_deref(), Some("429 频率限制"));
+
+        transcript.apply_frame(&json!({"type":"agent_start"}));
+        assert!(transcript.last_error.is_none(), "新回合清掉上一轮错误");
+        assert!(transcript.last_error_status.is_none());
+        assert!(transcript.last_failure_at.is_none());
+        assert!(transcript.last_stop_reason.is_none());
     }
 }

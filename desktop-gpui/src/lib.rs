@@ -93,16 +93,40 @@ pub fn install_runtime(dirs: AppDirs) {
     if omp_core::host::try_host().is_some() {
         return;
     }
+    let t = std::time::Instant::now();
     omp_core::app_state::initialize(&dirs);
-    if let Err(error) = omp_core::desktop_transfer::sync_from_webview(&dirs) {
-        log::info!("跳过 omp desktop 共享数据同步：{error}");
+    log::info!("启动计时：app_state::initialize {}ms", t.elapsed().as_millis());
+    let t = std::time::Instant::now();
+    let webview_storage = omp_core::webview_storage::read_tauri_local_storage(&dirs);
+    log::info!("启动计时：read_tauri_local_storage {}ms", t.elapsed().as_millis());
+    match &webview_storage {
+        Ok(storage) => {
+            let t = std::time::Instant::now();
+            if let Err(error) =
+                omp_core::desktop_transfer::sync_from_webview_with_storage(&dirs, storage)
+            {
+                log::info!("跳过 omp desktop 共享数据同步：{error}");
+            }
+            log::info!("启动计时：sync_from_webview {}ms", t.elapsed().as_millis());
+            let t = std::time::Instant::now();
+            if let Err(error) =
+                crate::settings::store::sync_settings_from_webview_with_storage(&dirs, storage)
+            {
+                log::info!("跳过 omp desktop 设置同步：{error}");
+            }
+            log::info!("启动计时：sync_settings_from_webview {}ms", t.elapsed().as_millis());
+        }
+        Err(error) => {
+            log::info!("跳过 omp desktop 共享数据同步：{error}");
+            log::info!("跳过 omp desktop 设置同步：{error}");
+        }
     }
-    if let Err(error) = crate::settings::store::sync_settings_from_webview(&dirs) {
-        log::info!("跳过 omp desktop 设置同步：{error}");
-    }
+    let t = std::time::Instant::now();
     if let Err(error) = omp_core::control::install_skill(&dirs) {
         log::warn!("安装应用控制技能说明失败：{error}");
     }
+    log::info!("启动计时：control::install_skill {}ms", t.elapsed().as_millis());
+    let t = std::time::Instant::now();
     if omp_core::host::install(
         telemetry_sink::install(
             &dirs,
@@ -114,17 +138,22 @@ pub fn install_runtime(dirs: AppDirs) {
     {
         return;
     }
+    log::info!("启动计时：host::install+telemetry {}ms", t.elapsed().as_millis());
+    let t = std::time::Instant::now();
     crate::settings::store::install_proxy(&dirs);
+    log::info!("启动计时：install_proxy {}ms", t.elapsed().as_millis());
     static CROSS_SESSION_BRIDGE: std::sync::OnceLock<
         omp_core::cross_session_bridge::CrossSessionBridgeGuard,
     > = std::sync::OnceLock::new();
     if CROSS_SESSION_BRIDGE.get().is_none() {
+        let t = std::time::Instant::now();
         match omp_core::cross_session_bridge::initialize(omp_core::agent::shared_registry()) {
             Ok(guard) => {
                 let _ = CROSS_SESSION_BRIDGE.set(guard);
             }
             Err(error) => log::warn!("启动跨项目协作桥失败：{error}"),
         }
+        log::info!("启动计时：cross_session_bridge {}ms", t.elapsed().as_millis());
     }
 }
 

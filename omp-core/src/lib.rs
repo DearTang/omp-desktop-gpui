@@ -40,6 +40,7 @@ pub mod omp_config;
 pub mod omp_env;
 pub mod path_guard;
 pub mod perf;
+pub mod plan_annotations;
 pub mod plan_detect;
 pub mod plugin_market;
 pub mod turn_stats;

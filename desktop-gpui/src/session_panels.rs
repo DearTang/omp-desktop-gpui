@@ -8,6 +8,7 @@ use my_gpui_kit::{
 use omp_core::session_transcript::Transcript;
 use omp_core::turn_stats::{
     average_tokens_per_second, compute_turn_summaries, format_token_count, format_tokens_per_second,
+    last_request_speed,
 };
 use omp_core::usage::UsageTokens;
 use serde_json::Value;
@@ -229,8 +230,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
     cjk + rest.div_ceil(4)
 }
 
-/// 上下文面板数据：全部来自引擎真实上报（`Transcript::context_*` / `messages[*].usage` /
-/// `tokens_per_second`），不再用字符数估算。缺失的项保持 `None`，由面板显示真实降级。
+/// 上下文面板数据：全部来自引擎真实上报（`Transcript::context_*` / `messages[*].usage`），
+/// 不再用字符数估算。缺失的项保持 `None`，由面板显示真实降级。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContextSummary {
     pub segments: Vec<ContextSegment>,
@@ -243,7 +244,7 @@ pub struct ContextSummary {
     /// 本会话助手输出 token 之和（平均速度口径）。
     pub session_output_tokens: u64,
     pub session_turns: usize,
-    /// 引擎上报的实时生成速度（tok/s）。
+    /// 最后一次请求的平均输出速度（tok/s）。
     pub speed: Option<f64>,
     /// 本会话平均速度：累计输出 token / 已完成轮次耗时。
     pub average_speed: Option<f64>,
@@ -354,7 +355,7 @@ pub fn context_segments(transcript: &Transcript) -> Vec<ContextSegment> {
 }
 
 /// 汇总上下文面板所需全部真实数据；没有上报时保持 `None` 而非填假值。
-pub fn context_summary(transcript: &Transcript) -> ContextSummary {
+pub fn context_summary(transcript: &Transcript, now_ms: i64) -> ContextSummary {
     let segments = context_segments(transcript);
     let tokens = context_tokens(transcript);
     let percent = context_percent(transcript);
@@ -390,9 +391,11 @@ pub fn context_summary(transcript: &Transcript) -> ContextSummary {
     let average_speed = (speed_tokens > 0 && speed_ms > 0).then(|| {
         average_tokens_per_second(speed_tokens as i64, speed_ms as i64)
     });
-    let speed = transcript
-        .tokens_per_second
-        .filter(|value| value.is_finite() && *value > 0.0);
+    let speed = last_request_speed(
+        &transcript.messages,
+        transcript.live_output_tokens,
+        now_ms,
+    );
     ContextSummary {
         segments,
         tokens,
@@ -742,7 +745,7 @@ pub fn context_popover_content(
         || context_segments(transcript),
         |sources| sources.segments(used, window.unwrap_or(0)),
     );
-    let summary = context_summary(transcript);
+    let summary = context_summary(transcript, crate::workbench::now_unix_ms());
     let ledger = wb.session_ledger.as_ref();
     let ledger_tokens = ledger.filter(|ledger| ledger.tokens.total > 0);
     // 本会话账本优先（压缩后 get_session_stats 会缩水）；没有账本才退回引擎快照。
@@ -1351,7 +1354,7 @@ mod tests {
             message("a1", "assistant", "很长的回复内容".repeat(30).as_str(), 100, None),
         ];
         assert!(context_segments(&transcript).is_empty());
-        let summary = context_summary(&transcript);
+        let summary = context_summary(&transcript, 0);
         assert_eq!(summary.tokens, None);
         assert_eq!(summary.window, None);
         assert_eq!(summary.percent, None);
@@ -1367,16 +1370,16 @@ mod tests {
         ];
         transcript.context_tokens = Some(12_000);
         transcript.context_window = Some(80_000);
-        transcript.tokens_per_second = Some(54.0);
+        transcript.messages[1].duration_ms = Some(1_000);
         let segments = context_segments(&transcript);
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].tokens, 12_000);
         assert!((segments[0].ratio - 0.15).abs() < 1e-6);
-        let summary = context_summary(&transcript);
+        let summary = context_summary(&transcript, 0);
         assert_eq!(summary.session_tokens, 400);
         assert_eq!(summary.session_output_tokens, 40);
         assert_eq!(summary.session_turns, 1);
-        assert_eq!(summary.speed, Some(54.0));
+        assert_eq!(summary.speed, Some(40.0), "实时速度取最后一次请求的平均速度");
         assert_eq!(summary.percent, Some(15.0));
         assert_eq!(summary.average_speed, Some(40.0));
         let segments = context_segments(&transcript);

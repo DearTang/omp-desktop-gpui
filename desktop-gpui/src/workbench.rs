@@ -1,5 +1,5 @@
 use base64::Engine as _;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,9 +71,7 @@ pub enum UiEvent {
     FontSizeStep(f32),
     /// 字号快捷键：把当前作用域的字号复位到默认值。
     FontSizeReset,
-    SelectPersona(String),
     EditGoal,
-    EditMaxCost,
     OptimizeDraft,
     RestoreDraft,
     OpenMemories,
@@ -485,19 +483,6 @@ struct PlanScanEntry {
     anchor: Option<String>,
 }
 
-/// 实时速度学习样本（magpie liveRates 口径）：按模型累计内容字节与真实输出 token。
-#[derive(Default)]
-struct TokenRateSample {
-    bytes: i64,
-    output: i64,
-    seen: u32,
-}
-
-/// 未学满回复时的默认换算：英文约 4 字节/token，中文约 1.5 字/token（≈0.22）。
-const DEFAULT_TOKENS_PER_BYTE: f64 = 0.25;
-/// 学满这么多条已完成回复才用学到的比例（magpie liveRateMin）。
-const TOKEN_RATE_MIN_REPLIES: u32 = 3;
-
 pub struct Workbench {
     pub dirs: omp_core::host::AppDirs,
     pub status: StatusSnapshot,
@@ -572,6 +557,11 @@ pub struct Workbench {
     catalog_failed_at: Option<Instant>,
     pub model_options: HashMap<String, Vec<(String, String)>>,
     pub quick_prompts: Vec<(String, String)>,
+    /// 快捷提示词来源（提示词文件 + 项目状态文件）的修改时间；变化时在 tick 里刷新。
+    prompts_stamp: Option<(
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+    )>,
     pub selected_model: String,
     pub thinking: String,
     default_model: String,
@@ -619,7 +609,7 @@ pub struct Workbench {
     pub draft_persona: String,
     pub effective_persona: String,
     pub draft_goal: Option<String>,
-    pub max_cost: Option<f64>,
+    pub goal_token_budget: Option<u32>,
     pub attachments: Vec<std::path::PathBuf>,
     pub images: Vec<(String, String)>,
     pub original_prompt: Option<String>,
@@ -636,7 +626,7 @@ pub struct Workbench {
     pub history_picker: Option<usize>,
     /// 会话目标状态（`Update::Goal` 的原始 JSON：enabled/mode/goal）。
     pub goal_state: Option<serde_json::Value>,
-    goal_before_edit: Option<(Option<String>, Option<f64>)>,
+    goal_before_edit: Option<(Option<String>, Option<u32>)>,
     pub more_open: bool,
     pub model_query: String,
     pub model_search: Option<Entity<my_gpui_kit::InputState>>,
@@ -719,13 +709,6 @@ pub struct Workbench {
     pub session_ledger: Option<omp_core::usage::SessionLedger>,
     ledger_file: String,
     ledger_completed_usage: usize,
-    speed_session: String,
-    /// 实时速度样本：(时刻, 当前流式消息内容字节)。
-    speed_samples: VecDeque<(i64, i64)>,
-    /// 按模型累计的 token/内容字节学习样本。
-    speed_rates: HashMap<String, TokenRateSample>,
-    /// 已学习过的消息 id（避免重复累计）。
-    learned_messages: HashSet<String>,
     stats_epoch: u64,
     ledger_epoch: u64,
     auto_compaction_request: u64,
@@ -764,7 +747,6 @@ pub struct Workbench {
     session_id_aliases: HashMap<String, String>,
     pub temp_prompts: omp_core::temp_prompts::TempPromptStore,
     launch_lean: bool,
-    launch_cost: Option<f64>,
     pending_launch_id: Option<String>,
     last_catalog_refresh: Instant,
     /// 各会话最近一次收到帧/更新的毫秒时间戳，用于空闲退出判定。
@@ -809,7 +791,7 @@ fn idle_task_name(text: &str) -> String {
 }
 
 /// 当前 Unix 毫秒时间戳。
-fn now_unix_ms() -> i64 {
+pub(crate) fn now_unix_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -869,6 +851,7 @@ pub(crate) fn workbench_shortcut_event(
 
 impl Workbench {
     pub fn new(dirs: omp_core::host::AppDirs, status: StatusSnapshot) -> Self {
+        let t_new = std::time::Instant::now();
         let actor = SessionActor::new(dirs.clone());
         let settings = crate::settings::store::load(&dirs);
         let defaults = settings.clone().unwrap_or_default();
@@ -889,12 +872,18 @@ impl Workbench {
             .and_then(|profile| profile.thinking_level.as_deref())
             .unwrap_or(&shared.default_thinking);
         let default_thinking = normalize_thinking_setting(&shared.default_thinking);
-        // 首屏读索引（无变化直接复用，部分过期只重读变化文件）；actor 启动时自带的
-        // LoadCatalog 走同一增量路径，不再额外发一次全量 RescanCatalog。
-        let (sessions, catalog_error) = match omp_core::catalog::list_sessions(&dirs, 1000, false) {
-            Ok(sessions) => (sessions, None),
-            Err(error) => (Vec::new(), Some(error)),
+        // 首屏只读索引缓存（不校验文件新鲜度，避免首帧被全量 stat 阻塞）；
+        // actor 的 LoadCatalog 在后台做校验/增量刷新并经 Update::Sessions 回填。
+        // 没有可用索引时才退回同步扫描。
+        let t = std::time::Instant::now();
+        let (sessions, catalog_error) = match omp_core::catalog::cached_sessions(&dirs, 1000) {
+            Some(sessions) => (sessions, None),
+            None => match omp_core::catalog::list_sessions(&dirs, 1000, false) {
+                Ok(sessions) => (sessions, None),
+                Err(error) => (Vec::new(), Some(error)),
+            },
         };
+        log::info!("启动计时：Workbench sessions {}ms ({} 条)", t.elapsed().as_millis(), sessions.len());
         let projects = omp_core::sidebar_state::ProjectsState::load(&dirs).unwrap_or_default();
         let workspace_settings = omp_core::app_state::read_data_or_default(&dirs, "settings").ok();
         let active_cwd = workspace_settings
@@ -932,6 +921,7 @@ impl Workbench {
         let idle_badges = crate::management::load_schedules(&dirs)
             .map(|state| crate::management::idle_badge_counts(&state))
             .unwrap_or((0, 0));
+        log::info!("启动计时：Workbench::new 合计 {}ms", t_new.elapsed().as_millis());
         let mut workbench = Self {
             dirs,
             status,
@@ -991,6 +981,7 @@ impl Workbench {
             catalog_failed_at: None,
             model_options: HashMap::new(),
             quick_prompts: Vec::new(),
+            prompts_stamp: None,
             selected_model: initial_model,
             thinking: normalize_thinking_setting(initial_thinking),
             default_model: shared.default_model.clone(),
@@ -1035,7 +1026,7 @@ impl Workbench {
             draft_persona: String::new(),
             effective_persona: String::new(),
             draft_goal: None,
-            max_cost: None,
+            goal_token_budget: None,
             attachments: Vec::new(),
             images: Vec::new(),
             original_prompt: None,
@@ -1116,10 +1107,6 @@ impl Workbench {
             session_ledger: None,
             ledger_file: String::new(),
             ledger_completed_usage: 0,
-            speed_session: String::new(),
-            speed_samples: VecDeque::new(),
-            speed_rates: HashMap::new(),
-            learned_messages: HashSet::new(),
             stats_epoch: 0,
             ledger_epoch: 0,
             auto_compaction_request: 0,
@@ -1145,7 +1132,6 @@ impl Workbench {
             session_id_aliases: HashMap::new(),
             temp_prompts: omp_core::temp_prompts::TempPromptStore::new(),
             launch_lean: false,
-            launch_cost: None,
             pending_launch_id: None,
             last_catalog_refresh: Instant::now(),
             last_frame_at: HashMap::new(),
@@ -1180,7 +1166,7 @@ impl Workbench {
         );
         self.attachments = draft.attachments;
         self.draft_goal = draft.objective;
-        self.max_cost = draft.max_cost;
+        self.goal_token_budget = draft.token_budget;
         self.pending_draft = Some(draft.text);
     }
 
@@ -1754,19 +1740,23 @@ impl Workbench {
 
     pub fn begin_goal_edit(&mut self) {
         if self.goal_before_edit.is_none() {
-            self.goal_before_edit = Some((self.draft_goal.clone(), self.max_cost));
+            self.goal_before_edit = Some((self.draft_goal.clone(), self.goal_token_budget));
         }
     }
-    pub fn commit_goal(&mut self, objective: Option<String>, max_cost: Option<f64>) {
+    pub fn commit_goal(&mut self, objective: Option<String>, goal_token_budget: Option<u32>) {
         self.draft_goal = objective.filter(|value| !value.trim().is_empty());
-        self.max_cost = max_cost.filter(|value| value.is_finite() && *value > 0.0);
+        self.goal_token_budget = if self.draft_goal.is_some() {
+            goal_token_budget.filter(|value| *value > 0)
+        } else {
+            None
+        };
         self.goal_before_edit = None;
         self.record_welcome_draft();
     }
     pub fn cancel_goal_edit(&mut self) {
-        if let Some((objective, max_cost)) = self.goal_before_edit.take() {
+        if let Some((objective, goal_token_budget)) = self.goal_before_edit.take() {
             self.draft_goal = objective;
-            self.max_cost = max_cost;
+            self.goal_token_budget = goal_token_budget;
         }
     }
     pub fn cancel_optimize(&mut self) {
@@ -2543,6 +2533,8 @@ impl Workbench {
                 now_unix_ms(),
             ) {
                 self.persist_run_state();
+                // 运行态转异常必须重绘：否则状态条/侧栏停在旧的「已完成」。
+                changed = true;
             }
             // 启动/投递失败：清掉永远不会有回执的「已发送」记录，解除 busy 假象。
             let pending = self.sent_prompts.remove(task_id).unwrap_or_default();
@@ -2572,16 +2564,21 @@ impl Workbench {
                 }
             }
         }
-        if running
-            && self.run_state.transition(
+        if running {
+            // 新回合开始覆盖上一轮终态（自动重试 / 后台续跑不经过发送侧的 start_run），
+            // 否则旧的 Failed 是终态，Running 与随后的 Done 都写不进去，红点会一直挂着。
+            if !self.run_state.is_unfinished(task_id) {
+                self.run_state.start_run(task_id, now_unix_ms());
+            }
+            if self.run_state.transition(
                 task_id,
                 omp_core::session_run_state::RunPhase::Running,
                 "",
                 0,
                 now_unix_ms(),
-            )
-        {
-            self.persist_run_state();
+            ) {
+                self.persist_run_state();
+            }
         }
         self.running.insert(task_id.to_owned(), running);
         changed
@@ -3632,7 +3629,7 @@ impl Workbench {
                 text,
                 attachments: self.attachments.clone(),
                 objective: self.draft_goal.clone(),
-                max_cost: self.max_cost,
+                token_budget: self.goal_token_budget,
             },
         );
     }
@@ -3702,6 +3699,28 @@ impl Workbench {
             .unwrap_or_else(|| "global".into());
         self.quick_prompts =
             crate::settings::prompts_view::welcome_prompts(&state, &scope, cwd.as_deref());
+        self.prompts_stamp = Some(self.quick_prompts_stamp());
+    }
+
+    /// 提示词文件与项目状态文件的修改时间；设置页/侧栏/控制接口改动提示词后由 tick 感知。
+    fn quick_prompts_stamp(
+        &self,
+    ) -> (
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+    ) {
+        let prompts = std::fs::metadata(
+            self.dirs
+                .data_dir()
+                .join("ompdesktop")
+                .join(format!("{}.json", omp_core::prompt_data::PROMPTS_KEY)),
+        )
+        .and_then(|meta| meta.modified())
+        .ok();
+        let projects = omp_core::sidebar_state::ProjectsState::projects_path(&self.dirs)
+            .ok()
+            .and_then(|path| std::fs::metadata(path).and_then(|meta| meta.modified()).ok());
+        (prompts, projects)
     }
 
     fn pending_bindings_present(&self) -> bool {
@@ -3854,7 +3873,6 @@ impl Workbench {
             approval_mode: approval.clone(),
             run_id: None,
             lean,
-            max_cost: None,
             model: (!model.is_empty()).then_some(model.clone()),
             resume_model: None,
         });
@@ -3940,22 +3958,9 @@ impl Workbench {
             approval_mode: approval,
             run_id: None,
             lean: session.lean,
-            max_cost: None,
             model: open_model,
             resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
-        cx.notify();
-    }
-
-    pub fn select_persona(&mut self, id: String, cx: &mut Context<Self>) {
-        self.draft_persona = id;
-        self.record_welcome_draft();
-        self.persist_welcome_drafts();
-        if self.draft_persona.trim().is_empty() {
-            self.maybe_prewarm_new_session(cx);
-        } else {
-            self.invalidate_prewarm();
-        }
         cx.notify();
     }
 
@@ -4031,7 +4036,6 @@ impl Workbench {
             ),
             run_id: (!run_id.is_empty()).then_some(run_id),
             lean: false,
-            max_cost: None,
             model: (!model.is_empty()).then_some(model.clone()),
             resume_model: None,
         });
@@ -4044,7 +4048,6 @@ impl Workbench {
             model: (!model.is_empty()).then_some(model),
             thinking: (!thinking.is_empty()).then_some(thinking),
             images: Vec::new(),
-            max_cost: None,
             steer: false,
         });
         self.session_modes.insert(task_id.clone(), mode_code(&mode).into());
@@ -4112,12 +4115,10 @@ impl Workbench {
             approval_mode: approval,
             run_id: None,
             lean: self.launch_lean,
-            max_cost: self.launch_cost,
             model: open_model,
             resume_model: None,
         });
         self.launch_lean = false;
-        self.launch_cost = None;
         self.lean = false;
         self.refresh_git();
         cx.notify();
@@ -4176,7 +4177,6 @@ impl Workbench {
             return;
         };
         let lean = self.lean;
-        let max_cost = self.max_cost;
         if self.active_id.is_none() {
             let isolate = self.selected_branch_mode != crate::project_ops::WorktreeMode::Current;
             let launch_cwd = if isolate {
@@ -4216,7 +4216,6 @@ impl Workbench {
                 .map(|prewarm| (prewarm.id, prewarm.session));
             if let Some((warm_id, warm_session)) = warm {
                 self.launch_lean = lean;
-                self.launch_cost = max_cost;
                 self.pending_launch_id = Some(warm_id.clone());
                 self.new_session(launch_cwd, cx);
                 self.pending_draft = None;
@@ -4237,16 +4236,18 @@ impl Workbench {
                     return;
                 }
                 if let Some(goal) = &self.draft_goal {
-                    if let Err(error) =
-                        crate::session_prompt::prepare_goal(&self.dirs, &temp_id, goal, None)
-                    {
+                    if let Err(error) = crate::session_prompt::prepare_goal(
+                        &self.dirs,
+                        &temp_id,
+                        goal,
+                        self.goal_token_budget,
+                    ) {
                         self.error = Some(error);
                         self.restore_failed_draft(message, from_composer, cx);
                         return;
                     }
                 }
                 self.launch_lean = lean;
-                self.launch_cost = max_cost;
                 self.pending_launch_id = Some(temp_id);
                 self.new_session(launch_cwd, cx);
                 self.pending_draft = None;
@@ -4280,7 +4281,6 @@ impl Workbench {
                     approval_mode: approval,
                     run_id: None,
                     lean,
-                    max_cost: self.max_cost,
                     model: self.session_selected_models.get(&id).cloned(),
                     resume_model,
                 });
@@ -4341,7 +4341,6 @@ impl Workbench {
             model: Some(self.selected_model.clone()),
             thinking: self.prompt_thinking(),
             images,
-            max_cost: self.max_cost,
             steer: false,
         });
         if self.run_state.start_run(&id, now_unix_ms()) {
@@ -5061,6 +5060,123 @@ impl Workbench {
         cx.notify();
     }
 
+    /// 计划分段批注：给某一块加一条批注条目（已存在不覆盖）。
+    pub fn add_plan_note(
+        &mut self,
+        session: &str,
+        plan_id: &str,
+        block: usize,
+        excerpt: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_ui.mutate(session, |state| {
+            let mut draft = state.plan_notes.get(plan_id).cloned().unwrap_or_default();
+            if draft.blocks.contains_key(&block) {
+                return;
+            }
+            draft.blocks.insert(
+                block,
+                omp_core::plan_annotations::PlanBlockNote {
+                    block,
+                    excerpt: excerpt.to_owned(),
+                    note: String::new(),
+                },
+            );
+            omp_core::plan_annotations::write_plan_notes(&mut state.plan_notes, plan_id, Some(draft));
+        });
+        cx.notify();
+    }
+
+    /// 更新某条块批注的正文；草稿或条目不存在时忽略（不复活已删条目）。
+    pub fn set_plan_note_text(
+        &mut self,
+        session: &str,
+        plan_id: &str,
+        block: usize,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_ui.mutate(session, |state| {
+            if let Some(draft) = state.plan_notes.get_mut(plan_id) {
+                if let Some(entry) = draft.blocks.get_mut(&block) {
+                    entry.note = note;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// 更新整份计划的全局意见。
+    pub fn set_plan_global_note(
+        &mut self,
+        session: &str,
+        plan_id: &str,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_ui.mutate(session, |state| {
+            let mut draft = state.plan_notes.get(plan_id).cloned().unwrap_or_default();
+            draft.global = note;
+            omp_core::plan_annotations::write_plan_notes(&mut state.plan_notes, plan_id, Some(draft));
+        });
+        cx.notify();
+    }
+
+    /// 删除一条块批注。
+    pub fn remove_plan_note(
+        &mut self,
+        session: &str,
+        plan_id: &str,
+        block: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_ui.mutate(session, |state| {
+            let Some(mut draft) = state.plan_notes.get(plan_id).cloned() else {
+                return;
+            };
+            draft.blocks.remove(&block);
+            omp_core::plan_annotations::write_plan_notes(&mut state.plan_notes, plan_id, Some(draft));
+        });
+        cx.notify();
+    }
+
+    /// 清空一份计划的全部批注草稿。
+    pub fn clear_plan_notes(&mut self, session: &str, plan_id: &str, cx: &mut Context<Self>) {
+        self.session_ui.mutate(session, |state| {
+            state.plan_notes.remove(plan_id);
+        });
+        cx.notify();
+    }
+
+    /// 计划卡「按批注修订」：拼反馈正文发回模型，成功后清空草稿。
+    pub fn send_plan_annotations(&mut self, session: &str, plan_id: &str, cx: &mut Context<Self>) {
+        let Some(draft) = self
+            .session_ui
+            .peek(session)
+            .and_then(|state| state.plan_notes.get(plan_id))
+            .cloned()
+        else {
+            return;
+        };
+        let notes: Vec<omp_core::plan_annotations::PlanBlockNote> =
+            draft.blocks.values().cloned().collect();
+        let feedback = omp_core::plan_annotations::build_plan_feedback(&notes, &draft.global);
+        if feedback.is_empty() || self.active_cwd.is_none() {
+            return;
+        }
+        // 批注反馈不携带输入框里尚未发送的附件与图片，发送后原样恢复。
+        let attachments = std::mem::take(&mut self.attachments);
+        let images = std::mem::take(&mut self.images);
+        self.submit_message(feedback, false, cx);
+        self.attachments = attachments;
+        self.images = images;
+        self.session_ui.mutate(session, |state| {
+            state.plan_notes.remove(plan_id);
+        });
+        my_gpui_kit::services::toast_success(cx, "批注已发出，等模型出新一版计划");
+        cx.notify();
+    }
+
     pub fn add_images(&mut self, images: Vec<(String, String)>, cx: &mut Context<Self>) {
         if images.is_empty() {
             return;
@@ -5615,7 +5731,6 @@ impl Workbench {
             approval_mode: approval,
             run_id: None,
             lean: session.lean,
-            max_cost: None,
             model: open_model,
             resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
@@ -5834,58 +5949,6 @@ impl Workbench {
             self.ledger_completed_usage = completed_usage;
             self.refresh_session_ledger(cx);
         }
-        // magpie liveRates 口径：用已完成回复的真实 usage.output 与内容字节学习
-        // token/字节比例；usage.output 只在流末尾一次性到位，不能拿它做实时增量。
-        let model_key = transcript.model.clone().unwrap_or_default();
-        for message in &transcript.messages {
-            if message.role != "assistant"
-                || message.streaming
-                || message.output_usage.is_none_or(|output| output <= 0)
-                || message.content_bytes <= 0
-                || !self.learned_messages.insert(message.id.clone())
-            {
-                continue;
-            }
-            let sample = self.speed_rates.entry(model_key.clone()).or_default();
-            sample.bytes = sample.bytes.saturating_add(message.content_bytes);
-            sample.output = sample
-                .output
-                .saturating_add(message.output_usage.unwrap_or(0));
-            sample.seen = sample.seen.saturating_add(1);
-        }
-        // 实时速度样本：当前流式消息的内容字节（正文 + 思考 + 工具参数）。
-        let streamed_bytes = transcript
-            .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "assistant" && message.streaming)
-            .map_or(0, |message| message.content_bytes);
-        if self.speed_session != task_id {
-            self.speed_session = task_id.to_owned();
-            self.speed_samples.clear();
-        }
-        if self
-            .speed_samples
-            .back()
-            .is_some_and(|&(_, bytes)| streamed_bytes < bytes)
-        {
-            // 新一条流式消息开始：窗口重新起算，不沿用上一条的基数。
-            self.speed_samples.clear();
-        }
-        let now = now_unix_ms();
-        let push = self.speed_samples.back().is_none_or(|&(at, bytes)| {
-            now - at >= 100 || streamed_bytes != bytes
-        });
-        if push {
-            self.speed_samples.push_back((now, streamed_bytes));
-            while self
-                .speed_samples
-                .front()
-                .is_some_and(|&(at, _)| now - at > 4_000)
-            {
-                self.speed_samples.pop_front();
-            }
-        }
         // 回合刚开始就切快档，不等上一个 30s 慢档自然到期。
         if transcript.busy && !self.transcripts.get(task_id).is_some_and(|old| old.busy) {
             self.restart_ledger_timer(cx);
@@ -5893,47 +5956,6 @@ impl Workbench {
         if !transcript.busy {
             self.schedule_session_stats(cx);
         }
-    }
-
-    /// 最近约 3 秒的输出速度（内容字节/秒 × token/字节比例）；超过 1.5 秒没有新增输出按 0 处理。
-    pub fn token_speed_now(&self, now_ms: i64) -> Option<f64> {
-        if let Some(active) = self.active_id.as_deref() {
-            if self.speed_session != active {
-                return None;
-            }
-        }
-        let first = self
-            .speed_samples
-            .iter()
-            .find(|(at, _)| now_ms - *at <= 3_000)?;
-        let &(last_at, last_bytes) = self.speed_samples.back()?;
-        if now_ms - last_at > 1_500 {
-            return Some(0.0);
-        }
-        let dt = last_at - first.0;
-        if dt < 200 {
-            return None;
-        }
-        let bytes = (last_bytes - first.1).max(0) as f64;
-        Some(bytes / (dt as f64 / 1000.0) * self.token_rate())
-    }
-
-    /// 当前模型的 token/内容字节比例：学满 3 条用实测比例（magpie liveRates），否则用默认换算。
-    fn token_rate(&self) -> f64 {
-        let model = self
-            .active_id
-            .as_deref()
-            .and_then(|id| self.transcripts.get(id))
-            .and_then(|transcript| transcript.model.as_deref())
-            .unwrap_or_default();
-        self.speed_rates
-            .get(model)
-            .filter(|sample| {
-                sample.seen >= TOKEN_RATE_MIN_REPLIES && sample.bytes > 0 && sample.output > 0
-            })
-            .map_or(DEFAULT_TOKENS_PER_BYTE, |sample| {
-                sample.output as f64 / sample.bytes as f64
-            })
     }
 
     /// 回合结束 omp 已落盘用量：与 Tauri agent_end 一样 400ms 防抖后补拉统计与账本，
@@ -6151,7 +6173,6 @@ impl Workbench {
                     model: None,
                     thinking: None,
                     images: Vec::new(),
-                    max_cost: None,
                     steer: false,
                 });
                 my_gpui_kit::services::toast_success(cx, "MCP 配置已应用：已重载 MCP 服务");
@@ -6196,7 +6217,6 @@ impl Workbench {
             approval_mode: approval_mode(self.mode_label()).map(str::to_owned),
             run_id: None,
             lean: session.lean,
-            max_cost: None,
             model: self.session_selected_models.get(task_id).cloned(),
             resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
@@ -6734,7 +6754,6 @@ impl Workbench {
             model: Some(self.selected_model.clone()),
             thinking: self.prompt_thinking(),
             images,
-            max_cost: self.max_cost,
             steer,
         });
         self.sent_prompts
@@ -7445,6 +7464,12 @@ impl Workbench {
             .map(|duration| duration.as_millis() as i64)
             .unwrap_or(0);
         let mut changed = self.drain_updates(cx);
+        // 提示词数据或项目业务类型在设置/侧栏/控制接口里改动后，刷新快捷提示词条。
+        if self.prompts_stamp != Some(self.quick_prompts_stamp()) {
+            self.refresh_quick_prompts();
+            changed = true;
+            cx.notify();
+        }
         // 按 id 打开会话的后台查盘回填：找到就打开，找不到报错。
         let lookup_done = self
             .pending_session_lookup
@@ -8259,35 +8284,19 @@ impl Render for Workbench {
         if let Some(_confirm) = self.idle_save_confirm.clone() {
             let weak_stop = (*weak).clone();
             let weak_save = (*weak).clone();
-            let weak_cancel = (*weak).clone();
             let weak_close = (*weak).clone();
             top_overlays.push(
                 my_gpui_kit::MyDialog::new("idle-save-confirm-dialog", "保存为闲时任务")
                     .open(true)
                     .confirm_text("停止并保存")
-                    .cancel_text("取消")
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().child("当前会话正在运行，是否同步停止当前任务？"))
-                            .child(
-                                my_gpui_kit::MyButton::new("idle-save-only")
-                                    .label("仅保存")
-                                    .secondary()
-                                    .small()
-                                    .on_click(move |_, cx| {
-                                        let _ = weak_save
-                                            .update(cx, |wb, cx| wb.confirm_idle_save(false, cx));
-                                    }),
-                            ),
-                    )
+                    // 无「取消」按钮：次要操作改为「仅保存」；X / Esc 关闭仍不保存。
+                    .cancel_text("仅保存")
+                    .child(div().child("当前会话正在运行，是否同步停止当前任务？"))
                     .on_confirm(move |_, cx| {
                         let _ = weak_stop.update(cx, |wb, cx| wb.confirm_idle_save(true, cx));
                     })
                     .on_cancel(move |_, cx| {
-                        let _ = weak_cancel.update(cx, |wb, cx| wb.cancel_idle_save(cx));
+                        let _ = weak_save.update(cx, |wb, cx| wb.confirm_idle_save(false, cx));
                     })
                     .on_close(move |_, cx| {
                         let _ = weak_close.update(cx, |wb, cx| wb.cancel_idle_save(cx));
@@ -10235,6 +10244,80 @@ mod tests {
     use my_gpui_kit::test::TestWindowExt as _;
     use my_gpui_kit::AnyWindowHandle;
 
+    #[my_gpui_kit::test]
+    fn plan_annotations_roundtrip(cx: &mut my_gpui_kit::TestAppContext) {
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::TranscriptMessage;
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |wb, cx| {
+            wb.active_id = Some("s1".into());
+            wb.active_cwd = Some("C:/work".into());
+            wb.sessions.push(SessionMeta {
+                id: "s1".into(),
+                cwd: "C:/work".into(),
+                ..Default::default()
+            });
+            let mut transcript = Transcript::default();
+            transcript.session_id = "s1".into();
+            transcript.messages = vec![
+                TranscriptMessage {
+                    id: "u1".into(),
+                    role: "user".into(),
+                    text: "帮我做个计划".into(),
+                    ..Default::default()
+                },
+                TranscriptMessage {
+                    id: "a1".into(),
+                    role: "assistant".into(),
+                    text: "## 实施计划\n\n- 第一步\n- 第二步".into(),
+                    ..Default::default()
+                },
+            ];
+            wb.transcripts.insert("s1".into(), transcript);
+            wb.attachments.push(std::path::PathBuf::from("C:/work/note.txt"));
+
+            wb.add_plan_note("s1", "a1", 2, "- 第二步", cx);
+            wb.add_plan_note("s1", "a1", 2, "- 第二步", cx);
+            let draft = wb
+                .session_ui
+                .peek("s1")
+                .and_then(|state| state.plan_notes.get("a1"))
+                .cloned()
+                .unwrap();
+            assert_eq!(draft.blocks.len(), 1, "重复点同一块不重复建条目");
+            assert_eq!(draft.blocks.get(&2).unwrap().excerpt, "- 第二步");
+
+            wb.set_plan_note_text("s1", "a1", 2, "拆成两步".into(), cx);
+            wb.set_plan_global_note("s1", "a1", "整体再简练".into(), cx);
+            wb.send_plan_annotations("s1", "a1", cx);
+
+            let sent = wb.sent_prompts.get("s1").cloned().unwrap_or_default();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].0.contains("1. 关于「- 第二步」：拆成两步"),
+                "{}",
+                sent[0].0
+            );
+            assert!(
+                sent[0].0.contains("整份计划的补充意见：整体再简练"),
+                "{}",
+                sent[0].0
+            );
+            assert!(
+                !sent[0].0.contains("附件："),
+                "批注反馈不带输入框附件: {}",
+                sent[0].0
+            );
+            assert_eq!(wb.attachments.len(), 1, "发送后输入框附件原样恢复");
+            assert!(
+                wb.session_ui
+                    .peek("s1")
+                    .map_or(true, |state| state.plan_notes.get("a1").is_none()),
+                "发送后草稿清空"
+            );
+        });
+    }
+
     fn last_toast(
         cx: &my_gpui_kit::App,
     ) -> Option<(String, my_gpui_kit::services::FeedbackKind)> {
@@ -10333,8 +10416,11 @@ mod tests {
             window.render_frame(cx);
             window.render_frame(cx);
             assert!(window.try_find("idle-save-confirm-dialog").is_some());
-            assert!(window.try_find("idle-save-only").is_some());
-            window.click("idle-save-only", cx);
+            assert!(
+                window.try_find("idle-save-only").is_none(),
+                "「仅保存」应位于底部按钮区而非正文中间"
+            );
+            window.click("dialog-cancel-idle-save-confirm-dialog", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -10937,101 +11023,6 @@ mod tests {
             assert_eq!(workbench.session_stats.as_ref().map(|stats| stats.tool_calls), Some(3));
             assert_eq!((ledger_interval_ms(true), ledger_interval_ms(false)), (1_000, 30_000));
             assert_eq!(STATS_DEBOUNCE_MS, 400);
-        });
-    }
-
-    #[my_gpui_kit::test]
-    fn live_speed_samples_use_content_bytes_not_usage(cx: &mut my_gpui_kit::TestAppContext) {
-        let (entity, _window, _temp) = ask_test_workbench(cx);
-        entity.update(cx, |workbench, cx| {
-            stats_test_session(workbench, true);
-            let mut transcript = Transcript {
-                busy: true,
-                ..Default::default()
-            };
-            transcript
-                .messages
-                .push(omp_core::session_transcript::TranscriptMessage {
-                    id: "m1".into(),
-                    role: "assistant".into(),
-                    streaming: true,
-                    content_bytes: 4,
-                    ..Default::default()
-                });
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(
-                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
-                Some(4)
-            );
-            transcript.messages[0].content_bytes = 8;
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(
-                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
-                Some(8)
-            );
-            // message_end：usage.output 一次性到位，实时样本不能跟着跳成 usage 总量。
-            transcript.messages[0].streaming = false;
-            transcript.messages[0].output_usage = Some(2_000);
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(
-                workbench.speed_samples.back().map(|&(_, bytes)| bytes),
-                Some(0),
-                "流式结束回到 0，不出现 2000/3s 这类虚高读数"
-            );
-        });
-    }
-
-    #[my_gpui_kit::test]
-    fn token_rate_learns_from_completed_replies(cx: &mut my_gpui_kit::TestAppContext) {
-        let (entity, _window, _temp) = ask_test_workbench(cx);
-        entity.update(cx, |workbench, cx| {
-            stats_test_session(workbench, true);
-            let completed = |id: &str| omp_core::session_transcript::TranscriptMessage {
-                id: id.into(),
-                role: "assistant".into(),
-                output_usage: Some(100),
-                content_bytes: 100,
-                ..Default::default()
-            };
-            let mut transcript = Transcript {
-                busy: true,
-                ..Default::default()
-            };
-            transcript.messages.push(completed("a1"));
-            transcript.messages.push(completed("a2"));
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(
-                workbench.token_rate(),
-                DEFAULT_TOKENS_PER_BYTE,
-                "不足 3 条回复用默认换算"
-            );
-            transcript.messages.push(completed("a3"));
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(
-                workbench.token_rate(),
-                1.0,
-                "3 条后按真实 output/内容字节学习"
-            );
-            workbench.sync_active_transcript("stats-session", &transcript, cx);
-            assert_eq!(workbench.token_rate(), 1.0, "重复同步不重复累计");
-        });
-    }
-
-    #[my_gpui_kit::test]
-    fn live_token_speed_uses_sliding_window_and_decays(cx: &mut my_gpui_kit::TestAppContext) {
-        let (entity, _window, _temp) = ask_test_workbench(cx);
-        entity.update(cx, |workbench, _| {
-            workbench.speed_samples.clear();
-            workbench.speed_samples.push_back((1_000, 100));
-            workbench.speed_samples.push_back((2_000, 300));
-            assert_eq!(workbench.token_speed_now(2_100), Some(50.0));
-            workbench.speed_samples.push_back((3_000, 300));
-            assert_eq!(workbench.token_speed_now(3_100), Some(25.0));
-            assert_eq!(
-                workbench.token_speed_now(4_600),
-                Some(0.0),
-                "超过 1.5 秒没有新增输出按 0 处理"
-            );
         });
     }
 
@@ -12440,18 +12431,23 @@ mod tests {
             crate::project_ops::WorktreeMode::Current
         );
         workbench.draft_goal = Some("old".into());
-        workbench.max_cost = Some(3.0);
+        workbench.goal_token_budget = Some(300_000);
         workbench.active_cwd = Some("F:/demo".into());
         workbench.begin_goal_edit();
         workbench.draft_goal = Some("changed".into());
-        workbench.max_cost = Some(8.0);
+        workbench.goal_token_budget = Some(800_000);
         workbench.cancel_goal_edit();
         assert_eq!(workbench.draft_goal.as_deref(), Some("old"));
-        assert_eq!(workbench.max_cost, Some(3.0));
+        assert_eq!(workbench.goal_token_budget, Some(300_000));
         workbench.begin_goal_edit();
-        workbench.commit_goal(Some("new".into()), Some(0.0));
+        workbench.commit_goal(Some("new".into()), Some(0));
         assert_eq!(workbench.draft_goal.as_deref(), Some("new"));
-        assert_eq!(workbench.max_cost, None);
+        assert_eq!(workbench.goal_token_budget, None);
+        workbench.commit_goal(Some("new".into()), Some(500_000));
+        assert_eq!(workbench.goal_token_budget, Some(500_000));
+        workbench.commit_goal(None, Some(500_000));
+        assert_eq!(workbench.draft_goal, None);
+        assert_eq!(workbench.goal_token_budget, None);
     }
 
     #[test]

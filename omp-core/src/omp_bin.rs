@@ -257,15 +257,18 @@ pub fn ensure_omp_visible() -> Option<String> {
             }
         }
     }
-    // PATH 上没有：去已知目录找（bun 全局 bin → npm 前缀）
-    for dir in fallback_omp_dirs() {
-        if let Some(hit) = omp_exe_in_dir(Path::new(&dir)) {
-            extend_path_override(&dir);
-            log::info!("omp 不在 PATH 上，已把 {dir} 并入应用内 PATH");
-            return Some(hit);
-        }
+    // PATH 上没有：先去已知目录找（bun 全局 bin），命中就不必等 `npm config get prefix` 子进程（~1s）。
+    let mut adopt = |dir: &str| -> Option<String> {
+        let hit = omp_exe_in_dir(Path::new(dir))?;
+        extend_path_override(dir);
+        log::info!("omp 不在 PATH 上，已把 {dir} 并入应用内 PATH");
+        Some(hit)
+    };
+    if let Some(hit) = known_omp_dirs().iter().find_map(|dir| adopt(dir)) {
+        return Some(hit);
     }
-    None
+    // 已知目录也没有：再问一次 npm 前缀（自定义 prefix 不在 PATH 上时命中）
+    fallback_omp_dirs().iter().find_map(|dir| adopt(dir))
 }
 
 /// omp 可见的 PATH：当前生效 PATH + omp 所在目录（去重、保持顺序）。

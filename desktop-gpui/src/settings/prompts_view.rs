@@ -792,7 +792,6 @@ pub fn welcome_prompts(
     prompt_data::prompt_candidates(state, scope, cwd, &builtins, satisfied.as_ref())
         .into_iter()
         .filter(|entry| entry.enabled && !entry.prompt.trim().is_empty())
-        .take(6)
         .map(|entry| (entry.label, entry.prompt))
         .collect()
 }
@@ -2017,6 +2016,36 @@ mod tests {
         assert!(global.iter().any(|(label, _)| label == "真机测试"));
         assert!(!global.iter().any(|(label, _)| label == "项目提示"));
         assert!(!global.iter().any(|(label, _)| label == "代码审查"));
+    }
+
+    #[test]
+    fn welcome_prompts_include_every_enabled_prompt_beyond_six() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for index in 0..8 {
+            prompt_data::upsert_prompt(
+                root,
+                "dev",
+                prompt_data::PromptEntry {
+                    id: format!("custom-{index}"),
+                    label: format!("自定义{index}"),
+                    prompt: format!("正文{index}"),
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let state = prompt_data::load_prompts(root).unwrap();
+        let prompts = welcome_prompts(&state, "dev", None);
+        for index in 0..8 {
+            assert!(
+                prompts
+                    .iter()
+                    .any(|(label, _)| label == &format!("自定义{index}")),
+                "第 {index} 条自定义提示词被截断"
+            );
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! 纯函数，输入消息流与当前时刻；界面「本轮小结」与顶部状态条共用。
 
-use crate::session_transcript::TranscriptMessage;
+use crate::session_transcript::{is_failure_stop_reason, TranscriptMessage};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnSummary {
@@ -21,6 +21,8 @@ pub struct TurnSummary {
     pub output_duration_ms: i64,
     /// 该轮是否仍在进行（有消息在流式输出或工具仍在运行）。
     pub running: bool,
+    /// 该轮以失败收尾（助手消息 stopReason=error/failed，不含用户主动中断）。
+    pub failed: bool,
     /// 会话内仍在后台运行的工具数：只挂到最后一轮，其余轮为 0（对齐 Tauri `computeTurnSummaries`）。
     pub background_jobs: u32,
 }
@@ -55,6 +57,7 @@ pub fn compute_turn_summaries(
         let mut output_tokens: Option<i64> = None;
         let mut output_duration_ms = 0i64;
         let mut running = false;
+        let mut failed = false;
         for message in turn {
             if let Some(completed) = message.completed_at {
                 end_at = end_at.max(completed);
@@ -67,6 +70,13 @@ pub fn compute_turn_summaries(
                 running = true;
             }
             if message.role == "assistant" {
+                if message
+                    .stop_reason
+                    .as_deref()
+                    .is_some_and(is_failure_stop_reason)
+                {
+                    failed = true;
+                }
                 if let Some(used) = message.usage {
                     *tokens.get_or_insert(0) += used;
                 }
@@ -101,6 +111,7 @@ pub fn compute_turn_summaries(
             output_tokens,
             output_duration_ms,
             running: running && live,
+            failed: failed && !running,
             background_jobs: 0,
         });
     };
@@ -131,6 +142,41 @@ pub fn average_tokens_per_second(tokens: i64, elapsed_ms: i64) -> f64 {
         return 0.0;
     }
     tokens as f64 / (elapsed_ms as f64 / 1000.0)
+}
+
+/// 最后一次请求的平均输出速度（tok/s）：最近一条 assistant 消息的输出 token ÷ 请求耗时，
+/// 与 omp `calculateTokensPerSecond` 同口径。流式请求的耗时按当前时刻累计；没有输出 token
+/// 或耗时不足 100ms 时回退上一条有数据的请求，避免读数在停顿/工具阶段跳成 0。
+pub fn last_request_speed(
+    messages: &[TranscriptMessage],
+    live_output_tokens: Option<i64>,
+    now_ms: i64,
+) -> Option<f64> {
+    const MIN_DURATION_MS: i64 = 100;
+    for message in messages.iter().rev().filter(|message| message.role == "assistant") {
+        let output = if message.streaming {
+            live_output_tokens.or(message.output_usage)
+        } else {
+            message.output_usage
+        };
+        let Some(output) = output.filter(|output| *output > 0) else {
+            continue;
+        };
+        let duration_ms = match message.duration_ms.filter(|ms| *ms > 0) {
+            Some(ms) => ms,
+            None if message.streaming
+                && message.created_at > 0
+                && now_ms > message.created_at =>
+            {
+                now_ms - message.created_at
+            }
+            _ => continue,
+        };
+        if duration_ms >= MIN_DURATION_MS {
+            return Some(average_tokens_per_second(output, duration_ms));
+        }
+    }
+    None
 }
 
 /// Token 数量按标准单位格式化（对齐 Tauri `formatTokenCount`）：
@@ -327,6 +373,31 @@ mod tests {
     }
 
     #[test]
+    fn last_request_speed_averages_latest_request_and_falls_back() {
+        let user = message("u1", "user", 1_000);
+        let mut done = message("a1", "assistant", 2_000);
+        done.output_usage = Some(100);
+        done.duration_ms = Some(2_000);
+        assert_eq!(last_request_speed(&[user.clone(), done.clone()], None, 9_000), Some(50.0));
+
+        // 流式请求：已输出 token ÷ 已耗时，随时间平滑变化，停顿不归 0。
+        let mut live = message("a2", "assistant", 10_000);
+        live.streaming = true;
+        let messages = [user.clone(), done.clone(), live.clone()];
+        assert_eq!(last_request_speed(&messages, Some(50), 11_000), Some(50.0));
+        assert_eq!(last_request_speed(&messages, Some(50), 12_000), Some(25.0));
+        // 刚开始还没拿到输出 token：回退上一次请求的平均速度，不显示 0。
+        assert_eq!(last_request_speed(&messages, None, 10_050), Some(50.0));
+        assert_eq!(last_request_speed(&messages, Some(0), 11_000), Some(50.0));
+
+        // 不足 100ms 或没有输出 token 的请求不产出读数。
+        let mut instant = message("a3", "assistant", 20_000);
+        instant.streaming = true;
+        assert_eq!(last_request_speed(&[instant], Some(5), 20_050), None);
+        assert_eq!(last_request_speed(&[], None, 0), None);
+    }
+
+    #[test]
     fn formats_long_duration() {
         assert_eq!(format_duration_long(500), "不足 1 秒");
         assert_eq!(format_duration_long(42_000), "42秒");
@@ -357,5 +428,22 @@ mod tests {
         assert_eq!(turns[0].output_tokens, Some(310));
         let speed = average_tokens_per_second(turns[0].output_tokens.unwrap(), 1_000);
         assert_eq!(format_tokens_per_second(speed), "310");
+    }
+
+    #[test]
+    fn failed_turn_marks_summary_and_abort_is_not_failure() {
+        let user = message("u1", "user", 1_000);
+        let mut assistant = message("a1", "assistant", 2_000);
+        assistant.completed_at = Some(3_000);
+        assistant.stop_reason = Some("error".into());
+        let turns = compute_turn_summaries(&[user, assistant], 4_000, false);
+        assert!(turns[0].failed);
+
+        let user = message("u2", "user", 1_000);
+        let mut aborted = message("a2", "assistant", 2_000);
+        aborted.completed_at = Some(3_000);
+        aborted.stop_reason = Some("aborted".into());
+        let turns = compute_turn_summaries(&[user, aborted], 4_000, false);
+        assert!(!turns[0].failed, "用户主动中断不算异常");
     }
 }

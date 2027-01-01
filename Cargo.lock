@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-gpui"
-version = "2.22.1"
+version = "2.23.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -4871,8 +4871,8 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "my-gpui-kit"
-version = "0.13.1"
-source = "git+https://gitee.com/argustang/my-gpui-kit?tag=v0.13.5#bdec49f3af9d6719f4e246af69426ba7a9f1956a"
+version = "0.14.0"
+source = "git+https://gitee.com/argustang/my-gpui-kit?tag=v0.14.0#95463c4e13c846cf26d84636702002e151875336"
 dependencies = [
  "gpui-kit",
  "log",
@@ -4883,8 +4883,8 @@ dependencies = [
 
 [[package]]
 name = "my-gpui-shell"
-version = "0.13.1"
-source = "git+https://gitee.com/argustang/my-gpui-kit?tag=v0.13.5#bdec49f3af9d6719f4e246af69426ba7a9f1956a"
+version = "0.14.0"
+source = "git+https://gitee.com/argustang/my-gpui-kit?tag=v0.14.0#95463c4e13c846cf26d84636702002e151875336"
 dependencies = [
  "gpui-kit",
  "log",

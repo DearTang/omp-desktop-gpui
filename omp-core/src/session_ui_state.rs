@@ -4,6 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::plan_annotations::PlanAnnotationDraft;
+
 pub const MAX_SESSION_UI: usize = 20;
 /// 标签条规范顺序：标签位置固定，不随打开先后跳动。
 pub const SIDE_PANEL_ORDER: [&str; 6] = ["agents", "terminal", "files", "changes", "git", "preview"];
@@ -40,7 +42,7 @@ pub struct SessionUiState {
     pub info_bar_expanded: Option<bool>,
     pub info_open: bool,
     pub prose_only: bool,
-    pub plan_notes: HashMap<String, String>,
+    pub plan_notes: HashMap<String, PlanAnnotationDraft>,
 }
 
 /// 打开（或激活）侧栏标签：已打开只切激活，否则按规范顺序插入。

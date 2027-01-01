@@ -238,6 +238,26 @@ pub fn reload(dirs: &AppDirs, cap: usize) -> Result<Vec<SessionMeta>, String> {
     list_sessions(dirs, cap, true)
 }
 
+/// 只读会话索引缓存，不校验文件新鲜度（冷启动首屏用，随后由后台 `LoadCatalog` 刷新）。
+/// 索引缺失、损坏或版本不符返回 None，调用方退回 `list_sessions`。
+pub fn cached_sessions(dirs: &AppDirs, cap: usize) -> Option<Vec<SessionMeta>> {
+    if cap == 0 {
+        return Some(Vec::new());
+    }
+    let path = sessions_index_path(dirs).ok()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let index = serde_json::from_str::<SessionIndex>(&text).ok()?;
+    if index.version != SESSION_INDEX_VERSION {
+        return None;
+    }
+    let mut sessions = index.sessions;
+    sort_sessions(&mut sessions);
+    sessions.truncate(cap);
+    crate::desktop_sessions::annotate(dirs, &mut sessions);
+    resolve_workspace_aliases(dirs, &mut sessions);
+    Some(sessions)
+}
+
 pub fn list_sessions(
     dirs: &AppDirs,
     cap: usize,
@@ -253,16 +273,8 @@ pub fn list_sessions(
         // 索引只是缓存，损坏或过期时退回真实目录扫描，不让缓存阻断启动。
         if let Ok(index) = serde_json::from_str::<SessionIndex>(&text) {
             if index.version == SESSION_INDEX_VERSION {
-                if index_is_fresh(dirs, index.updated_at, &index.sessions) {
-                    let mut sessions = index.sessions;
-                    sort_sessions(&mut sessions);
-                    sessions.truncate(cap);
-                    crate::desktop_sessions::annotate(dirs, &mut sessions);
-                    resolve_workspace_aliases(dirs, &mut sessions);
-                    return Ok(sessions);
-                }
-                // 索引部分过期（活跃会话追加内容等）：只重读变化的会话文件并补齐增删，
-                // 不再为此全量扫描所有会话文件。
+                // 直接做一次增量校验：文件集合/size 未变（changed=false）即视为新鲜，
+                // 免去先 index_is_fresh 再 refresh 的两轮全量 stat。
                 if let Some((mut sessions, changed)) = refresh_sessions_index(dirs, index) {
                     if changed && sessions.len() < cap {
                         write_sessions_index(dirs, &sessions);
@@ -297,46 +309,6 @@ fn resolve_workspace_aliases(dirs: &AppDirs, sessions: &mut [SessionMeta]) {
     for session in sessions.iter_mut() {
         session.cwd = state.resolve_workspace_path(&session.cwd);
     }
-}
-
-/// 索引是否仍然新鲜：任何会话桶目录在索引写盘之后有新增或删除文件时，
-/// 桶目录 mtime 会晚于 `updated_at`，视为过期并退回全量扫描。
-/// 已有会话文件被追加内容不会改桶目录 mtime，需再比对索引记录的文件大小，
-/// 否则活跃会话的活动时间会一直冻结在索引写盘那一刻。
-/// 只 stat 目录和会话文件、不读内容，冷启动开销很小。
-fn index_is_fresh(dirs: &AppDirs, updated_at: f64, sessions: &[SessionMeta]) -> bool {
-    let Ok(root) = dirs.omp_dir().map(|dir| dir.join("sessions")) else {
-        return false;
-    };
-    let buckets = match fs::read_dir(&root) {
-        Ok(buckets) => buckets,
-        // 没有 sessions 目录就没有会话桶可变化，现有索引视为新鲜。
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    for bucket in buckets.flatten() {
-        if !bucket.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Ok(metadata) = bucket.metadata() else {
-            return false;
-        };
-        if modified_of(&metadata) >= updated_at {
-            return false;
-        }
-    }
-    for session in sessions {
-        if session.file.is_empty() {
-            continue;
-        }
-        let Ok(metadata) = fs::metadata(&session.file) else {
-            return false;
-        };
-        if !metadata.is_file() || metadata.len() != session.size {
-            return false;
-        }
-    }
-    true
 }
 
 /// 增量刷新索引：未变化的条目直接复用，只重读大小变化的会话文件，并扫描会话桶目录
@@ -959,6 +931,36 @@ mod tests {
         assert_eq!(fast[0].title, "标题A");
         assert!(!fast[0].owned);
         assert!(!fast[0].lean);
+    }
+
+    #[test]
+    fn cached_sessions_returns_index_without_freshness_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        let root = dirs.omp_dir().unwrap().join("sessions");
+        write_session(&root, "bucket", "a.jsonl", "a", "标题A", 10, "");
+        assert!(
+            cached_sessions(&dirs, 10).is_none(),
+            "无索引时返回 None 以退回扫描"
+        );
+        assert_eq!(list_sessions(&dirs, 10, true).unwrap().len(), 1);
+        // 索引变旧（新增文件）也不校验：首屏先用缓存，后台 LoadCatalog 再刷新。
+        write_session(&root, "bucket", "b.jsonl", "b", "B", 20, "");
+        let cached = cached_sessions(&dirs, 10).unwrap();
+        assert_eq!(
+            cached.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(cached[0].title, "标题A");
+        let fresh = list_sessions(&dirs, 10, false).unwrap();
+        assert_eq!(
+            fresh.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        // 版本不符时同样退回 None。
+        let path = sessions_index_path(&dirs).unwrap();
+        fs::write(&path, r#"{"version":1,"sessions":[]}"#).unwrap();
+        assert!(cached_sessions(&dirs, 10).is_none());
     }
 
     #[test]

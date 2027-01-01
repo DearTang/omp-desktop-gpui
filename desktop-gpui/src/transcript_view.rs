@@ -709,7 +709,7 @@ impl Render for TranscriptView {
         let view_for_list = view.clone();
         let image_cache_for_list = image_cache.clone();
         let pulse_for_list = pulse.clone();
-        let list_el = my_gpui_kit::list(list, move |index, _window, cx| {
+        let list_el = my_gpui_kit::list(list, move |index, window, cx| {
             view_for_list.update(cx, |view, cx| {
                 let Some(row) = view.store.rows().get(index).cloned() else {
                     return div().into_any_element();
@@ -743,6 +743,7 @@ impl Render for TranscriptView {
                     &pulse_for_list,
                     waiting_started,
                     display,
+                    window,
                     cx,
                 )
             })
@@ -912,6 +913,7 @@ impl Render for TranscriptView {
                     &pulse_full,
                     waiting_started,
                     display,
+                    window,
                     cx,
                 ));
             }
@@ -1064,6 +1066,7 @@ enum RowData {
         message: TranscriptMessage,
         tools: Vec<TranscriptMessage>,
         plan_anchor: bool,
+        plan_annotatable: bool,
         live: bool,
     },
     Tools {
@@ -1105,6 +1108,7 @@ fn build_row_data(row: &TranscriptRow, transcript: &Transcript, live: bool) -> O
             message,
             tools,
             plan_anchor,
+            plan_annotatable,
             ..
         } => transcript.messages.get(*message).cloned().map(|message| {
             let tool_messages = tools
@@ -1115,6 +1119,7 @@ fn build_row_data(row: &TranscriptRow, transcript: &Transcript, live: bool) -> O
                 message,
                 tools: tool_messages,
                 plan_anchor: *plan_anchor,
+                plan_annotatable: *plan_annotatable,
                 live,
             }
         }),
@@ -1235,6 +1240,7 @@ fn render_row(
     pulse: &Option<(String, Instant)>,
     waiting_started: Option<Instant>,
     display: ProcessDisplay,
+    window: &mut Window,
     cx: &mut App,
 ) -> my_gpui_kit::AnyElement {
     let is_pulsing = |message: &TranscriptMessage| {
@@ -1264,6 +1270,7 @@ fn render_row(
             message,
             tools,
             plan_anchor,
+            plan_annotatable,
             live,
         } => {
             let pulsing = is_pulsing(&message) || tools.iter().any(is_pulsing);
@@ -1276,6 +1283,7 @@ fn render_row(
                         &message,
                         &tools,
                         plan_anchor,
+                        plan_annotatable,
                         live,
                         pulsing,
                         true,
@@ -1304,6 +1312,7 @@ fn render_row(
                     &message,
                     &tools,
                     plan_anchor,
+                    plan_annotatable,
                     live,
                     pulsing,
                     false,
@@ -1349,7 +1358,7 @@ fn render_row(
         RowData::Summary { summary, activity } => {
             turn_summary_row(&summary, &activity, cx)
         }
-        RowData::Plan(card) => plan_card_row(&card, session, workbench_entity, cx),
+        RowData::Plan(card) => plan_card_row(&card, session, workbench_entity, window, cx),
         RowData::Waiting(data) => waiting_row(data, waiting_started, cx),
         RowData::Fold { fold, activity } => {
             fold_header_row(&fold, &activity, session, view, store, display, cx)
@@ -1428,7 +1437,7 @@ fn message_row(
     match message.role.as_str() {
         "user" => {
             let display = strip_mode_directives(&message.text);
-            // 位置固定在「>」与正文之间：右侧会被任务 HUD/悬浮工具条区域挡住点击。
+            // 位置在问题框右下角，避开右侧任务 HUD/悬浮工具条区域。
             let idle_button = my_gpui_kit::MyIconButton::new(
                 SharedString::from(format!("idle-save-{}", message.id)),
                 "AlarmClock",
@@ -1479,8 +1488,8 @@ fn message_row(
                     div()
                         .w_full()
                         .flex()
-                        .items_baseline()
-                        .gap_2()
+                        .flex_col()
+                        .gap_1()
                         .py_2()
                         .pl_3()
                         .pr_3()
@@ -1490,15 +1499,27 @@ fn message_row(
                         .bg(p.accent_subtle)
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .font_family("Consolas")
-                                .text_size(px(font_size))
-                                .line_height(px(line_height))
-                                .text_color(p.accent)
-                                .child(">"),
+                                .flex()
+                                .items_baseline()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("Consolas")
+                                        .text_size(px(font_size))
+                                        .line_height(px(line_height))
+                                        .text_color(p.accent)
+                                        .child(">"),
+                                )
+                                .child(main),
                         )
-                        .child(idle_button)
-                        .child(main),
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .child(idle_button),
+                        ),
                 )
                 .into_any_element()
         }
@@ -1652,6 +1673,7 @@ fn assistant_row(
     message: &TranscriptMessage,
     tools: &[TranscriptMessage],
     plan_anchor: bool,
+    plan_annotatable: bool,
     live: bool,
     pulsing: bool,
     folded: bool,
@@ -1770,7 +1792,8 @@ fn assistant_row(
 
     // ---------- 正文（长文按段折叠） ----------
     if !message.text.trim().is_empty() {
-        let fold_allowed = !plan_anchor
+        let fold_allowed = !plan_annotatable
+            && !plan_anchor
             && !omp_core::plan_detect::is_plan_message(&message.role, &message.text);
         let prose = strip_code_fences(&message.text);
         let long = fold_allowed && prose_is_long(&prose);
@@ -1792,30 +1815,19 @@ fn assistant_row(
         } else {
             message.text.clone()
         };
-        let (plain, svg_blocks) = crate::svg_chart::split_svg_blocks(&display_text);
-        let mut md_children: Vec<my_gpui_kit::AnyElement> = Vec::new();
-        if svg_blocks.is_empty() {
-            md_children.push(
-                crate::transcript_markdown::configure(
-                    my_gpui_kit::ext::markdown::Markdown::new(
-                        SharedString::from(format!("md-{}", message.id)),
-                        SharedString::from(crate::transcript_markdown::linkify_paths(
-                            &display_text,
-                        )),
-                    )
-                    .selectable(true),
-                    view.clone(),
-                    session,
-                )
-                .into_any_element(),
-            );
+        let md_children: Vec<my_gpui_kit::AnyElement> = if plan_annotatable {
+            plan_annotated_segments(message, session, view, workbench, cx)
         } else {
-            if !plain.trim().is_empty() {
-                md_children.push(
+            let (plain, svg_blocks) = crate::svg_chart::split_svg_blocks(&display_text);
+            let mut children: Vec<my_gpui_kit::AnyElement> = Vec::new();
+            if svg_blocks.is_empty() {
+                children.push(
                     crate::transcript_markdown::configure(
                         my_gpui_kit::ext::markdown::Markdown::new(
-                            SharedString::from(format!("md-{}-plain", message.id)),
-                            SharedString::from(crate::transcript_markdown::linkify_paths(&plain)),
+                            SharedString::from(format!("md-{}", message.id)),
+                            SharedString::from(crate::transcript_markdown::linkify_paths(
+                                &display_text,
+                            )),
                         )
                         .selectable(true),
                         view.clone(),
@@ -1823,18 +1835,36 @@ fn assistant_row(
                     )
                     .into_any_element(),
                 );
+            } else {
+                if !plain.trim().is_empty() {
+                    children.push(
+                        crate::transcript_markdown::configure(
+                            my_gpui_kit::ext::markdown::Markdown::new(
+                                SharedString::from(format!("md-{}-plain", message.id)),
+                                SharedString::from(crate::transcript_markdown::linkify_paths(
+                                    &plain,
+                                )),
+                            )
+                            .selectable(true),
+                            view.clone(),
+                            session,
+                        )
+                        .into_any_element(),
+                    );
+                }
+                let export_dir = workbench.read(cx).dirs.data_dir().join("exports");
+                for (index, block) in svg_blocks.iter().enumerate() {
+                    children.push(crate::svg_chart::render_svg_card(
+                        block,
+                        index,
+                        &message.id,
+                        &export_dir,
+                        cx,
+                    ));
+                }
             }
-            let export_dir = workbench.read(cx).dirs.data_dir().join("exports");
-            for (index, block) in svg_blocks.iter().enumerate() {
-                md_children.push(crate::svg_chart::render_svg_card(
-                    block,
-                    index,
-                    &message.id,
-                    &export_dir,
-                    cx,
-                ));
-            }
-        }
+            children
+        };
         let md = div()
             .w_full()
             .flex()
@@ -3613,6 +3643,13 @@ fn status_check(color: my_gpui_kit::Hsla) -> my_gpui_kit::AnyElement {
         .into_any_element()
 }
 
+fn status_error(color: my_gpui_kit::Hsla) -> my_gpui_kit::AnyElement {
+    my_gpui_kit::MyIcon::new("Warning")
+        .size(px(14.0))
+        .color(color)
+        .into_any_element()
+}
+
 /// 每轮唯一的固定高度状态行：运行中显示实时活动，完成后原地变为单行摘要。
 #[allow(clippy::too_many_arguments)]
 fn turn_status_line(
@@ -3687,20 +3724,29 @@ fn turn_summary_row(
     } else {
         summary.duration_ms
     };
+    let failed = summary.failed && !summary.running;
     let tone = if summary.running {
         p.warning_text
+    } else if failed {
+        p.danger_text
     } else {
         p.text_secondary
     };
     let icon = if summary.running {
         status_spinner(p.warning_text, cx)
+    } else if failed {
+        status_error(p.danger_text)
     } else {
         status_check(p.text_tertiary)
     };
     let text = if summary.running {
         format!("执行中 · {activity}")
     } else {
-        let mut text = format!("已完成 · 耗时 {}", format_duration_long(duration));
+        let mut text = if failed {
+            format!("异常 · 耗时 {}", format_duration_long(duration))
+        } else {
+            format!("已完成 · 耗时 {}", format_duration_long(duration))
+        };
         if summary.background_jobs > 0 {
             text.push_str(&format!(
                 " · {} 个后台任务运行中",
@@ -3724,6 +3770,7 @@ fn plan_card_row(
     card: &PlanCard,
     session: &str,
     workbench: &Entity<Workbench>,
+    window: &mut Window,
     cx: &mut App,
 ) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::palette(cx);
@@ -3798,59 +3845,7 @@ fn plan_card_row(
                 }),
             );
     }
-    let note = workbench
-        .read(cx)
-        .session_ui
-        .peek(session)
-        .and_then(|state| state.plan_notes.get(&card.plan_id))
-        .cloned()
-        .filter(|note| !note.trim().is_empty());
-    let wb_note = workbench.clone();
-    let session_note = session.to_owned();
-    let plan_id = card.plan_id.clone();
-    let add_note = my_gpui_kit::MyButton::new(SharedString::from(format!(
-        "plan-note-{}",
-        card.plan_id
-    )))
-    .label("批注计划")
-    .ghost()
-    .small()
-    .on_click(move |window, cx| {
-        wb_note.update(cx, |wb, cx| {
-            wb.focus_draft("请为计划添加批注：", window, cx);
-        });
-    });
-    let mut annotations = div().flex().items_center().gap_2().px_4().pb_1().child(add_note);
-    if let Some(note) = note {
-        let clear_wb = workbench.clone();
-        let clear_session = session_note;
-        let clear_id = plan_id;
-        annotations = annotations
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .whitespace_normal()
-                    .child(format!("批注：{note}")),
-            )
-            .child(
-                my_gpui_kit::MyButton::new("plan-note-clear")
-                    .label("清除批注")
-                    .ghost()
-                    .small()
-                    .on_click(move |_, cx| {
-                        clear_wb.update(cx, |wb, cx| {
-                            wb.session_ui.mutate(&clear_session, |state| {
-                                state.plan_notes.remove(&clear_id);
-                            });
-                            cx.notify();
-                        });
-                    }),
-            );
-    }
-    div()
+    let mut card_column = div()
         .id(SharedString::from(format!("plan-{}", card.plan_id)))
         .test_support()
         .w_full()
@@ -3858,9 +3853,331 @@ fn plan_card_row(
         .py_1()
         .flex()
         .flex_col()
-        .child(inner)
-        .child(annotations)
+        .child(inner);
+    if pending {
+        card_column = card_column.child(plan_annotate_panel(card, session, workbench, window, cx));
+    }
+    card_column.into_any_element()
+}
+
+/// 待确认计划的批注面板：点正文任一块写意见，攒在卡片下方，一键「按批注修订」发回。
+fn plan_annotate_panel(
+    card: &PlanCard,
+    session: &str,
+    workbench: &Entity<Workbench>,
+    window: &mut Window,
+    cx: &mut App,
+) -> my_gpui_kit::AnyElement {
+    let p = my_gpui_kit::palette(cx);
+    let draft = workbench
+        .read(cx)
+        .session_ui
+        .peek(session)
+        .and_then(|state| state.plan_notes.get(&card.plan_id))
+        .cloned()
+        .unwrap_or_default();
+    let plan_note_count = draft
+        .blocks
+        .values()
+        .filter(|note| !note.note.trim().is_empty())
+        .count();
+    let has_content = plan_note_count > 0 || !draft.global.trim().is_empty();
+
+    let mut head = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            my_gpui_kit::MyIcon::new("EditPen")
+                .size(px(13.0))
+                .color(p.accent),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .child(if plan_note_count > 0 {
+                    format!("已写 {plan_note_count} 条批注")
+                } else {
+                    "点计划里任意一段可单独提意见".to_string()
+                }),
+        )
+        .child(div().flex_1());
+    if has_content {
+        let clear_wb = workbench.clone();
+        let clear_session = session.to_owned();
+        let clear_id = card.plan_id.clone();
+        head = head.child(
+            my_gpui_kit::MyButton::new(SharedString::from(format!(
+                "plan-annotate-clear-{}",
+                card.plan_id
+            )))
+            .label("清空批注")
+            .ghost()
+            .small()
+            .on_click(move |_, cx| {
+                let wb = clear_wb.clone();
+                let session = clear_session.clone();
+                let plan_id = clear_id.clone();
+                my_gpui_kit::services::confirm_dialog(
+                    cx,
+                    my_gpui_kit::ConfirmDialogOptions {
+                        title: "清空批注".into(),
+                        message: "清空当前这版计划的全部批注？".into(),
+                        ..Default::default()
+                    },
+                    move |_, cx| {
+                        wb.update(cx, |wb, cx| {
+                            wb.clear_plan_notes(&session, &plan_id, cx);
+                        });
+                    },
+                );
+            }),
+        );
+    }
+    head = head.child(
+        my_gpui_kit::MyButton::new(SharedString::from(format!(
+            "plan-annotate-send-{}",
+            card.plan_id
+        )))
+        .label("按批注修订")
+        .primary()
+        .small()
+        .disabled(!has_content)
+        .on_click({
+            let workbench = workbench.clone();
+            let session = session.to_owned();
+            let plan_id = card.plan_id.clone();
+            move |_, cx| {
+                workbench.update(cx, |wb, cx| {
+                    wb.send_plan_annotations(&session, &plan_id, cx);
+                });
+            }
+        }),
+    );
+
+    let mut panel = div()
+        .id(SharedString::from(format!("plan-annotate-{}", card.plan_id)))
+        .test_support()
+        .mt_2()
+        .p_2()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(p.border_subtle)
+        .bg(p.bg_surface)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(head);
+
+    for note in draft.blocks.values() {
+        let input: Entity<my_gpui_kit::TextareaState> = window.use_keyed_state(
+            (
+                SharedString::from(format!("plan-note-{}", card.plan_id)),
+                note.block,
+            ),
+            cx,
+            |window, cx| my_gpui_kit::TextareaState::new(window, cx),
+        );
+        if input.read(cx).value().to_string() != note.note {
+            input.update(cx, |state, cx| {
+                state.set_value(note.note.clone(), window, cx);
+            });
+        }
+        let remove_wb = workbench.clone();
+        let remove_session = session.to_owned();
+        let remove_id = card.plan_id.clone();
+        let remove_block = note.block;
+        let change_wb = workbench.clone();
+        let change_session = session.to_owned();
+        let change_id = card.plan_id.clone();
+        let change_block = note.block;
+        panel = panel.child(
+            div()
+                .id(SharedString::from(format!(
+                    "plan-note-{}-{}",
+                    card.plan_id, note.block
+                )))
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .whitespace_normal()
+                                .child(note.excerpt.clone()),
+                        )
+                        .child(
+                            my_gpui_kit::MyIconButton::new(
+                                SharedString::from(format!(
+                                    "plan-note-remove-{}-{}",
+                                    card.plan_id, note.block
+                                )),
+                                "Close",
+                            )
+                            .size(px(crate::ui_metrics::icon::BUTTON))
+                            .color(p.text_tertiary)
+                            .accessibility_label("删除这条批注")
+                            .tooltip("删除这条批注")
+                            .on_click(move |_, cx| {
+                                remove_wb.update(cx, |wb, cx| {
+                                    wb.remove_plan_note(
+                                        &remove_session,
+                                        &remove_id,
+                                        remove_block,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        ),
+                )
+                .child(
+                    my_gpui_kit::MyTextArea::new(&input)
+                        .placeholder("这段要怎么改？")
+                        .rows(2)
+                        .on_change(move |value: String, _, cx| {
+                            change_wb.update(cx, |wb, cx| {
+                                wb.set_plan_note_text(
+                                    &change_session,
+                                    &change_id,
+                                    change_block,
+                                    value,
+                                    cx,
+                                );
+                            });
+                        }),
+                ),
+        );
+    }
+
+    let global_input: Entity<my_gpui_kit::TextareaState> = window.use_keyed_state(
+        (
+            SharedString::from(format!("plan-note-global-{}", card.plan_id)),
+            0,
+        ),
+        cx,
+        |window, cx| my_gpui_kit::TextareaState::new(window, cx),
+    );
+    if global_input.read(cx).value().to_string() != draft.global {
+        global_input.update(cx, |state, cx| {
+            state.set_value(draft.global.clone(), window, cx);
+        });
+    }
+    let global_wb = workbench.clone();
+    let global_session = session.to_owned();
+    let global_id = card.plan_id.clone();
+    panel
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "plan-note-global-{}",
+                    card.plan_id
+                )))
+                .test_support()
+                .child(
+                    my_gpui_kit::MyTextArea::new(&global_input)
+                        .placeholder("整份计划的补充意见（可选）")
+                        .rows(1)
+                        .on_change(move |value: String, _, cx| {
+                            global_wb.update(cx, |wb, cx| {
+                                wb.set_plan_global_note(&global_session, &global_id, value, cx);
+                            });
+                        }),
+                ),
+        )
         .into_any_element()
+}
+
+/// 可批注计划正文：按块（标题 / 段落 / 列表 / 代码围栏）分段渲染，点块添加该块批注。
+fn plan_annotated_segments(
+    message: &TranscriptMessage,
+    session: &str,
+    view: &Entity<TranscriptView>,
+    workbench: &Entity<Workbench>,
+    cx: &mut App,
+) -> Vec<my_gpui_kit::AnyElement> {
+    let p = my_gpui_kit::palette(cx);
+    let draft = workbench
+        .read(cx)
+        .session_ui
+        .peek(session)
+        .and_then(|state| state.plan_notes.get(&message.id))
+        .cloned()
+        .unwrap_or_default();
+    let export_dir = workbench.read(cx).dirs.data_dir().join("exports");
+    let segments = markdown_segments(&message.text);
+    let mut children = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        let block = index + 1;
+        let noted = draft.blocks.contains_key(&block);
+        let excerpt = omp_core::plan_annotations::excerpt_of(segment);
+        let mut body: Vec<my_gpui_kit::AnyElement> = Vec::new();
+        let (plain, svg_blocks) = crate::svg_chart::split_svg_blocks(segment);
+        if !svg_blocks.is_empty() && plain.trim().is_empty() {
+            for svg in &svg_blocks {
+                body.push(crate::svg_chart::render_svg_card(
+                    svg,
+                    index,
+                    &message.id,
+                    &export_dir,
+                    cx,
+                ));
+            }
+        } else {
+            body.push(
+                crate::transcript_markdown::configure(
+                    my_gpui_kit::ext::markdown::Markdown::new(
+                        SharedString::from(format!("md-{}-b{block}", message.id)),
+                        SharedString::from(crate::transcript_markdown::linkify_paths(segment)),
+                    )
+                    .selectable(true),
+                    view.clone(),
+                    session,
+                )
+                .into_any_element(),
+            );
+        }
+        let wb = workbench.clone();
+        let session_key = session.to_owned();
+        let plan_key = message.id.clone();
+        children.push(
+            div()
+                .id(SharedString::from(format!(
+                    "plan-block-{}-{block}",
+                    message.id
+                )))
+                .test_support()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if noted { p.accent } else { p.bg_base })
+                .bg(if noted { p.accent_subtle } else { p.bg_base })
+                .hover(|style| style.border_color(p.border_strong).bg(p.bg_surface))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(body)
+                .on_click(move |_, _, cx| {
+                    wb.update(cx, |wb, cx| {
+                        wb.add_plan_note(&session_key, &plan_key, block, &excerpt, cx)
+                    });
+                })
+                .into_any_element(),
+        );
+    }
+    children
 }
 
 fn waiting_row(
@@ -3911,20 +4228,29 @@ fn fold_header_row(
     } else {
         fold.duration_ms
     };
+    let failed = fold.failed && !fold.running;
     let icon = if fold.running {
         status_spinner(p.warning_text, cx)
+    } else if failed {
+        status_error(p.danger_text)
     } else {
         status_check(p.text_tertiary)
     };
     let tone = if fold.running {
         p.warning_text
+    } else if failed {
+        p.danger_text
     } else {
         p.text_secondary
     };
     let mut text = if fold.running {
         format!("执行中 · {activity}")
     } else {
-        let mut text = format!("已完成 · 耗时 {}", format_duration_long(duration));
+        let mut text = if failed {
+            format!("异常 · 耗时 {}", format_duration_long(duration))
+        } else {
+            format!("已完成 · 耗时 {}", format_duration_long(duration))
+        };
         if fold.thinking_count > 0 {
             text.push_str(&format!(" · 思考 {} 次", fold.thinking_count));
         }
@@ -4599,6 +4925,158 @@ mod tests {
     use my_gpui_kit::test::TestWindowExt as _;
     use my_gpui_kit::AppContext as _;
     use serde_json::json;
+
+    #[my_gpui_kit::test]
+    fn plan_blocks_accept_annotations(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::{size, AnyWindowHandle};
+        use omp_core::catalog::SessionMeta;
+        use omp_core::session_transcript::{Transcript, TranscriptMessage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let dirs = omp_core::host::AppDirs::new(
+            "gpui-plan-annotate-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        crate::install_runtime(dirs.clone());
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let status = crate::app::StatusSnapshot {
+            app_version: "test",
+            omp_version: "test".into(),
+            omp_executable: Some("omp.exe".into()),
+            install_state: crate::app::InstallState::Ready,
+            omp_support: omp_core::omp_env::OmpVersionSupport::Unknown,
+            omp_recommended_version: None,
+            omp_minimum_version: None,
+            data_dir: dirs.data_dir().to_path_buf(),
+            log_dir: dirs.log_dir().to_path_buf(),
+            architecture: "x86_64",
+            runtime_arch: "x86_64",
+            runtime_error: None,
+        };
+        let workbench_cell = Rc::new(RefCell::new(None));
+        let workbench_build = workbench_cell.clone();
+        let dirs_for_window = dirs.clone();
+        let window: AnyWindowHandle = cx
+            .open_window(size(px(1280.0), px(860.0)), |window, cx| {
+                let wb = cx.new(|_| Workbench::new(dirs_for_window, status));
+                *workbench_build.borrow_mut() = Some(wb.clone());
+                my_gpui_kit::component::Root::new(wb, window, cx)
+            })
+            .into();
+        let workbench = workbench_cell.borrow().clone().unwrap();
+        cx.run_until_parked();
+
+        let base = 1_700_000_000_000i64;
+        let mut transcript = Transcript::default();
+        transcript.session_id = "s1".into();
+        transcript.messages = vec![
+            TranscriptMessage {
+                id: "u1".into(),
+                role: "user".into(),
+                text: "帮我做个计划".into(),
+                created_at: base,
+                ..Default::default()
+            },
+            TranscriptMessage {
+                id: "a1".into(),
+                role: "assistant".into(),
+                text: "## 实施计划\n\n- 第一步\n- 第二步".into(),
+                created_at: base + 1_000,
+                completed_at: Some(base + 5_000),
+                ..Default::default()
+            },
+        ];
+        workbench.update(cx, |wb, cx| {
+            wb.sessions.push(SessionMeta {
+                id: "s1".into(),
+                title: "计划批注".into(),
+                cwd: workspace.clone(),
+                modified: base as f64 / 1000.0,
+                model: "test-model".into(),
+                ..Default::default()
+            });
+            wb.active_id = Some("s1".into());
+            wb.active_cwd = Some(workspace.clone());
+            wb.transcripts.insert("s1".into(), transcript);
+            cx.notify();
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+        cx.update_window(window, |_, window, _| {
+            for id in [
+                "plan-block-a1-1",
+                "plan-block-a1-2",
+                "plan-annotate-a1",
+                "plan-annotate-send-a1",
+                "plan-note-global-a1",
+            ] {
+                assert!(window.try_find(id).is_some(), "missing {id}");
+            }
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("plan-block-a1-2", cx);
+        })
+        .unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+        cx.update(|cx| {
+            let wb = workbench.read(cx);
+            let draft = wb
+                .session_ui
+                .peek("s1")
+                .and_then(|state| state.plan_notes.get("a1"))
+                .cloned()
+                .expect("点击块后应有批注草稿");
+            assert!(draft.blocks.contains_key(&2));
+            assert_eq!(draft.blocks.get(&2).unwrap().excerpt, "- 第一步 - 第二步");
+        });
+        cx.update_window(window, |_, window, _| {
+            assert!(
+                window.try_find("plan-note-a1-2").is_some(),
+                "点击后应出现批注条目"
+            );
+        })
+        .unwrap();
+        cx.update_window(window, |_, window, cx| {
+            window.click("plan-block-a1-1", cx);
+        })
+        .unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+        }
+        cx.update(|cx| {
+            let wb = workbench.read(cx);
+            let draft = wb
+                .session_ui
+                .peek("s1")
+                .and_then(|state| state.plan_notes.get("a1"))
+                .cloned()
+                .unwrap();
+            assert!(draft.blocks.contains_key(&1));
+            assert!(draft.blocks.contains_key(&2));
+        });
+    }
 
     #[test]
     fn blob_image_uri_resolves_from_blobs_dir() {

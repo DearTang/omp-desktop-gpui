@@ -612,6 +612,7 @@ fn emit(weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>, event: UiEvent, cx: &mut 
 fn pill(
     id: &str,
     label: impl Into<my_gpui_kit::SharedString>,
+    danger: bool,
     cx: &Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let p = config(cx).theme.palette;
@@ -626,10 +627,10 @@ fn pill(
         .gap_1()
         .rounded(px(8.0))
         .border_1()
-        .border_color(p.border_base)
-        .bg(p.bg_elevated)
+        .border_color(if danger { p.danger } else { p.border_base })
+        .bg(if danger { p.danger_subtle } else { p.bg_elevated })
         .text_sm()
-        .text_color(p.text_secondary)
+        .text_color(if danger { p.danger_text } else { p.text_secondary })
         .child(div().min_w_0().truncate().child(label.into()))
         .into_any_element()
 }
@@ -996,22 +997,23 @@ fn quick_prompts(
 ) -> my_gpui_kit::AnyElement {
     let p = config(cx).theme.palette;
     let temp_prompts: Vec<_> = wb.temp_prompts.list(temp_prompt_tab(wb)).to_vec();
-    let mut scroll = div()
+    // 提示词条数不设上限：溢出时换行展示，不截断也不藏进滚动区。
+    let mut chips = div()
         .id("welcome-prompt-scroll")
         .test_support()
         .flex_1()
         .min_w_0()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_2()
-        .overflow_x_scrollbar();
+        .gap_2();
     for (index, item) in temp_prompts.iter().enumerate() {
         let use_weak = weak.clone();
         let prompt = item.prompt.clone();
         let label = item.label.clone();
         let remove_weak = weak.clone();
         let item_id = item.id.clone();
-        scroll = scroll.child(
+        chips = chips.child(
             div()
                 .id(format!("welcome-temp-prompt-{index}"))
                 .test_support()
@@ -1053,7 +1055,7 @@ fn quick_prompts(
     for (index, (label, prompt)) in wb.quick_prompts.iter().enumerate() {
         let weak = weak.clone();
         let prompt = prompt.clone();
-        scroll = scroll.child(
+        chips = chips.child(
             div()
                 .id(format!("welcome-prompt-{index}"))
                 .test_support()
@@ -1095,7 +1097,7 @@ fn quick_prompts(
             UiEvent::OpenPrompts,
             weak,
         ))
-        .child(scroll)
+        .child(chips)
         .child(
             div()
                 .id("auto-send-prompt-toggle")
@@ -1316,7 +1318,7 @@ fn project_row(
         .width(px(260.0))
         .placement(DropdownPlacement::TopStart)
         .searchable("搜索项目")
-        .trigger(pill("welcome-project-trigger", title, cx));
+        .trigger(pill("welcome-project-trigger", title, false, cx));
     let project_weak = weak.clone();
     projects = projects.item(
         DropdownItem::new("新建项目")
@@ -1348,6 +1350,7 @@ fn project_row(
         .trigger(pill(
             "welcome-branch-trigger",
             if branch.is_empty() { "分支" } else { &branch },
+            false,
             cx,
         ));
     let branch_weak = weak.clone();
@@ -1729,7 +1732,6 @@ fn completion(
             .map(|(item_index, item)| {
                 let weak = weak.clone();
                 let selected = item_index == *index;
-                let base = if selected { p.accent } else { p.text_primary };
                 let source = crate::welcome_state::command_source_label(&item.source);
                 // omp 给技能的通用占位提示 "arguments" 没有信息量，不占行宽。
                 let hint = if item.hint.eq_ignore_ascii_case("arguments") {
@@ -1742,9 +1744,8 @@ fn completion(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .pl_1()
-                    .pr_2()
-                    .py_1()
+                    .px_2()
+                    .py(px(6.0))
                     .child(
                         div()
                             .w(px(3.0))
@@ -1754,16 +1755,33 @@ fn completion(
                             .when(selected, |this| this.bg(p.accent)),
                     )
                     .child(
+                        // 名字列固定宽，描述左对齐成列；各高亮片段不加 gap，否则名字被拆开成带空格。
                         div()
+                            .w(px(240.0))
+                            .flex_shrink_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .flex_shrink_0()
-                            .child(div().text_color(p.text_tertiary).child("/"))
-                            .children(highlighted_label(&item.name, &item.ranges, p.accent, base))
+                            .gap_2()
+                            .when(selected, |this| this.font_weight(my_gpui_kit::FontWeight::SEMIBOLD))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_shrink_0()
+                                    .child(div().text_color(p.text_tertiary).child("/"))
+                                    .children(highlighted_label(
+                                        &item.name,
+                                        &item.ranges,
+                                        p.accent,
+                                        p.text_primary,
+                                    )),
+                            )
                             .when(!hint.is_empty(), |this| {
                                 this.child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(p.text_tertiary)
                                         .child(hint.to_owned()),
@@ -1775,7 +1793,7 @@ fn completion(
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(p.text_secondary)
+                            .text_color(if selected { p.text_secondary } else { p.text_tertiary })
                             .child(item.description.clone()),
                     )
                     .when(!item.alias.is_empty(), |this| {
@@ -1794,9 +1812,9 @@ fn completion(
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(999.0))
-                                .bg(if selected { p.bg_overlay } else { p.accent_subtle })
+                                .bg(if selected { p.bg_overlay } else { p.bg_elevated })
                                 .text_xs()
-                                .text_color(p.accent)
+                                .text_color(if selected { p.accent } else { p.text_tertiary })
                                 .child(source),
                         )
                     });
@@ -1804,8 +1822,11 @@ fn completion(
                     .id(format!("welcome-completion-slash-{item_index}"))
                     .test_support()
                     .w_full()
-                    .min_h(px(38.0))
+                    .min_h(px(40.0))
                     .rounded(px(8.0))
+                    .border_1()
+                    // 未选中用容器底色占位，选中时换成 accent 描边且不抖动布局
+                    .border_color(if selected { p.accent } else { p.bg_overlay })
                     .text_sm()
                     .when(selected, |this| this.bg(p.accent_subtle))
                     .when(!selected, |this| {
@@ -1833,16 +1854,14 @@ fn completion(
                 let selected = item_index == *index;
                 let is_dir = crate::welcome_state::is_directory_completion(item);
                 let icon = if is_dir { "Folder" } else { "Document" };
-                let base = if selected { p.accent } else { p.text_primary };
                 let ranges = crate::welcome_state::highlight_ranges(query, item);
                 let row = div()
                     .w_full()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .pl_1()
-                    .pr_2()
-                    .py_1()
+                    .px_2()
+                    .py(px(6.0))
                     .child(
                         div()
                             .w(px(3.0))
@@ -1873,7 +1892,8 @@ fn completion(
                             .overflow_hidden()
                             .flex()
                             .items_center()
-                            .children(highlighted_label(item, &ranges, p.accent, base)),
+                            .when(selected, |this| this.font_weight(my_gpui_kit::FontWeight::SEMIBOLD))
+                            .children(highlighted_label(item, &ranges, p.accent, p.text_primary)),
                     )
                     .when(is_dir, |this| {
                         this.child(
@@ -1882,9 +1902,9 @@ fn completion(
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(999.0))
-                                .bg(if selected { p.bg_overlay } else { p.accent_subtle })
+                                .bg(if selected { p.bg_overlay } else { p.bg_elevated })
                                 .text_xs()
-                                .text_color(p.accent)
+                                .text_color(if selected { p.accent } else { p.text_tertiary })
                                 .child("目录"),
                         )
                     });
@@ -1892,8 +1912,10 @@ fn completion(
                     .id(format!("welcome-completion-file-{item_index}"))
                     .test_support()
                     .w_full()
-                    .min_h(px(38.0))
+                    .min_h(px(40.0))
                     .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if selected { p.accent } else { p.bg_overlay })
                     .text_sm()
                     .when(selected, |this| this.bg(p.accent_subtle))
                     .when(!selected, |this| {
@@ -1927,7 +1949,7 @@ fn completion(
         .border_color(p.border_base)
         .bg(p.bg_overlay)
         .p_1()
-        .children(rows)
+        .child(div().flex().flex_col().gap(px(2.0)).children(rows))
         .child(
             div()
                 .id(format!("welcome-completion-{kind}-footer"))
@@ -2064,7 +2086,7 @@ fn toolbar(
     cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let compact = compact_toolbar(wb);
-    // 顺序对标 Tauri：附件(+) → 语音 → 模式 → 人格 → 次要簇（优化 / 还原 / 记忆 / 目标）
+    // 顺序对标 Tauri：附件(+) → 语音 → 模式 → 次要簇（优化 / 还原 / 记忆 / 目标）
     // → [窄屏时收进「更多」] → 弹性 → 模型 → 思考 → 发送。
     let mut toolbar = div()
         .w_full()
@@ -2083,7 +2105,6 @@ fn toolbar(
     if !compact {
         toolbar = toolbar
             .child(mode_menu(wb, weak, cx))
-            .child(persona_menu(wb, weak, cx))
             .child(icon_tool(
                 "welcome-optimize",
                 "MagicStick",
@@ -2265,7 +2286,13 @@ fn mode_menu(
 ) -> my_gpui_kit::AnyElement {
     let mut menu = Dropdown::new("welcome-mode-menu", wb.mode_label())
         .placement(DropdownPlacement::TopStart)
-        .trigger(pill("welcome-mode-trigger", wb.mode_label(), cx));
+        // 「完全」为高危档位：展示态与下拉项都标红。
+        .trigger(pill(
+            "welcome-mode-trigger",
+            wb.mode_label(),
+            wb.mode_label() == "完全",
+            cx,
+        ));
     for label in ["规划", "确认", "编辑", "完全"] {
         let weak = weak.clone();
         let value = label.to_string();
@@ -2286,31 +2313,6 @@ fn mode_menu(
             ))
             .description(tip)
             .on_click(move |_, cx| emit(&slow_weak, UiEvent::SetSlowMode(!slow), cx)),
-        );
-    }
-    menu.into_any_element()
-}
-
-fn persona_menu(
-    wb: &Workbench,
-    weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
-    cx: &Context<Workbench>,
-) -> my_gpui_kit::AnyElement {
-    let mut menu = Dropdown::new("welcome-persona-menu", "人格")
-        .placement(DropdownPlacement::TopStart)
-        .trigger(pill("welcome-persona-trigger", wb.persona_label(), cx));
-    for (id, name) in wb.personas() {
-        let weak = weak.clone();
-        let label = if name.trim().is_empty() {
-            id.clone()
-        } else {
-            name
-        };
-        menu = menu.item(
-            DropdownItem::new(label)
-                .description(id.clone())
-                .value(id.clone())
-                .on_click(move |_, cx| emit(&weak, UiEvent::SelectPersona(id.clone()), cx)),
         );
     }
     menu.into_any_element()
@@ -2342,6 +2344,7 @@ fn thinking_menu(
         .trigger(pill(
             "welcome-thinking-trigger",
             thinking_label(wb, &options),
+            false,
             cx,
         ));
     for label in options {
@@ -2370,8 +2373,14 @@ fn model_menu(
     let active = wb.model_picker_active.clone();
     let weak = weak.clone();
     let open_weak = weak.clone();
-    // 搜索态只有单列；非搜索态左供应商 + 右侧模型级联面板。
-    let width = if query.is_empty() { px(500.0) } else { px(360.0) };
+    // 搜索态只有单列；非搜索态默认左栏，悬停供应商后向右展开模型。
+    let width = if !query.is_empty() {
+        px(360.0)
+    } else if active.is_some() {
+        px(500.0)
+    } else {
+        px(270.0)
+    };
     Dropdown::new("welcome-model-menu", "模型")
         .width(width)
         .placement(DropdownPlacement::TopEnd)
@@ -2382,6 +2391,7 @@ fn model_menu(
             } else {
                 &wb.selected_model
             },
+            false,
             cx,
         ))
         .body(move |window, cx, close, menu_focus| {
@@ -2497,7 +2507,7 @@ fn more_menu(
 ) -> my_gpui_kit::AnyElement {
     let mut menu = Dropdown::new("welcome-more-menu", "更多")
         .width(px(220.0))
-        // 展开「模式」「人格」子菜单后约 16 行，放宽默认高度上限以免被裁剪。
+        // 展开「模式」子菜单后约 12 行，放宽默认高度上限以免被裁剪。
         .max_height(px(560.0))
         .placement(DropdownPlacement::TopEnd)
         .trigger(
@@ -2508,15 +2518,11 @@ fn more_menu(
                 .into_any_element(),
         );
     let weak = weak.clone();
-    let cost_weak = weak.clone();
+    let budget_weak = weak.clone();
     menu = menu.item(
-        DropdownItem::new("费用上限")
-            .description(
-                wb.max_cost
-                    .map(|value| format!("${value:.2}"))
-                    .unwrap_or_else(|| "未设置".into()),
-            )
-            .on_click(move |_, cx| emit(&cost_weak, UiEvent::EditMaxCost, cx)),
+        DropdownItem::new("Token 预算")
+            .description(crate::goal_dialog::format_token_budget(wb.goal_token_budget))
+            .on_click(move |_, cx| emit(&budget_weak, UiEvent::EditGoal, cx)),
     );
     let weak = weak.clone();
     let optimize_weak = weak.clone();
@@ -2542,7 +2548,7 @@ fn more_menu(
         DropdownItem::new("智能体")
             .on_click(move |_, cx| emit(&agents_weak, UiEvent::OpenAgents, cx)),
     );
-    // 窄屏下模式与人格菜单收进「更多」，保证窄窗口仍可切换。
+    // 窄屏下模式菜单收进「更多」，保证窄窗口仍可切换。
     let mode_children: Vec<DropdownItem> = ["规划", "确认", "编辑", "完全"]
         .into_iter()
         .map(|label| {
@@ -2564,19 +2570,6 @@ fn more_menu(
         }))
         .collect();
     menu = menu.item(DropdownItem::new("模式").submenu(mode_children));
-    let persona_children: Vec<DropdownItem> = wb
-        .personas()
-        .into_iter()
-        .map(|(id, name)| {
-            let weak = weak.clone();
-            let label = if name.is_empty() { id.clone() } else { name };
-            let value = id.clone();
-            DropdownItem::new(label)
-                .description(id)
-                .on_click(move |_, cx| emit(&weak, UiEvent::SelectPersona(value.clone()), cx))
-        })
-        .collect();
-    menu = menu.item(DropdownItem::new("人格").submenu(persona_children));
     let weak = weak.clone();
     menu = menu.item(DropdownItem::separator()).item(
         DropdownItem::new("还原草稿").on_click(move |_, cx| emit(&weak, UiEvent::RestoreDraft, cx)),
@@ -2592,6 +2585,14 @@ mod tests {
     use my_gpui_kit::{size, AnyWindowHandle, Entity};
 
     fn open(cx: &mut TestAppContext) -> (Entity<Workbench>, AnyWindowHandle) {
+        open_with_width(cx, 760.0)
+    }
+
+    fn open_model_test(cx: &mut TestAppContext) -> (Entity<Workbench>, AnyWindowHandle) {
+        open_with_width(cx, 1400.0)
+    }
+
+    fn open_with_width(cx: &mut TestAppContext, width: f32) -> (Entity<Workbench>, AnyWindowHandle) {
         let temp = tempfile::tempdir().unwrap();
         let dirs = omp_core::host::AppDirs::new(
             "welcome-layout-test",
@@ -2618,7 +2619,7 @@ mod tests {
         cx.update(|cx| my_gpui_kit::init(cx));
         let cell = Rc::new(std::cell::RefCell::new(None));
         let build = cell.clone();
-        let window = cx.open_window(size(px(760.0), px(800.0)), |window, cx| {
+        let window = cx.open_window(size(px(width), px(800.0)), |window, cx| {
             let entity = cx.new(|_| Workbench::new(dirs, status));
             *build.borrow_mut() = Some(entity.clone());
             my_gpui_kit::component::Root::new(entity, window, cx)
@@ -2696,7 +2697,6 @@ mod tests {
                 "welcome-mic",
                 "welcome-attach",
                 "welcome-mode-menu-trigger",
-                "welcome-persona-menu-trigger",
                 "welcome-model-menu-trigger",
                 "welcome-thinking-menu-trigger",
                 "welcome-send",
@@ -2841,13 +2841,12 @@ mod tests {
             assert!(window.try_find("welcome-more-trigger").is_none());
         })
         .unwrap();
-        // 阈值 420：500 仍属宽屏，模式/人格留在工具栏，不出现「更多」。
+        // 阈值 420：500 仍属宽屏，模式留在工具栏，不出现「更多」。
         entity.update(&mut cx, |wb, _| wb.main_width = 500.0);
         cx.run_until_parked();
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("welcome-mode-menu-trigger").is_some());
-            assert!(window.try_find("welcome-persona-menu-trigger").is_some());
             assert!(window.try_find("welcome-more-trigger").is_none());
         })
         .unwrap();
@@ -2856,7 +2855,6 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("welcome-mode-menu-trigger").is_none());
-            assert!(window.try_find("welcome-persona-menu-trigger").is_none());
             window.click("welcome-more-trigger", cx);
         })
         .unwrap();
@@ -2870,7 +2868,6 @@ mod tests {
                 "welcome-more-menu-item-3",
                 "welcome-more-menu-item-4",
                 "welcome-more-menu-item-5",
-                "welcome-more-menu-item-6",
             ] {
                 assert!(window.try_find(id).is_some(), "missing {id}");
             }
@@ -2893,17 +2890,6 @@ mod tests {
                 window.try_find("welcome-more-menu-item-5-4").is_none(),
                 "快速模式应已隐藏"
             );
-            // 展开「人格」子菜单：至少包含默认人格项。
-            window.click("welcome-more-menu-item-6", cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        cx.update_window(window, |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window.try_find("welcome-more-menu-item-6-0").is_some(),
-                "窄屏人格子菜单不得为空"
-            );
         })
         .unwrap();
     }
@@ -2911,7 +2897,7 @@ mod tests {
     #[test]
     fn model_menu_prioritizes_frequent_and_auto_selects_single_provider() {
         let mut cx = TestAppContext::single();
-        let (entity, window) = open(&mut cx);
+        let (entity, window) = open_model_test(&mut cx);
         entity.update(&mut cx, |wb, _| {
             wb.models = vec![
                 ("Pair A".into(), "pair/a".into()),
@@ -2936,12 +2922,29 @@ mod tests {
                 "welcome-model-menu-frequent-2",
                 "welcome-model-menu-provider-pair",
                 "welcome-model-menu-provider-solo",
-                "welcome-model-menu-model-pair-0",
-                "welcome-model-menu-model-pair-1",
                 "welcome-model-menu-manage",
             ] {
                 assert!(window.try_find(id).is_some(), "缺失模型菜单项 {id}");
             }
+            assert!(
+                window.try_find("welcome-model-menu-model-pair-0").is_none(),
+                "默认只显示供应商，不应展开模型栏"
+            );
+            let menu = window.find("welcome-model-menu-menu").bounds();
+            let trigger = window.find("welcome-model-menu-trigger").bounds();
+            assert!(
+                (menu.right() - trigger.right()).abs() <= px(8.0),
+                "菜单右边缘应与按钮对齐: menu={menu:?} trigger={trigger:?}"
+            );
+            let collapsed_left = menu.left();
+            // 悬停供应商后右侧模型栏才展开。
+            window.hover("welcome-model-menu-provider-pair", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-model-menu-model-pair-0").is_some());
+            assert!(window.try_find("welcome-model-menu-model-pair-1").is_some());
+            let expanded = window.find("welcome-model-menu-menu").bounds();
+            assert_eq!(expanded.right(), menu.right(), "展开时右边缘不得移动");
+            assert!(expanded.left() < collapsed_left, "模型栏应向左展开");
             // 常用模型 / 供应商 / 模型 / 管理入口统一行高。
             let heights: Vec<_> = [
                 "welcome-model-menu-frequent-0",
@@ -2967,7 +2970,7 @@ mod tests {
         .unwrap();
         settle_menu(&mut cx, window);
         cx.update_window(window, |_, window, cx| {
-            // 多模型供应商点击切换右侧模型面板，不关闭菜单。
+            // 点击供应商切换右侧模型面板，不关闭菜单。
             window.click("welcome-model-menu-provider-pair", cx);
             window.render_frame(cx);
             assert!(window.try_find("welcome-model-menu-menu").is_some());
@@ -3002,7 +3005,7 @@ mod tests {
     #[test]
     fn model_menu_keyboard_navigation_selects_and_closes() {
         let mut cx = TestAppContext::single();
-        let (entity, window) = open(&mut cx);
+        let (entity, window) = open_model_test(&mut cx);
         entity.update(&mut cx, |wb, _| {
             wb.models = vec![
                 ("Pair A".into(), "pair/a".into()),
@@ -3019,8 +3022,6 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("welcome-model-menu-menu").is_some());
-            window.press("down", cx);
-            window.press("down", cx);
             window.press("down", cx);
             window.press("enter", cx);
         })
@@ -3052,7 +3053,7 @@ mod tests {
     #[test]
     fn model_menu_search_input_arrows_select_rows() {
         let mut cx = TestAppContext::single();
-        let (entity, window) = open(&mut cx);
+        let (entity, window) = open_model_test(&mut cx);
         let (selected_tx, selected_rx) = std::sync::mpsc::channel();
         let _sub = cx.update(|cx| {
             cx.subscribe(&entity, move |_, event: &UiEvent, _| {
@@ -3102,7 +3103,7 @@ mod tests {
     #[test]
     fn model_menu_height_is_fixed_across_providers() {
         let mut cx = TestAppContext::single();
-        let (entity, window) = open(&mut cx);
+        let (entity, window) = open_model_test(&mut cx);
         entity.update(&mut cx, |wb, _| {
             let mut models: Vec<(String, String)> = (0..40)
                 .map(|i| (format!("mag-{i}"), format!("magpie/m{i}")))
@@ -3120,7 +3121,13 @@ mod tests {
         settle_menu(&mut cx, window);
         cx.update_window(window, |_, window, cx| {
             let before = window.find("welcome-model-menu-menu").bounds().size.height;
-            window.click("welcome-model-menu-provider-magpie", cx);
+            assert!(
+                window
+                    .try_find("welcome-model-menu-model-magpie-0")
+                    .is_none(),
+                "即使当前模型属于该供应商，也不应默认展开"
+            );
+            window.hover("welcome-model-menu-provider-magpie", cx);
             window.render_frame(cx);
             assert!(window
                 .try_find("welcome-model-menu-model-magpie-0")

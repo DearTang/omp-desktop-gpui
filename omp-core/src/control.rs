@@ -268,12 +268,16 @@ pub fn skill_markdown() -> String {
     out
 }
 
-/// 把模型技能文档写入 omp 技能目录，返回路径。
+/// 把模型技能文档写入 omp 技能目录，返回路径；内容未变不重写，避免每次启动都落一次盘。
 pub fn install_skill(dirs: &AppDirs) -> Result<PathBuf, String> {
     let root = dirs.omp_dir()?.join("skills").join("omp-desktop-control");
-    std::fs::create_dir_all(&root).map_err(|e| format!("创建控制技能目录失败：{e}"))?;
     let path = root.join("SKILL.md");
-    std::fs::write(&path, skill_markdown()).map_err(|e| format!("写入控制技能失败：{e}"))?;
+    let content = skill_markdown();
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(content.as_str()) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&root).map_err(|e| format!("创建控制技能目录失败：{e}"))?;
+    std::fs::write(&path, content).map_err(|e| format!("写入控制技能失败：{e}"))?;
     Ok(path)
 }
 

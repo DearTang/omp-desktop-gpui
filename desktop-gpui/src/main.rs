@@ -313,20 +313,33 @@ fn main() {
         return;
     };
     let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
-    desktop_gpui::install_runtime(dirs.clone());
+    // 日志必须先于 install_runtime：否则启动链里的同步/代理/桥接日志在 logger 安装前全部丢失。
+    let log_t0 = std::time::Instant::now();
     desktop_gpui::logging::init(dirs.clone());
+    log::info!("启动计时：logging::init {}ms", log_t0.elapsed().as_millis());
+    let runtime_t0 = std::time::Instant::now();
+    desktop_gpui::install_runtime(dirs.clone());
+    log::info!("启动计时：install_runtime {}ms", runtime_t0.elapsed().as_millis());
+    let prewarm_t0 = std::time::Instant::now();
     omp_core::engine_caps::prewarm();
+    log::info!("启动计时：engine_caps::prewarm {}ms", prewarm_t0.elapsed().as_millis());
     let _writer_release = WriterRelease(dirs);
 
     my_gpui_kit::application().run(|cx| {
+        let init_t0 = std::time::Instant::now();
         my_gpui_kit::init(cx);
+        // 右上角卡片避开 44px 标题栏（最小化/最大化/关闭按钮），落在标题栏下方。
+        my_gpui_kit::services::set_overlay_inset(cx, 44.0 + 12.0, 16.0);
         // MyUI `FileTree` 与 kit 内置 lucide `list-tree` 同一几何，对齐 ompDesktop 侧栏/副窗图标。
         my_gpui_kit::icons::register_icon(cx, "FileTree", "icons/list-tree.svg");
         desktop_gpui::file_dialog_backend::install(cx);
         // Idle carets must not keep the native window painting twice a second.
         my_gpui_kit::base::Theme::global_mut(cx).cursor_blink =
             my_gpui_kit::base::input::CursorBlink::steady();
+        log::info!("启动计时：kit init+icons+dialog {}ms", init_t0.elapsed().as_millis());
+        let probe_t0 = std::time::Instant::now();
         let status = desktop_gpui::state::StatusSnapshot::probe_fast();
+        log::info!("启动计时：probe_fast {}ms", probe_t0.elapsed().as_millis());
         let geometry = my_gpui_shell::WindowGeometryStore::new(
             omp_core::host::host().dirs().data_file("gpui-windows.json"),
         );
@@ -359,6 +372,7 @@ fn main() {
             app_id: Some(desktop_gpui::APP_IDENTIFIER.to_string()),
             ..Default::default()
         };
+        let window_t0 = std::time::Instant::now();
         let window = my_gpui_kit::open_window(options, cx, |window, cx| {
             // 标题在首帧前就设置好：单实例唤起按标题查找主窗口时不必等定时器。
             window.set_window_title(desktop_gpui::APP_TITLE);
@@ -366,28 +380,36 @@ fn main() {
             window.on_window_should_close(cx, |window, _cx| {
                 !desktop_gpui::window_host::hide_to_tray(window)
             });
+            let app_t0 = std::time::Instant::now();
             let view = cx.new(|cx| desktop_gpui::OmpDesktopApp::new(window, cx, status));
+            log::info!("启动计时：OmpDesktopApp::new {}ms", app_t0.elapsed().as_millis());
             let main = window.window_handle();
+            let tray_t0 = std::time::Instant::now();
             view.update(cx, |app, cx| {
                 app.observe_geometry(window, cx);
                 app.install_tray(main.into(), cx);
             });
-            // 窗口先出来，再在后台补一次完整版本探测（`omp --version` ~1s），
-            // 结果变化时回填状态并写回落盘缓存，下次冷启动直接命中缓存。
+            log::info!("启动计时：observe_geometry+install_tray {}ms", tray_t0.elapsed().as_millis());
+            // 窗口先出来，再在后台补一次完整版本探测（`omp --version` ~1s）：
+            // 延后 3s 避开首帧、预热会话和 `omp --help` 的冷启动高峰；
+            // 落盘缓存未过期时快路径已写入内存缓存，这里直接复用、不起子进程。
             let refresh_view = view.clone();
             cx.spawn(async move |cx| {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(200))
+                    .timer(std::time::Duration::from_millis(3000))
                     .await;
+                let probe_t0 = std::time::Instant::now();
                 let status = cx
                     .background_executor()
                     .spawn(async move { desktop_gpui::StatusSnapshot::probe() })
                     .await;
+                log::info!("启动计时：后台 probe {}ms", probe_t0.elapsed().as_millis());
                 let _ = refresh_view.update(cx, |app, cx| app.apply_status(status, cx));
             })
             .detach();
             view
         });
+        log::info!("启动计时：open_window 返回 {}ms", window_t0.elapsed().as_millis());
         window.detach_and_log_err(cx);
     });
     if let Some(sink) = omp_core::host::telemetry() {

@@ -13,7 +13,7 @@ pub struct WelcomeDraft {
     #[serde(default)]
     pub objective: Option<String>,
     #[serde(default)]
-    pub max_cost: Option<f64>,
+    pub token_budget: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1437,7 +1437,7 @@ mod tests {
                 text: "hello".into(),
                 attachments: vec!["F:/a/file.txt".into()],
                 objective: Some("ship".into()),
-                max_cost: Some(2.5),
+                token_budget: Some(500_000),
             },
         );
         drafts.projects.insert(
@@ -1453,7 +1453,11 @@ mod tests {
             restored.project("F:/a").attachments,
             vec![std::path::PathBuf::from("F:/a/file.txt")]
         );
-        assert_eq!(restored.project("F:/a").max_cost, Some(2.5));
+        assert_eq!(restored.project("F:/a").token_budget, Some(500_000));
+        assert_eq!(
+            data["gpuiWelcomeDrafts"]["projects"]["F:/a"]["tokenBudget"],
+            500_000
+        );
         assert_eq!(restored.project("F:/b").text, "other");
         assert_eq!(data["otherDomain"]["keep"], true);
     }

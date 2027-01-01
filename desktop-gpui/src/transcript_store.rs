@@ -23,6 +23,8 @@ pub enum RowKind {
         tools: Vec<usize>,
         /// 该消息是计划卡片挂点（计划正文不参与长文折叠）。
         plan_anchor: bool,
+        /// 该消息是待确认计划的标题消息（正文分段可批注）。
+        plan_annotatable: bool,
         /// 消息仍在流式输出：参与行相等性，流式起止时让该行重新测量高度。
         live: bool,
     },
@@ -50,6 +52,8 @@ pub struct TurnFold {
     pub key: String,
     /// 该轮是否仍在进行（运行中默认展开，完成后默认折叠）。
     pub running: bool,
+    /// 该轮以失败收尾（摘要行红色「异常」）。
+    pub failed: bool,
     /// 该轮起始时刻（毫秒时间戳），运行中耗时实时计算。
     pub start_at: i64,
     /// 完成后的耗时（毫秒）。
@@ -672,7 +676,11 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
         .map(|(index, message)| (message.id.as_str(), index))
         .collect();
     let mut plan_anchors: HashSet<usize> = HashSet::new();
+    let mut plan_annotatable_ids: HashSet<String> = HashSet::new();
     for card in compute_plan_cards(messages, live) {
+        if card.pending {
+            plan_annotatable_ids.insert(card.plan_id.clone());
+        }
         if let Some(index) = id_to_index.get(card.anchor_id.as_str()) {
             plan_anchors.insert(*index);
             extras.entry(*index).or_default().push(RowKind::PlanCard {
@@ -729,6 +737,7 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
                         message: message_index,
                         tools: if prose_only { Vec::new() } else { tools },
                         plan_anchor: plan_anchors.contains(&message_index),
+                        plan_annotatable: plan_annotatable_ids.contains(message.id.as_str()),
                         live: message.streaming,
                     },
                     fold: None,
@@ -888,6 +897,7 @@ fn apply_turn_folds(
                         fold: TurnFold {
                             key,
                             running,
+                            failed: summary.failed,
                             start_at: summary.start_at,
                             duration_ms: summary.duration_ms,
                             thinking_count,

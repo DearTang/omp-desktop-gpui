@@ -11,7 +11,7 @@ use my_gpui_kit::{
 use omp_core::session_transcript::Transcript;
 use omp_core::turn_stats::{
     average_tokens_per_second, format_duration_long, format_token_count,
-    format_tokens_per_second,
+    format_tokens_per_second, last_request_speed,
 };
 use omp_core::usage::SessionLedger;
 
@@ -202,7 +202,6 @@ pub(crate) fn session_readouts(
     fallback_output_ms: i64,
     turn_duration_ms: Option<i64>,
     live_speed: Option<f64>,
-    running: bool,
 ) -> StatusReadouts {
     let ledger_elapsed = ledger.map(|ledger| ledger.elapsed_ms).unwrap_or(0);
     let elapsed_ms = turn_duration_ms.unwrap_or_else(|| ledger_elapsed.max(fallback_duration));
@@ -224,12 +223,9 @@ pub(crate) fn session_readouts(
     let avg_speed = (speed_ms > 0 && output_tokens > 0).then(|| {
         format_tokens_per_second(average_tokens_per_second(output_tokens, speed_ms))
     });
-    let live_speed = live_speed.filter(|speed| speed.is_finite() && *speed >= 0.0);
-    let current_speed = match live_speed {
-        Some(speed) if running || speed > 0.0 => Some(format_tokens_per_second(speed)),
-        None if running => Some("0".to_string()),
-        _ => None,
-    };
+    let current_speed = live_speed
+        .filter(|speed| speed.is_finite() && *speed > 0.0)
+        .map(format_tokens_per_second);
     StatusReadouts {
         elapsed_ms,
         total_tokens,
@@ -322,21 +318,11 @@ pub fn render_status_bar(
             || wb.connection_lost.contains(&session)
             || transcript.recovery_phase.as_deref() == Some("failed");
         let status = SessionStatus::from_state(running, abnormal);
-        let streaming = transcript
-            .messages
-            .iter()
-            .any(|message| message.role == "assistant" && message.streaming);
-        let engine_speed = transcript
-            .tokens_per_second
-            .filter(|speed| speed.is_finite() && *speed > 0.0);
-        let rolling_speed = wb.token_speed_now(now);
-        let live_speed = if streaming {
-            engine_speed.or(rolling_speed)
-        } else if running {
-            rolling_speed.filter(|speed| *speed > 0.0)
-        } else {
-            engine_speed
-        };
+        let live_speed = last_request_speed(
+            &transcript.messages,
+            transcript.live_output_tokens,
+            now,
+        );
         // 只在本轮确实进行时算“当前回合用时”：压缩、顾问追赶、启动中不算回合。
         let turn_active = transcript.busy
             || transcript.awaiting_response
@@ -367,7 +353,6 @@ pub fn render_status_bar(
             total_output_duration_ms,
             turn_duration_ms,
             live_speed,
-            running,
         );
         (
             context_used,
@@ -505,7 +490,7 @@ pub fn render_status_bar(
                     this.child(
                         MyTooltip::new(
                             "transcript-speed-now-tip",
-                            "实时速度：引擎上报值优先；缺失时按最近 3 秒流式内容字节 × 本模型学到的 token/字节比例估算（不足 3 条回复用默认换算）；工具阶段为 0",
+                            "实时速度：最后一次请求的平均输出速度（输出 token ÷ 请求耗时；流式请求按当前已输出与已耗时实时计算，无新输出时回退上一次请求，不归 0）",
                         )
                         .child(div().child(format!("实时 {now} tok/s"))),
                     )
@@ -930,7 +915,6 @@ mod tests {
             2_000,
             Some(5_000),
             Some(12.4),
-            true,
         );
         assert_eq!(readouts.elapsed_ms, 5_000, "运行中显示当前回合用时");
         assert_eq!(readouts.total_tokens, 2_000, "总用量取账本与实时较大值");
@@ -946,7 +930,6 @@ mod tests {
             2_000,
             None,
             Some(12.4),
-            false,
         );
         assert_eq!(idle.elapsed_ms, 9_000, "空闲显示账本与回合耗时较大值");
 
@@ -959,12 +942,11 @@ mod tests {
             2_000,
             Some(1_000),
             None,
-            true,
         );
         assert_eq!(live.total_tokens, 3_000, "账本落后时顶部与底部实时值一致");
-        assert_eq!(live.current_speed.as_deref(), Some("0"), "运行中无速度读数显示 0");
+        assert!(live.current_speed.is_none(), "没有最后一次请求数据时不显示 0");
 
-        let fallback = session_readouts(None, 800, 2_000, 5_000, 0, 0, None, None, false);
+        let fallback = session_readouts(None, 800, 2_000, 5_000, 0, 0, None, None);
         assert_eq!(fallback.elapsed_ms, 2_000);
         assert_eq!(fallback.total_tokens, 5_000);
         assert_eq!(fallback.avg_speed.as_deref(), Some("400"));
