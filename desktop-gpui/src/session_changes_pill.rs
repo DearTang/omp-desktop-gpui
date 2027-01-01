@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, Context, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MyIcon, MyPopover, ParentElement as _,
+    InteractiveElement as _, IntoElement, MyButton, MyIcon, MyPopover, ParentElement as _,
     PopoverPlacement, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, TestSupportExt as _, Window,
 };
+use omp_core::checkpoint_store::{CheckpointMeta, CheckpointStore};
 use omp_core::session_changes::{
     collect_subagent_tools, collect_tool_changes, merge_subagent_changes, SessionChanges,
     SessionFileChange,
@@ -91,6 +92,14 @@ pub struct SessionChangesPill {
     subagent_any_failed: bool,
     /// 最近一次触发子智能体刷新的 (会话, 账本修订)。
     subagent_seen_revision: Option<(String, u64)>,
+    /// 当前工作区最近的检查点（按时间倒序），弹层打开时刷新。
+    checkpoints: Vec<CheckpointMeta>,
+    /// 选中的检查点 id（默认最新）。
+    selected_checkpoint: Option<String>,
+    /// 等待二次确认回退的检查点 id。
+    confirm_rewind: Option<String>,
+    /// 上次刷新检查点列表的时刻（打开弹层时限流刷新）。
+    checkpoints_checked_at: Option<Instant>,
     /// 最近一次请求子智能体快照的时刻（5s 轮询限流）。
     subagent_last_request: Option<Instant>,
     subagent_version: u64,
@@ -143,6 +152,10 @@ impl SessionChangesPill {
             subagent_partial: false,
             subagent_any_failed: false,
             subagent_seen_revision: None,
+            checkpoints: Vec::new(),
+            selected_checkpoint: None,
+            confirm_rewind: None,
+            checkpoints_checked_at: None,
             subagent_last_request: None,
             subagent_version: 0,
             pending_rpcs: Vec::new(),
@@ -282,6 +295,10 @@ impl SessionChangesPill {
             self.subagent_partial = false;
             self.subagent_any_failed = false;
             self.subagent_seen_revision = None;
+            self.checkpoints.clear();
+            self.selected_checkpoint = None;
+            self.confirm_rewind = None;
+            self.checkpoints_checked_at = None;
             self.subagent_last_request = None;
             self.subagent_version = self.subagent_version.wrapping_add(1);
         }
@@ -293,6 +310,12 @@ impl SessionChangesPill {
             }
             return;
         };
+        if self.workspace != workspace {
+            self.checkpoints.clear();
+            self.selected_checkpoint = None;
+            self.confirm_rewind = None;
+            self.checkpoints_checked_at = None;
+        }
         self.workspace = workspace.clone();
         let revision = self
             .workbench
@@ -653,6 +676,160 @@ impl SessionChangesPill {
         cx.notify();
     }
 
+    /// 弹层打开时刷新检查点列表（2s 限流）。
+    fn ensure_checkpoints(&mut self, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .checkpoints_checked_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.checkpoints_checked_at = Some(now);
+        let (workspace, dirs) = {
+            let wb = self.workbench.read(cx);
+            (Self::active_workspace(wb), wb.dirs.clone())
+        };
+        let Some(workspace) = workspace else {
+            self.checkpoints.clear();
+            self.selected_checkpoint = None;
+            return;
+        };
+        let store = CheckpointStore::new(&dirs);
+        self.checkpoints = store.list(std::path::Path::new(&workspace));
+        let still_valid = self
+            .selected_checkpoint
+            .as_ref()
+            .is_some_and(|id| self.checkpoints.iter().any(|cp| &cp.id == id));
+        if !still_valid {
+            self.selected_checkpoint = self.checkpoints.first().map(|cp| cp.id.clone());
+            self.confirm_rewind = None;
+        }
+    }
+
+    /// 检查点对比/回退涉及的文件：会话变更账本（工作区相对路径）+ 检查点脏文件。
+    fn checkpoint_paths(&self, workspace: &str, checkpoint: &CheckpointMeta) -> Vec<String> {
+        let ws = normalize_workspace_path(workspace);
+        let mut paths: Vec<String> = Vec::new();
+        for item in &self.changes.changes {
+            let root = normalize_workspace_path(&item.root);
+            let rel = if root == ws {
+                Some(item.path.replace('\\', "/"))
+            } else {
+                root.strip_prefix(&format!("{ws}/"))
+                    .map(|rest| format!("{rest}/{}", item.path.replace('\\', "/")))
+            };
+            if let Some(rel) = rel {
+                if !paths.contains(&rel) {
+                    paths.push(rel);
+                }
+            }
+        }
+        for entry in &checkpoint.dirty {
+            if !paths.contains(&entry.path) {
+                paths.push(entry.path.clone());
+            }
+        }
+        paths
+    }
+
+    fn selected_checkpoint_meta(&self) -> Option<&CheckpointMeta> {
+        let id = self.selected_checkpoint.as_deref()?;
+        self.checkpoints.iter().find(|cp| cp.id == id)
+    }
+
+    /// 把选中检查点相对当前的差异写入临时文件并在预览面板打开。
+    fn open_checkpoint_diff(&mut self, cx: &mut Context<Self>) {
+        let Some(checkpoint) = self.selected_checkpoint_meta().cloned() else {
+            return;
+        };
+        let (workspace, dirs) = {
+            let wb = self.workbench.read(cx);
+            (Self::active_workspace(wb).unwrap_or_default(), wb.dirs.clone())
+        };
+        if workspace.is_empty() {
+            return;
+        }
+        let paths = self.checkpoint_paths(&workspace, &checkpoint);
+        let store = CheckpointStore::new(&dirs);
+        let diff = store.diff_files(
+            std::path::Path::new(&workspace),
+            &checkpoint.id,
+            &paths,
+            60_000,
+        );
+        let text = if diff.trim().is_empty() {
+            format!("检查点 {} 与当前工作区没有差异。\n", checkpoint.id)
+        } else {
+            diff
+        };
+        let dir = dirs.data_dir().join("checkpoints").join("diffs");
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            my_gpui_kit::services::toast_error(cx, format!("创建差异目录失败：{error}"));
+            return;
+        }
+        let file = dir.join(format!("turn-{}.diff", checkpoint.id));
+        if let Err(error) = std::fs::write(&file, text) {
+            my_gpui_kit::services::toast_error(cx, format!("写入差异文件失败：{error}"));
+            return;
+        }
+        self.open = false;
+        let path = file.to_string_lossy().into_owned();
+        self.workbench.update(cx, |wb, cx| wb.open_preview_file(path, cx));
+        cx.notify();
+    }
+
+    /// 回退选中检查点覆盖的文件（工作区相对路径）。
+    fn rewind_to_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let Some(checkpoint) = self.selected_checkpoint_meta().cloned() else {
+            return;
+        };
+        let (workspace, dirs) = {
+            let wb = self.workbench.read(cx);
+            (Self::active_workspace(wb).unwrap_or_default(), wb.dirs.clone())
+        };
+        if workspace.is_empty() {
+            return;
+        }
+        let paths = self.checkpoint_paths(&workspace, &checkpoint);
+        if paths.is_empty() {
+            my_gpui_kit::services::toast_info(cx, "本会话没有可回退的文件");
+            return;
+        }
+        let store = CheckpointStore::new(&dirs);
+        let results = store.restore_files(std::path::Path::new(&workspace), &checkpoint.id, &paths);
+        let ok = results.iter().filter(|(_, result)| result.is_ok()).count();
+        let errors: Vec<String> = results
+            .iter()
+            .filter_map(|(path, result)| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{path}: {error}"))
+            })
+            .collect();
+        if errors.is_empty() {
+            my_gpui_kit::services::toast_success(cx, format!("已回退 {ok} 个文件到检查点"));
+        } else {
+            my_gpui_kit::services::toast_error(
+                cx,
+                format!(
+                    "回退 {ok} 个成功，{} 个失败：{}",
+                    errors.len(),
+                    errors.join("；")
+                ),
+            );
+        }
+        self.confirm_rewind = None;
+        self.git_loaded_at = None;
+        self.git_signature = None;
+        self.sync_changes(cx);
+        cx.notify();
+    }
+
     fn open_all_changes(&mut self, cx: &mut Context<Self>) {
         self.open = false;
         self.workbench.update(cx, |wb, cx| {
@@ -677,6 +854,7 @@ impl Render for SessionChangesPill {
         self.sync_changes(cx);
         self.ensure_git(cx);
         self.flush_rpcs(cx);
+        self.ensure_checkpoints(cx);
         let p = my_gpui_kit::palette(cx);
         let active = self.workbench.read(cx).active_id.is_some();
         if !active || self.changes.changes.is_empty() {
@@ -860,6 +1038,107 @@ impl Render for SessionChangesPill {
         if !self.stats_available {
             tips = tips.child(tip_note("Git 不可用，仅显示会话修改文件。", p.text_tertiary));
         }
+        // 检查点（按轮）：查看本轮 diff / 回退到此处。
+        if self.checkpoints.is_empty() {
+            tips = tips.child(tip_note(
+                "尚无检查点：发送提示词前会自动拍工作区快照（需 Git 仓库）。",
+                p.text_tertiary,
+            ));
+        } else {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
+            tips = tips.child(
+                div()
+                    .px_2()
+                    .pt_2()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("检查点（按轮）"),
+            );
+            let selected = self.selected_checkpoint.clone();
+            for checkpoint in self.checkpoints.iter().take(5) {
+                let checkpoint_id = checkpoint.id.clone();
+                let is_selected = selected.as_deref() == Some(checkpoint.id.as_str());
+                let row_entity = entity.clone();
+                let row_id = checkpoint_id.clone();
+                tips = tips.child(
+                    div()
+                        .id(format!("checkpoint-row-{}", checkpoint.id))
+                        .test_support()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .when(is_selected, |this| this.bg(p.accent_subtle))
+                        .hover(|style| style.bg(p.accent_subtle))
+                        .text_xs()
+                        .text_color(if is_selected {
+                            p.accent
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(format!(
+                            "{} · {} 个快照文件",
+                            relative_time_label(checkpoint.created_at, now_ms),
+                            checkpoint.dirty.len()
+                        ))
+                        .on_click(move |_, _, cx| {
+                            row_entity.update(cx, |this, cx| {
+                                this.selected_checkpoint = Some(row_id.clone());
+                                this.confirm_rewind = None;
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            if let Some(selected_id) = selected {
+                let diff_entity = entity.clone();
+                let rewind_entity = entity.clone();
+                let rewind_id = selected_id.clone();
+                let confirming = self.confirm_rewind.as_deref() == Some(selected_id.as_str());
+                tips = tips.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .pt_1()
+                        .child(
+                            MyButton::new("checkpoint-diff-btn")
+                                .label("查看本轮 diff")
+                                .ghost()
+                                .small()
+                                .on_click(move |_, cx| {
+                                    diff_entity.update(cx, |this, cx| this.open_checkpoint_diff(cx));
+                                }),
+                        )
+                        .child(
+                            MyButton::new("checkpoint-rewind-btn")
+                                .label(if confirming {
+                                    "再次点击确认回退"
+                                } else {
+                                    "回退到此处"
+                                })
+                                .ghost()
+                                .small()
+                                .on_click(move |_, cx| {
+                                    let id = rewind_id.clone();
+                                    rewind_entity.update(cx, |this, cx| {
+                                        if this.confirm_rewind.as_deref() == Some(id.as_str()) {
+                                            this.rewind_to_checkpoint(cx);
+                                        } else {
+                                            this.confirm_rewind = Some(id);
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                );
+            }
+        }
         let content_scroll: my_gpui_kit::ScrollHandle = window
             .use_keyed_state("session-changes-pill-scroll", cx, |_, _| {
                 my_gpui_kit::ScrollHandle::new()
@@ -900,6 +1179,20 @@ impl Render for SessionChangesPill {
             .pb_2()
             .child(popover)
             .into_any_element()
+    }
+}
+
+/// 检查点时间标签：刚刚 / N 分钟前 / N 小时前 / N 天前。
+pub(crate) fn relative_time_label(created_at_ms: i64, now_ms: i64) -> String {
+    let delta = (now_ms - created_at_ms).max(0) / 1000;
+    if delta < 60 {
+        "刚刚".to_string()
+    } else if delta < 3600 {
+        format!("{} 分钟前", delta / 60)
+    } else if delta < 86_400 {
+        format!("{} 小时前", delta / 3600)
+    } else {
+        format!("{} 天前", delta / 86_400)
     }
 }
 
@@ -1082,6 +1375,16 @@ mod tests {
         let totals = total_stats(&changes, &git, false, "G:/work/app");
         assert!(!totals.available);
         assert_eq!(pill_label(1, &totals), "1 个文件变更");
+    }
+
+    #[test]
+    fn relative_time_label_formats_ranges() {
+        assert_eq!(relative_time_label(1000, 1000), "刚刚");
+        assert_eq!(relative_time_label(1000, 1000 + 59_000), "刚刚");
+        assert_eq!(relative_time_label(0, 3 * 60_000), "3 分钟前");
+        assert_eq!(relative_time_label(0, 2 * 3_600_000), "2 小时前");
+        assert_eq!(relative_time_label(0, 3 * 86_400_000), "3 天前");
+        assert_eq!(relative_time_label(5000, 1000), "刚刚", "未来时间不出现负数");
     }
 
     #[test]

@@ -126,6 +126,45 @@ pub fn pending_plan(messages: &[TranscriptMessage], live: bool) -> Option<PlanCa
         .find(|card| card.pending)
 }
 
+/// 模型在最后一条完整回复里明确请求用户确认的措辞（如「确认后开始实施」）。
+/// 没有标准「## 实施计划」标题时也停在这里等用户点头。
+pub const CONFIRMATION_PHRASES: [&str; 10] = [
+    "确认后开始",
+    "确认后实施",
+    "确认后执行",
+    "确认后继续",
+    "确认后我",
+    "确认后再",
+    "请确认后",
+    "等你确认",
+    "等待确认",
+    "等待你的确认",
+];
+
+/// 等待确认的纯文本请求：最后一轮最后一条助手消息完整收尾且含确认请求措辞。
+/// 返回该消息 id 作为「已查看」去重的锚点。
+pub fn pending_confirmation(messages: &[TranscriptMessage], live: bool) -> Option<String> {
+    if live {
+        return None;
+    }
+    let last_user = messages.iter().rposition(|message| message.role == "user");
+    let tail = match last_user {
+        Some(index) => &messages[index + 1..],
+        None => messages,
+    };
+    let last = tail
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant" && message.tool_name.is_none())?;
+    if incomplete(last) {
+        return None;
+    }
+    CONFIRMATION_PHRASES
+        .iter()
+        .any(|phrase| last.text.contains(phrase))
+        .then(|| last.id.clone())
+}
+
 /// 最新一份计划正文（按轮取最后一张计划卡）；没有返回空串。
 pub fn latest_plan_text(messages: &[TranscriptMessage]) -> String {
     compute_plan_cards(messages, false)
@@ -181,6 +220,35 @@ mod tests {
         plan.stop_reason = Some("aborted".into());
         let messages = vec![message("u1", "user", "做方案"), plan];
         assert!(compute_plan_cards(&messages, false).is_empty());
+    }
+
+    #[test]
+    fn pending_confirmation_detects_explicit_request() {
+        let messages = vec![
+            message("u1", "user", "改一下"),
+            message("a1", "assistant", "# 最终方案\n改 A\n确认后开始实施。"),
+        ];
+        assert_eq!(pending_confirmation(&messages, false).as_deref(), Some("a1"));
+        assert!(pending_confirmation(&messages, true).is_none());
+
+        let mut aborted = message("a2", "assistant", "确认后开始实施");
+        aborted.stop_reason = Some("aborted".into());
+        let incomplete_messages = vec![message("u1", "user", "改一下"), aborted];
+        assert!(pending_confirmation(&incomplete_messages, false).is_none());
+
+        let plain = vec![
+            message("u1", "user", "改一下"),
+            message("a1", "assistant", "已改完并通过测试。"),
+        ];
+        assert!(pending_confirmation(&plain, false).is_none());
+
+        let replied = vec![
+            message("u1", "user", "改一下"),
+            message("a1", "assistant", "确认后开始实施"),
+            message("u2", "user", "同意"),
+            message("a2", "assistant", "已完成。"),
+        ];
+        assert!(pending_confirmation(&replied, false).is_none());
     }
 
     #[test]

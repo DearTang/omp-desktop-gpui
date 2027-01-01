@@ -773,6 +773,34 @@
       ]
     },
     {
+      "id": "general.runtime.subagentMaxConcurrency",
+      "domain": "general",
+      "page": "general.runtime",
+      "group": "limits",
+      "groupLabel": "上限",
+      "labelKey": "omp.configTaskConcurrency",
+      "label": {
+        "zh": "子智能体并发上限（默认 5）",
+        "en": "Subagent concurrency limit (default 5)"
+      },
+      "keywords": [
+        "子智能体并发",
+        "任务并发",
+        "并发上限",
+        "task concurrency",
+        "subagent concurrency"
+      ],
+      "storage": "config.yml",
+      "kind": "field",
+      "control": "NumberField",
+      "origins": [
+        {
+          "file": "src/views/settings/components/OmpConfigPanel.vue",
+          "line": 505
+        }
+      ]
+    },
+    {
       "id": "general.network.enabled",
       "domain": "general",
       "page": "general.network",
@@ -3448,31 +3476,6 @@
         {
           "file": "src/views/settings/components/OmpConfigPanel.vue",
           "line": 492
-        }
-      ]
-    },
-    {
-      "id": "workspace.ompConfig.taskConcurrency",
-      "domain": "workspace",
-      "page": "workspace.ompConfig",
-      "group": "tasks",
-      "groupLabel": "子智能体",
-      "labelKey": "omp.configTaskConcurrency",
-      "label": {
-        "zh": "子智能体并发上限（默认 5）",
-        "en": "Subagent concurrency limit (default 5)"
-      },
-      "keywords": [
-        "子智能体并发",
-        "task concurrency"
-      ],
-      "storage": "config.yml",
-      "kind": "field",
-      "control": "NumberField",
-      "origins": [
-        {
-          "file": "src/views/settings/components/OmpConfigPanel.vue",
-          "line": 505
         }
       ]
     },

@@ -18,6 +18,8 @@ use crate::telemetry::{self, ErrorCode, ErrorRecord, ErrorScope, ErrorStage, Tel
 use crate::telemetry_v2;
 
 const SITE: &str = "ompdesktop-gpui";
+/// 构建标识：`<应用版本>-<构建时间戳>`（可用 `BUILD_ID` 环境变量覆盖）。
+const BUILD_ID: &str = env!("OMP_CORE_BUILD_ID");
 const MAX_QUEUE_EVENTS: usize = 100;
 const MAX_STATE_BYTES: usize = 256 * 1024;
 const MAX_BATCH: usize = 16;
@@ -175,6 +177,7 @@ fn base_event(
         "occurredAt": now_millis(),
         "name": name,
         "version": version,
+        "buildId": BUILD_ID,
         "releaseChannel": channel,
         "channel": "desktop",
         "platform": std::env::consts::OS,
@@ -1335,5 +1338,46 @@ mod tests {
         let state = telemetry::load_state(&dirs);
         assert!(state.queue.is_empty());
         assert_eq!(state.health.get("rejected"), Some(&1));
+    }
+
+    /// 需要本地遥测配置与网络；会向接收端真实发送一条 app_start。
+    #[tokio::test]
+    #[ignore = "live: sends one real event to the configured collector"]
+    async fn live_flush_reaches_collector() {
+        let config = build_config().expect("遥测配置缺失");
+        assert!(
+            config.configured,
+            "遥测未配置：先在 .env.telemetry.local 填好地址与密钥"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        {
+            let _guard = telemetry::state_lock();
+            let mut state = TelemetryState {
+                acknowledged: true,
+                enabled: Some(true),
+                ..Default::default()
+            };
+            ensure_identity(&mut state);
+            state.session_id = Some(random_hex(16));
+            let event = base_event(
+                &state,
+                env!("CARGO_PKG_VERSION"),
+                config,
+                "app_start",
+                json!({ "osVersion": telemetry::os_version_tag() }),
+                false,
+            );
+            push_event(&mut state, event);
+            telemetry::save_state(&dirs, &state).unwrap();
+        }
+        flush_batch(&dirs, config, env!("CARGO_PKG_VERSION"), false, None)
+            .await
+            .unwrap();
+        let _guard = telemetry::state_lock();
+        let state = telemetry::load_state(&dirs);
+        assert!(state.last_error.is_none(), "{:?}", state.last_error);
+        assert!(state.queue.is_empty());
+        assert!(state.last_sent_at.is_some());
     }
 }

@@ -846,6 +846,21 @@ fn desktop_session_setting_opens_from_search_and_persists(cx: &mut TestAppContex
         assert!(window
             .try_find("setting-general.runtime.desktopOnly")
             .is_some());
+        window.scroll(
+            "setting-general.runtime.askTimeout",
+            my_gpui_kit::ScrollDelta::Pixels(my_gpui_kit::point(px(0.0), px(-600.0))),
+            cx,
+        );
+    })
+    .unwrap();
+    for _ in 0..30 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    cx.update_window(window, |_, window, cx| {
         window.click("setting-desktop-sessions-only", cx);
     })
     .unwrap();

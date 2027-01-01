@@ -1,6 +1,6 @@
 //! 浮层与滚动统一约定：限高计算 + 带常显细滚动条的滚动容器。
 //!
-//! 规则（docs/26-ui-overlay-scroll.md）：
+//! 规则（docs/27-ui-overlay-scroll.md）：
 //! - 任何可滚动区域都必须显示滚动条；弹层/菜单用 `thin_scrollbar(Always)`，
 //!   页面主滚动区用自动隐藏细条。
 //! - 弹层内容统一 `max_h(min(内容上限, viewport - 2*边距))`，再由滚动容器滚动。

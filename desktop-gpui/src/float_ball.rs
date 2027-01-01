@@ -210,6 +210,9 @@ fn paint_arc(
     share: f32,
     color: my_gpui_kit::Hsla,
 ) {
+    if share <= 0.001 {
+        return;
+    }
     let end = start + std::f32::consts::TAU * share;
     let at = |angle: f32| {
         point(
@@ -217,7 +220,7 @@ fn paint_arc(
             px(center.y.as_f32() + radius * angle.sin()),
         )
     };
-    // 方案 A「紧邻双环」：进度弧圆头收尾。
+    // 紧邻双环：进度弧圆头收尾。
     let mut path = my_gpui_kit::PathBuilder::stroke(px(stroke)).with_style(
         my_gpui_kit::PathStyle::Stroke(my_gpui_kit::StrokeOptions {
             line_width: stroke,
@@ -1455,11 +1458,16 @@ impl Render for FloatBallView {
         } else {
             let outer = ring_items[0];
             let inner = ring_items.get(1).copied();
-            // 方案 A「紧邻双环」：等宽 3px、间距 1.9px；外环浅一档、内环深一档。
-            let outer_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.14);
-            let inner_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.11);
+            // 紧邻双环外扩至贴球沿：等宽 4px、间距 1.8px、底层光晕 6.4px。
+            let outer_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.16);
+            let inner_track = my_gpui_kit::hsla(0.0, 0.0, 1.0, 0.12);
             let outer_color = ring_tone_color(outer.2, false);
+            let inner_glow = inner.map(|item| {
+                let c = ring_tone_color(item.2, true);
+                my_gpui_kit::with_alpha(c, 0.26)
+            });
             let inner_color = inner.map(|item| ring_tone_color(item.2, true));
+            let outer_glow = my_gpui_kit::with_alpha(outer_color, 0.28);
             div()
                 .relative()
                 .size_full()
@@ -1470,11 +1478,15 @@ impl Render for FloatBallView {
                             px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
                             px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
                         );
-                        paint_ring(window, center, 20.2, 3.0, 1.0, outer_track);
-                        paint_ring(window, center, 20.2, 3.0, outer.0, outer_color);
-                        if let (Some(inner), Some(inner_color)) = (inner, inner_color) {
-                            paint_ring(window, center, 15.3, 3.0, 1.0, inner_track);
-                            paint_ring(window, center, 15.3, 3.0, inner.0, inner_color);
+                        paint_ring(window, center, 23.2, 4.0, 1.0, outer_track);
+                        paint_ring(window, center, 23.2, 6.4, outer.0, outer_glow);
+                        paint_ring(window, center, 23.2, 4.0, outer.0, outer_color);
+                        if let (Some(inner), Some(inner_glow), Some(inner_color)) =
+                            (inner, inner_glow, inner_color)
+                        {
+                            paint_ring(window, center, 17.4, 4.0, 1.0, inner_track);
+                            paint_ring(window, center, 17.4, 6.4, inner.0, inner_glow);
+                            paint_ring(window, center, 17.4, 4.0, inner.0, inner_color);
                         }
                     },
                 ).size_full())
@@ -1500,12 +1512,10 @@ impl Render for FloatBallView {
             .justify_center()
             .rounded_full()
             .bg(linear_gradient(
-                145.0,
-                linear_color_stop(my_gpui_kit::oklch(0.30, 0.04, 250.0, 1.0), 0.0),
-                linear_color_stop(my_gpui_kit::oklch(0.18, 0.02, 265.0, 1.0), 1.0),
+                180.0,
+                linear_color_stop(my_gpui_kit::oklch(0.26, 0.04, 250.0, 1.0), 0.0),
+                linear_color_stop(my_gpui_kit::oklch(0.22, 0.03, 258.0, 1.0), 1.0),
             ))
-            .border_1()
-            .border_color(my_gpui_kit::with_alpha(p.solid_fg, 0.28))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,

@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-gpui"
-version = "2.23.0"
+version = "2.24.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -1748,6 +1748,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "windows 0.57.0",
  "windows-sys 0.61.2",
 ]
 
@@ -5630,6 +5631,7 @@ dependencies = [
  "rand 0.10.5",
  "regex",
  "reqwest",
+ "ring",
  "rquickjs",
  "rustls",
  "scrypt",

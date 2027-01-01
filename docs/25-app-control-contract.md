@@ -84,6 +84,20 @@ pnpm control:check
 pnpm control:test
 ```
 
-## 9. 真机验收
+## 9. MCP stdio 入口
+
+- 命令：`desktop-gpui.exe control mcp [--no-start]`，进程内按行收发 JSON-RPC 2.0（MCP stdio 传输）；只有响应写标准输出，日志走标准错误。
+- 能力映射：`docs/app-control/capabilities.json` 中每个 `available = true` 的能力暴露为一个工具，工具名 `omp_` + 能力名（`.`/`-` 替换为 `_`），如 `models.providers.save` → `omp_models_providers_save`；参数按能力 `params` 生成 JSON Schema（含 `required`，敏感参数标 `writeOnly`）。
+- 方法：`initialize`（协议版本协商，支持 `2025-06-18` / `2025-03-26` / `2024-11-05`）、`ping`、`tools/list`、`tools/call`；`notifications/*` 不响应；未知方法返回 JSON-RPC `-32601`，坏 JSON 返回 `-32700`。
+- 调用语义：`tools/call` 转发到与 HTTP/CLI 相同的控制传输层（`CallRequest{action, args, tabId, version}`，参数里的 `tabId` 作为来源会话）；权限、确认弹窗、审计、作业、回收站与 HTTP/CLI 完全一致，不新增绕过路径。工具执行失败返回 `isError: true` 的文本结果；缺少必填参数直接报错且不触发调用。
+- 客户端配置示例（Claude Code 等 MCP 客户端）：
+
+```json
+{"mcpServers":{"omp-desktop":{"command":"E:/Program Files/OMP Desktop Gpui/desktop-gpui.exe","args":["control","mcp"]}}}
+```
+
+- 真机验收：`control mcp` 的 initialize / tools/list / tools/call（只读能力、写能力确认弹窗）需并入 `QA-086` 补测。
+
+## 10. 真机验收
 
 - 真机项登记在 `docs/manual-qa.json` 的 `QA-086`，覆盖冷启动转发、能力目录、写串行、确认与权限关闭、作业、批量回滚、回收站恢复、审计脱敏、界面共用入口。

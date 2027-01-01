@@ -56,15 +56,6 @@ impl AgentState {
     }
 }
 
-/// 首次访问某会话的 HUD 状态时套 Tauri 默认：进程组与智能体展开，终端收起。
-fn init_hud_defaults(wb: &mut Workbench, task_id: &str) {
-    if wb.session_ui.peek(task_id).is_none() {
-        let state = wb.session_ui.get_or_insert(task_id);
-        state.hud_proc_open = true;
-        state.hud_agents_open = true;
-    }
-}
-
 /// 一个子智能体条目。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentEntry {
@@ -443,7 +434,6 @@ impl TaskHud {
             return;
         };
         self.workbench.update(cx, |wb, cx| {
-            init_hud_defaults(wb, &task_id);
             wb.session_ui.mutate(&task_id, |state| {
                 let flag = match section {
                     HudSection::Todos => &mut state.hud_proc_open,
@@ -462,17 +452,13 @@ impl TaskHud {
         cx.notify();
     }
 
-    /// HUD 各分组开关按会话记在 `SessionUiRegistry`。
+    /// HUD 各分组开关按会话记在 `SessionUiRegistry`；条目未建时按默认值（任务与子智能体展开）。
     fn hud_state(&self, cx: &mut Context<Self>, field: fn(&SessionUiState) -> bool) -> bool {
         let Some(task_id) = self.workbench.read(cx).active_id.clone() else {
             return false;
         };
-        self.workbench.update(cx, |wb, _| init_hud_defaults(wb, &task_id));
         self.workbench
-            .read(cx)
-            .session_ui
-            .peek(&task_id)
-            .is_some_and(field)
+            .update(cx, |wb, _| wb.session_ui.mutate(&task_id, |state| field(state)))
     }
 
     fn proc_open(&self, cx: &mut Context<Self>) -> bool {
@@ -2558,7 +2544,6 @@ mod tests {
             wb.active_id = Some("s1".into());
             wb.active_cwd = Some(workspace.clone());
             wb.transcripts.insert("s1".into(), transcript);
-            wb.session_ui.get_or_insert("s1").hud_proc_open = true;
             cx.notify();
         });
         for _ in 0..3 {

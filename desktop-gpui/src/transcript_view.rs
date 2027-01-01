@@ -81,8 +81,6 @@ pub struct TranscriptView {
     /// 尚未消化的滚轮位移（正数向下）；按位移滚动，不对抗列表重测后的像素坐标。
     scroll_remaining: f32,
     scroll_anim: bool,
-    /// 等待行开始时间：等待动画由现有 tick 驱动，不用 repeat 动画每帧重绘。
-    waiting_started: Option<Instant>,
     _sub: Subscription,
 }
 
@@ -183,22 +181,7 @@ impl TranscriptView {
             status_hide_level: 0,
             scroll_remaining: 0.0,
             scroll_anim: false,
-            waiting_started: None,
             _sub: sub,
-        }
-    }
-
-    fn waiting_started(&mut self) -> Option<Instant> {
-        if self
-            .store
-            .rows()
-            .iter()
-            .any(|row| matches!(row.kind, RowKind::Waiting))
-        {
-            Some(*self.waiting_started.get_or_insert_with(Instant::now))
-        } else {
-            self.waiting_started = None;
-            None
         }
     }
 
@@ -283,12 +266,12 @@ impl TranscriptView {
             .session_ui
             .peek(&id)
             .and_then(|state| state.force_expanded);
-        let details_expanded = if workbench.process_display == ProcessDisplay::Never {
-            true
-        } else {
-            force_override.unwrap_or(!workbench.details_default_collapsed)
-        };
-        let mut force_changed = self.store.set_force_expanded(&id, Some(details_expanded));
+        // 会话级「全部展开/收起」优先；没有时由各块按 ProcessDisplay 默认，
+        // 设置里的「详情默认状态」只补充未明确指定的默认值，不能盖掉运行中展开。
+        let mut force_changed = self.store.set_force_expanded(&id, force_override);
+        force_changed |= self
+            .store
+            .set_details_default_expanded(!workbench.details_default_collapsed);
         force_changed |= self
             .store
             .set_force_fold_expanded(&id, force_override.map(|_| true));
@@ -681,7 +664,6 @@ impl Render for TranscriptView {
         self.sync(cx);
         // 滚轮 / 滚动条拖动都不经过 List 的 scroll_handler，这里统一回读跟随状态。
         self.pinned = self.list.is_following_tail();
-        let waiting_started = self.waiting_started();
         let p = my_gpui_kit::palette(cx);
         let session = self.store.session().to_owned();
         let row_count = self.store.rows().len();
@@ -731,6 +713,10 @@ impl Render for TranscriptView {
                 };
                 let font_size = session_font_size(&view.workbench, cx);
                 let view_entity = cx.entity();
+                let (can_recall, is_latest_user) = {
+                    let wb = view.workbench.read(cx);
+                    recall_flags(&wb, &view.store, &session_for_rows, &row)
+                };
                 render_row(
                     &row,
                     data,
@@ -741,8 +727,9 @@ impl Render for TranscriptView {
                     font_size,
                     &image_cache_for_list,
                     &pulse_for_list,
-                    waiting_started,
                     display,
+                    can_recall,
+                    is_latest_user,
                     window,
                     cx,
                 )
@@ -901,6 +888,7 @@ impl Render for TranscriptView {
                     )
                 };
                 let Some(data) = data else { continue };
+                let (can_recall, is_latest_user) = recall_flags(wb_full.read(cx), &self.store, &session_full, &row);
                 column = column.child(render_row(
                     &row,
                     data,
@@ -911,8 +899,9 @@ impl Render for TranscriptView {
                     font_size_full,
                     &cache_full,
                     &pulse_full,
-                    waiting_started,
                     display,
+                    can_recall,
+                    is_latest_user,
                     window,
                     cx,
                 ));
@@ -1078,14 +1067,13 @@ enum RowData {
         activity: String,
     },
     Plan(PlanCard),
-    Waiting(WaitingData),
     Fold {
         fold: TurnFold,
         activity: String,
     },
     RunningStatus {
-        start_at: i64,
         label: String,
+        warning: bool,
     },
 }
 
@@ -1132,31 +1120,31 @@ fn build_row_data(row: &TranscriptRow, transcript: &Transcript, live: bool) -> O
         }
         RowKind::TurnSummary { summary } => Some(RowData::Summary {
             activity: if summary.running {
-                running_activity(transcript, now_ms())
+                running_activity(transcript, now_ms(), summary.start_at)
             } else {
                 String::new()
             },
             summary: summary.clone(),
         }),
         RowKind::PlanCard { card } => Some(RowData::Plan(card.clone())),
-        RowKind::Waiting => Some(RowData::Waiting(waiting_data(transcript))),
         RowKind::TurnFold { fold } => Some(RowData::Fold {
             activity: if fold.running {
-                running_activity(transcript, now_ms())
+                running_activity(transcript, now_ms(), fold.start_at)
             } else {
                 String::new()
             },
             fold: fold.clone(),
         }),
         RowKind::RunningStatus { start_at } => Some(RowData::RunningStatus {
-            start_at: *start_at,
-            label: running_activity(transcript, now_ms()),
+            label: running_activity(transcript, now_ms(), *start_at),
+            warning: waiting_data(transcript).warning,
         }),
     }
 }
 
 /// 运行中状态行的真实活动文案：按重试/恢复、运行中工具、生成/思考、等待依次判断。
-fn running_activity(transcript: &Transcript, now: i64) -> String {
+/// 思考与等待空白期附带每 5 秒轮换的随机状态语。
+fn running_activity(transcript: &Transcript, now: i64, start_at: i64) -> String {
     let waiting = waiting_data(transcript);
     if waiting.warning
         || transcript.retry_in_flight
@@ -1168,6 +1156,7 @@ fn running_activity(transcript: &Transcript, now: i64) -> String {
     {
         return waiting.label;
     }
+    let quip = crate::status_quips::quip_at(start_at, now);
     if let Some(message) = transcript
         .messages
         .iter()
@@ -1180,9 +1169,9 @@ fn running_activity(transcript: &Transcript, now: i64) -> String {
             return "正在生成回复".into();
         }
         if !message.thinking.trim().is_empty() {
-            return "正在深度思考".into();
+            return format!("正在深度思考 · {quip}");
         }
-        return "正在思考".into();
+        return format!("正在思考 · {quip}");
     }
     // 只看本轮（最后一条 user 之后）的运行中工具：上一轮遗留的后台任务不能抢本轮文案。
     let turn_start = transcript
@@ -1204,7 +1193,7 @@ fn running_activity(transcript: &Transcript, now: i64) -> String {
         return format!("{verb} {name} · {detail}");
     }
     if transcript.busy || transcript.awaiting_response {
-        "等待模型响应".into()
+        format!("思考中 · {quip}")
     } else {
         "处理中".into()
     }
@@ -1227,6 +1216,33 @@ fn message_running(message: &TranscriptMessage) -> bool {
     message.streaming || message.tool_status.as_deref() == Some("running")
 }
 
+/// 判断当前行是否可撤回、是否为最新一条用户消息。
+/// 撤回要求会话空闲；闲时/撤回按钮只收敛到最新一条用户消息。
+fn recall_flags(
+    workbench: &Workbench,
+    store: &TranscriptStore,
+    session: &str,
+    row: &TranscriptRow,
+) -> (bool, bool) {
+    let busy = workbench.is_session_busy(session);
+    let latest_user_id = store.rows().iter().rev().find_map(|candidate| match &candidate.kind {
+        RowKind::Message { index } => workbench
+            .transcripts
+            .get(session)
+            .and_then(|transcript| transcript.messages.get(*index))
+            .filter(|message| message.role == "user")
+            .map(|message| message.id.as_str()),
+        _ => None,
+    });
+    let is_latest_user = matches!(&row.kind, RowKind::Message { index }
+        if workbench
+            .transcripts
+            .get(session)
+            .and_then(|transcript| transcript.messages.get(*index))
+            .is_some_and(|message| message.role == "user" && Some(message.id.as_str()) == latest_user_id));
+    (!busy, is_latest_user)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_row(
     row: &TranscriptRow,
@@ -1238,8 +1254,9 @@ fn render_row(
     font_size: f32,
     cache: &ImageCache,
     pulse: &Option<(String, Instant)>,
-    waiting_started: Option<Instant>,
     display: ProcessDisplay,
+    can_recall: bool,
+    is_latest_user: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> my_gpui_kit::AnyElement {
@@ -1263,6 +1280,8 @@ fn render_row(
                 cache,
                 view,
                 workbench_entity,
+                can_recall,
+                is_latest_user,
                 cx,
             )
         }
@@ -1359,11 +1378,10 @@ fn render_row(
             turn_summary_row(&summary, &activity, cx)
         }
         RowData::Plan(card) => plan_card_row(&card, session, workbench_entity, window, cx),
-        RowData::Waiting(data) => waiting_row(data, waiting_started, cx),
         RowData::Fold { fold, activity } => {
             fold_header_row(&fold, &activity, session, view, store, display, cx)
         }
-        RowData::RunningStatus { start_at: _, label } => running_status_row(&label, cx),
+        RowData::RunningStatus { label, warning } => running_status_row(&label, warning, cx),
     }
     .into_any_element()
 }
@@ -1430,6 +1448,8 @@ fn message_row(
     cache: &ImageCache,
     view: &Entity<TranscriptView>,
     workbench_entity: &Entity<Workbench>,
+    can_recall: bool,
+    is_latest_user: bool,
     cx: &mut App,
 ) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::palette(cx);
@@ -1437,20 +1457,38 @@ fn message_row(
     match message.role.as_str() {
         "user" => {
             let display = strip_mode_directives(&message.text);
-            // 位置在问题框右下角，避开右侧任务 HUD/悬浮工具条区域。
+            // 闲时/撤回按钮只收敛到最新一条问题，避免撤回中间问题时误切走后续回合。
+            let recall_button = my_gpui_kit::MyIconButton::new(
+                SharedString::from(format!("recall-{}", message.id)),
+                "RefreshLeft",
+            )
+            .size(px(crate::ui_metrics::icon::BUTTON))
+            .color(p.text_tertiary)
+            .disabled(!can_recall)
+            .accessibility_label("撤回")
+            .tooltip("撤回该问题并回填输入栏")
+            .on_click({
+                let workbench = workbench_entity.clone();
+                let text = message.text.clone();
+                move |_, cx| {
+                    workbench.update(cx, |wb, cx| wb.recall_question(&text, cx));
+                }
+            });
             let idle_button = my_gpui_kit::MyIconButton::new(
                 SharedString::from(format!("idle-save-{}", message.id)),
                 "AlarmClock",
             )
             .size(px(crate::ui_metrics::icon::BUTTON))
             .color(p.text_tertiary)
-            .accessibility_label("保存为闲时")
-            .tooltip("保存为闲时")
+            .accessibility_label("撤回并添加闲时")
+            .tooltip("撤回并添加闲时")
             .on_click({
                 let workbench = workbench_entity.clone();
                 let text = message.text.clone();
                 move |_, cx| {
-                    workbench.update(cx, |wb, cx| wb.request_save_idle(text.clone(), cx));
+                    workbench.update(cx, |wb, cx| {
+                        wb.request_save_idle_with_recall(text.clone(), true, cx);
+                    });
                 }
             });
             let mut main = div()
@@ -1513,13 +1551,17 @@ fn message_row(
                                 )
                                 .child(main),
                         )
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .justify_end()
-                                .child(idle_button),
-                        ),
+                        .when(is_latest_user, |this| {
+                            this.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_0p5()
+                                    .child(recall_button)
+                                    .child(idle_button),
+                            )
+                        }),
                 )
                 .into_any_element()
         }
@@ -1767,25 +1809,30 @@ fn assistant_row(
         });
         column = column.child(header);
         if expanded {
+            // 外层挂 id/test_support：overflow_y_scrollbar 会重挂 content id。
             column = column.child(
                 div()
                     .id(SharedString::from(format!("thinking-body-{}", message.id)))
                     .test_support()
                     .w_full()
-                    .pl_3()
-                    .py_2()
-                    .border_l_2()
-                    .border_color(p.border_subtle)
-                    .font_family("Consolas")
-                    .text_size(px(font_size))
-                    .line_height(px(crate::font_size::session_line_height(
-                        font_size,
-                    )))
-                    .text_color(p.text_tertiary)
-                    .whitespace_normal()
-                    .max_h(px(280.0))
-                    .overflow_y_scrollbar()
-                    .child(message.thinking.clone()),
+                    .child(
+                        div()
+                            .w_full()
+                            .pl_3()
+                            .py_2()
+                            .border_l_2()
+                            .border_color(p.border_subtle)
+                            .font_family("Consolas")
+                            .text_size(px(font_size))
+                            .line_height(px(crate::font_size::session_line_height(
+                                font_size,
+                            )))
+                            .text_color(p.text_tertiary)
+                            .whitespace_normal()
+                            .max_h(px(280.0))
+                            .overflow_y_scrollbar()
+                            .child(message.thinking.clone()),
+                    ),
             );
         }
     }
@@ -2579,25 +2626,31 @@ fn step_thinking_row(
         });
         column = column.child(header);
         if expanded {
+            // 外层挂 id/test_support：overflow_y_scrollbar 会把元素重新挂到自己的 content id 下，
+            // 直接写在滚动元素上会让测试查询找不到该 id。
             column = column.child(
                 div()
                     .id(SharedString::from(format!("thinking-body-{}", message.id)))
                     .test_support()
                     .w_full()
-                    .pl_3()
-                    .py_2()
-                    .border_l_2()
-                    .border_color(p.border_subtle)
-                    .font_family("Consolas")
-                    .text_size(px(font_size))
-                    .line_height(px(crate::font_size::session_line_height(
-                        font_size,
-                    )))
-                    .text_color(p.text_tertiary)
-                    .whitespace_normal()
-                    .max_h(px(280.0))
-                    .overflow_y_scrollbar()
-                    .child(message.thinking.clone()),
+                    .child(
+                        div()
+                            .w_full()
+                            .pl_3()
+                            .py_2()
+                            .border_l_2()
+                            .border_color(p.border_subtle)
+                            .font_family("Consolas")
+                            .text_size(px(font_size))
+                            .line_height(px(crate::font_size::session_line_height(
+                                font_size,
+                            )))
+                            .text_color(p.text_tertiary)
+                            .whitespace_normal()
+                            .max_h(px(280.0))
+                            .overflow_y_scrollbar()
+                            .child(message.thinking.clone()),
+                    ),
             );
         }
     } else if message.streaming {
@@ -2979,21 +3032,26 @@ fn tool_card(
                 }
                 body = body.child(label_row);
                 if out_expanded {
+                    // 外层挂 id/test_support：overflow_y_scrollbar 会重挂 content id。
                     body = body.child(
                         div()
                             .id(SharedString::from(format!("tool-output-{}", message.id)))
                             .test_support()
                             .w_full()
-                            .p_2()
-                            .rounded(px(6.0))
-                            .bg(p.bg_base)
-                            .font_family("Consolas")
-                            .text_xs()
-                            .text_color(p.text_primary)
-                            .whitespace_normal()
-                            .max_h(px(if material || is_long { 320.0 } else { 480.0 }))
-                            .overflow_y_scrollbar()
-                            .child(message.tool_result.clone()),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .p_2()
+                                    .rounded(px(6.0))
+                                    .bg(p.bg_base)
+                                    .font_family("Consolas")
+                                    .text_xs()
+                                    .text_color(p.text_primary)
+                                    .whitespace_normal()
+                                    .max_h(px(if material || is_long { 320.0 } else { 480.0 }))
+                                    .overflow_y_scrollbar()
+                                    .child(message.tool_result.clone()),
+                            ),
                     );
                     let copy_output = message.tool_result.clone();
                     body = body.child(
@@ -4180,36 +4238,6 @@ fn plan_annotated_segments(
     children
 }
 
-fn waiting_row(
-    data: WaitingData,
-    _started: Option<Instant>,
-    cx: &mut App,
-) -> my_gpui_kit::AnyElement {
-    let p = my_gpui_kit::palette(cx);
-    let color = if data.warning {
-        p.warning_text
-    } else {
-        p.accent
-    };
-    let icon = if data.warning {
-        my_gpui_kit::MyIcon::new("Warning")
-            .size(px(14.0))
-            .color(color)
-            .into_any_element()
-    } else {
-        status_spinner(color, cx)
-    };
-    turn_status_line(
-        p,
-        SharedString::from("transcript-waiting"),
-        icon,
-        data.label,
-        color,
-        None,
-        None,
-    )
-}
-
 /// 一轮执行状态的固定高度单行：运行中显示实时活动，完成后原地变为摘要；点击展开/收起过程。
 fn fold_header_row(
     fold: &TurnFold,
@@ -4291,15 +4319,20 @@ fn fold_header_row(
     turn_status_line(p, id, icon, text, tone, fold.tokens, click)
 }
 
-/// 独立运行状态行（尚无回复轮次时）：固定高度单行，只显示真实活动。
-fn running_status_row(label: &str, cx: &mut App) -> my_gpui_kit::AnyElement {
+/// 独立运行状态行（尚无回复轮次时）：固定高度单行，与轮末状态行同高，显示活动 + 随机状态语。
+fn running_status_row(label: &str, warning: bool, cx: &mut App) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::palette(cx);
+    let (icon, tone) = if warning {
+        (status_error(p.warning_text), p.warning_text)
+    } else {
+        (status_spinner(p.accent, cx), p.text_secondary)
+    };
     turn_status_line(
         p,
         SharedString::from("transcript-running-status"),
-        status_spinner(p.accent, cx),
+        icon,
         label.to_owned(),
-        p.text_secondary,
+        tone,
         None,
         None,
     )
@@ -5385,7 +5418,7 @@ mod tests {
                 window.try_find("tool-group-tools:t1").is_none(),
                 "完成后过程默认折叠"
             );
-            assert!(window.try_find("transcript-waiting").is_none());
+            assert!(window.try_find("transcript-running-status").is_none());
             window.click("turn-fold-u1", cx);
         })
         .unwrap();
@@ -6656,7 +6689,7 @@ mod tests {
             tool_args: Some(serde_json::json!({"command": "cargo test"})),
             ..Default::default()
         });
-        let label = running_activity(&transcript, 0);
+        let label = running_activity(&transcript, 0, 0);
         assert!(!label.contains("思考") && !label.contains("生成"), "{label}");
         assert!(label.contains("bash") || label.contains("运行"), "{label}");
     }

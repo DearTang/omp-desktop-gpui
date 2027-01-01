@@ -31,7 +31,7 @@ omp 19.9.0 功能面规模：
 | 输出模式 | 5 | `--mode text/json/rpc/acp/rpc-ui`（桌面用 `rpc-ui`） |
 | 扩展点 | extensions / plugins / skills / MCP / LSP / subagents / settings | `src/`、`~/.omp/agent` |
 
-GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块、设置中心 6 域 35 页 151 字段、应用控制 72 项能力（`docs/app-control/capabilities.json`）、主窗动作 48 个（`app_ui_actions.rs`）。
+GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块、设置中心 6 域 35 页 155 字段、应用控制 75 项能力（`docs/app-control/capabilities.json`）、主窗动作 48 个（`app_ui_actions.rs`）。
 
 ## 3. 会话与消息
 
@@ -49,7 +49,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 压缩 / 交接 | RPC `compact`/`handoff` | 已集成 | `session_panels.rs:847,875`、`context_guard.rs` |
 | 清空上下文 | RPC `clear_context`（≥19.4.1 门控） | 已集成 | `session_panels.rs:631`、`workbench.rs:5128` |
 | 历史分页 | RPC `get_messages_page` | 已集成 | `session_actor.rs`、`session_transcript.rs` |
-| 会话树 / 导航 | RPC `get_tree`/`navigate_tree` | 部分集成 | 历史问题面板打开时发 `get_tree`（`workbench.rs::request_question_tree`），优先用 `parse_tree` 解析、失败回退本地文件；「分支」走 RPC `fork{entryId}`；`navigate_tree` 未接 |
+| 会话树 / 导航 | RPC `get_tree`/`navigate_tree`/`get_branch_messages` | 已集成 | 历史问题面板打开时发 `get_tree`（`workbench.rs::request_question_tree`）；「从此问题开新分支」与用户消息「撤回」均走 `navigate_tree`（`workbench.rs::navigate_tree_from_entry`，老 omp 回退 `fork`）；`get_branch_messages` 提供 user 消息 → entryId 映射；最新一条用户消息「撤回并添加闲时」先撤回成功再写入闲时任务 |
 | 重命名 | RPC `set_session_name` | 已集成 | `session_actor.rs:2391`、`session_namer.rs` |
 | 导出 HTML | RPC `export_html` | 已集成 | 应用控制 `sessions.active.export_html`（`app_ui_actions.rs:392`，需 `outputPath`）；命令面板「导出会话 HTML」→ `workbench.rs::export_active_session_html`（省略 `outputPath` 由 omp 取默认文件名，成功路径复制到剪贴板）；顶栏「导出会话」仍只复制会话 jsonl（`workbench.rs:4841`） |
 | 分享（加密链接） | slash `/share`、CLI `omp share` | 部分集成 | `/share` 已由 omp ACP 内置命令实现，可经斜杠透传由引擎回传链接；顶栏「分享」仅复制会话 jsonl（`workbench.rs:4872`），无专用加密链接按钮与 gist 选项 |
@@ -67,6 +67,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 模型循环 cycle | RPC `cycle_model`/`cycle_thinking_level` | 未集成 | 直接 `set_*`，未用 cycle |
 | 模型预设 | slash `/modelpreset`、CLI `--preset`、`get_state` 19.9.0 新字段 | 已集成 | `session_transcript.rs` 解析 `modelPresets`；模型选择器展示预设并切换/「管理预设…」弹窗（保存/删除，`model_preset_dialog.rs`）；`--preset` 启动参数未用 |
 | 供应商 / 模型配置 | 桌面读写 `models.yml` | 已集成 | `settings/models_view.rs`、`omp_config.rs`、`model_discovery.rs` |
+| 本地模型一键接入 | 桌面自有 | 已集成 | `omp-core/src/local_models.rs`（探测 Ollama `127.0.0.1:11434/api/tags` 与 LM Studio `127.0.0.1:1234/v1/models`，生成 `ollama` / `lmstudio` 供应商写入 `models.yml`，已有同 id 时合并模型、保留既有字段）+ `settings/models_view.rs` 供应商页「接入 Ollama / 接入 LM Studio」按钮 |
 | 模型健康检查 | 桌面自有 | 已集成 | `model_health.rs` |
 | 用量限制 | `get_state.usageLimit` | 已集成 | `transcript_status_bar.rs`、`quota_store.rs` |
 | 费用上限 | CLI `--max-cost` | 已集成 | `agent.rs:878` |
@@ -132,13 +133,21 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 会话同步 pack/unpack | CLI `omp session pack\|unpack` | 部分集成 | `session_sync.rs`；主窗动作 `sessions.sync.configure/remote_list/push_project/pull` 已接通（`app_ui_actions.rs`；`configure` 仅持久化配置、无后台定时推送） |
 | 运行中会话面板 | 桌面自有 | 已集成 | `live_sessions.rs` |
 | `/live` / `omp stream` / `omp collab` / `omp join` / `omp clip` | CLI/slash | 未集成 | 无引用 |
-| 应用控制接口 | 桌面自有 | 已集成 | `control.rs`、`control_http.rs`、`control_store.rs`、`app_control.rs`、`app_control_dialog.rs`；能力 72 项（`docs/app-control/capabilities.json`）；主窗动作 48 个全部接通（`sessions.active.branch/fork` 走 RPC `branch`/`fork` 并刷新状态；`sessions.sync.*` 调 `session_sync`，`configure` 仅持久化自动同步配置、无后台定时推送） |
+| 应用控制接口 | 桌面自有 | 已集成 | `control.rs`、`control_http.rs`、`control_store.rs`、`app_control.rs`、`app_control_dialog.rs`；能力 75 项（`docs/app-control/capabilities.json`）；主窗动作 48 个全部接通（`sessions.active.branch/fork` 走 RPC `branch`/`fork` 并刷新状态；`sessions.sync.*` 调 `session_sync`，`configure` 仅持久化自动同步配置、无后台定时推送） |
+| 应用控制 MCP 入口 | 桌面自有 | 已集成 | `omp-core/src/control_mcp.rs` + `desktop-gpui/src/main.rs`（`control mcp [--no-start]`）：75 项能力映射为 `omp_*` 工具，JSON-RPC 2.0 stdio（initialize / ping / tools/list / tools/call），转发到同一控制传输层，权限/确认/审计/作业不变 |
+| 按轮检查点 / 回退 | 桌面自有 | 已集成 | `omp-core/src/checkpoint_store.rs`（每轮发送提示前快照工作区脏文件 + HEAD 基线，回退/统一差异）、`desktop-gpui/src/session_changes_pill.rs`（弹层列检查点：查看本轮 diff / 回退到此处，二次确认）；仅 Git 工作区，bash 间接写入不在账本内的文件不覆盖 |
+| 通知中心 | 桌面自有 | 已集成 | `desktop-gpui/src/notification_center.rs`（完成 / 失败 / 等待确认 / 定时任务分级，Windows WinRT Toast + 既有提示音与窗口闪烁；`done_notice_enabled` 开关，AUMID 未注册时 Toast 可能不显示，失败只记日志） |
+| 全局快捷键录制 | 桌面自有 | 已集成 | `desktop-gpui/src/shortcut_keys.rs`、`settings/{state,view,general_view}.rs`（点击设置项录制、Esc 取消、非法格式拒绝、全局按设置匹配；默认 Ctrl+N / Ctrl+K / Ctrl+= / Ctrl+- / Ctrl+0） |
+| 开机自启动 | 桌面自有 | 已集成 | `omp-core/src/autostart.rs`（`HKCU\...\Run`，标准 `"<exe>" --autostart`，启动自愈，构建目录拒绝写入） |
+| 文件预览外部编辑 | 桌面自有 | 已集成 | `file_tree_panel.rs` 预览头部「用默认程序打开」「用 VS Code 打开」（`code -g <path>`） |
+| 审批档位显性化 | 桌面自有 | 已集成 | `transcript_status_bar.rs` 状态条 `transcript-safety-chip`（逐项确认 / 编辑自动 / 完全访问，完全访问用风险色） |
+| 更新包验签 | 桌面自有 | 已集成 | `omp-core/src/app_update.rs` + `omp-core/update_pubkey.txt`（`SHA256SUMS.sig` ed25519，先验签再比哈希，fail-closed）；发布脚本 `scripts/publish-gitee-release.mjs` 生成 `.sig` |
 
 ## 9. 统计、运维与设置
 
 | 功能 | omp 入口 | 状态 | 证据 / 落点 |
 | --- | --- | --- | --- |
-| 设置中心 | 桌面 | 已集成 | `desktop-gpui/src/settings/*`（6 域 35 页 151 字段） |
+| 设置中心 | 桌面 | 已集成 | `desktop-gpui/src/settings/*`（6 域 35 页 155 字段） |
 | omp 配置 config.yml | 桌面 | 已集成 | `omp_config.rs`、`settings/*` |
 | 用量 / 统计 | 桌面 | 已集成 | `quota_store.rs`、`session_stats.rs`、`settings/usage_view.rs`、`usage.rs` |
 | omp 安装 / 更新 | CLI `omp update`/`--version` | 已集成 | `omp_env.rs:642,666`、`app_update.rs` |

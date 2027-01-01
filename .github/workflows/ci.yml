@@ -10,12 +10,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   verify:
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       # runner 的默认 TEMP 位于 C:\Users\runneradmin，git 会返回 8.3 短名 RUNNER~1，导致路径断言失败。
       - name: Use runner temp dir
@@ -86,10 +91,17 @@ jobs:
       - name: Feature inventory gate
         run: node scripts/gen-gpui-feature-inventory.mjs --check
 
+      - name: Doc consistency gate
+        run: node scripts/check-doc-consistency.mjs
+
+      - name: Rust warning budget gate
+        run: node scripts/check-rust-warnings.mjs
+
   package-test:
     if: github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - name: Use runner temp dir
         shell: pwsh
@@ -130,6 +142,9 @@ jobs:
 
       - name: Build test package
         run: npm run gpui:build:test
+
+      - name: Performance budget gate
+        run: node scripts/gpui-perf-baseline.mjs --check
 
       - uses: actions/upload-artifact@v4
         with:

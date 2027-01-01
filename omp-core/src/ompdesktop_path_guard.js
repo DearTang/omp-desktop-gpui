@@ -43,11 +43,13 @@ const GRANT_PHRASE = '允许修改'
 /**
  * 弹窗确权的等待上限（毫秒）。
  *
- * 用户可能离开座位，60 秒太容易误拒；但也不能无限等——agent loop 挂在
- * 这一个 tool_call 上，等太久整个回合都停着。超时在 omp 侧解析为默认值
- * false（拒绝），并回落「模型转述 + 打字放行」通道，功能不中断。
+ * 用户可能离开座位或去管别的事，短超时会让弹窗在用户还没看时作废、模型
+ * 反复重试（宿主侧就叫「权限确认死循环」）；这里放到 10 分钟，只作为兜底。
+ * 等弹窗期间 omp 的扩展 handler 计时会暂停（createHandlerUIContext 的
+ * runDialog），所以超过 30 秒也不会被 handler 超时打断。select 弹窗超时/取消由
+ * `timeoutReason` 告知模型停手并等用户指示，不自动重试。
  */
-const GUARD_CONFIRM_TIMEOUT_MS = 120_000
+const GUARD_CONFIRM_TIMEOUT_MS = 600_000
 
 /* ------------------------------------------------------------------ *
  * 文案（单语）
@@ -104,6 +106,14 @@ const GUARD_TEXTS = {
         '」，然后你重试同一个操作即可通过一次。',
     ].join('\n'),
     unparsedTarget: (toolName) => `${toolName} 调用的目标路径（未能识别）`,
+    // 弹窗超时或被取消（用户没作答）：不能当成「用户拒绝」让模型自动重试，否则会再弹一次
+    timeoutReason: (relPath) =>
+      [
+        `等待用户确认超时或已取消：「${relPath}」的修改没有执行。`,
+        '',
+        '不要自动重试这一步。请向用户说明需要修改该路径，等用户明确指示；',
+        `用户可以在确认弹窗里选择放行范围，或回复「允许修改 ${relPath}」后你再重试一次。`,
+      ].join('\n'),
   },
   en: {
     options: {
@@ -144,6 +154,13 @@ const GUARD_TEXTS = {
         '」 and retry the same operation exactly once.',
     ].join('\n'),
     unparsedTarget: (toolName) => `the target path of the ${toolName} call (unrecognized)`,
+    timeoutReason: (relPath) =>
+      [
+        `Timed out or cancelled while waiting for the user to confirm: the change to "${relPath}" was not applied.`,
+        '',
+        'Do not retry this step automatically. Tell the user the path needs confirmation and wait for their instruction;',
+        `they can pick a scope in the confirmation dialog, or reply 「允许修改 ${relPath}」 and you may retry once.`,
+      ].join('\n'),
   },
 }
 
@@ -582,8 +599,8 @@ export default function pathGuardExtension(pi) {
    * 1. **打字放行**：用户在拦截之后说过「允许修改 <path>」→ 放行一次；
    * 2. **本会话已放行**：同一路径（或已开「所有项目外文件」）直接通过，不再问；
    * 3. **select 弹窗**：四个范围选项（本次 / 本会话此文件 / 本会话所有项目外 /
-   *    拒绝），超时或取消按拒绝处理；
-   * 4. **confirm 弹窗**（老宿主）：答「是」等价于「仅本次」；
+   *    拒绝），超时/取消按未答拦截（`timeoutReason` 叫模型停手别自动重试）；
+   * 4. **confirm 弹窗**（老宿主）：答「是」等价于「仅本次」；否/超时/取消都是不确认；
    * 5. **回落**：没有 UI（`--mode rpc` 老 omp、headless）时 block + 让模型
    *    转述、引导用户打字放行。
    */
@@ -604,6 +621,8 @@ export default function pathGuardExtension(pi) {
     // 直接回落，不空等超时。
     const ui = ctx && ctx.ui
     const canPrompt = ui && ctx.hasUI !== false
+    /** 弹窗没拿到用户的选择（超时/取消/空应答/弹窗失败）：给模型「停手别重试」的文案 */
+    let unanswered = false
     if (canPrompt && typeof ui.select === 'function') {
       try {
         const choice = await ui.select(
@@ -629,9 +648,13 @@ export default function pathGuardExtension(pi) {
           allowOutside = true
           if (outside) return undefined
         }
-        // 选「拒绝」/ 超时 / 取消：继续走 block
+        // 显式「拒绝」与「项目内路径选了所有项目外范围」用原拦截文案；
+        // 超时/取消/空应答/未知值算未答，走 timeoutReason。
+        unanswered =
+          choice !== text.options.deny && choice !== text.options.outside
       } catch {
-        // 弹窗本身失败（帧丢、宿主未应答）：按拒绝处理并回落，绝不因 UI 故障放行
+        // 弹窗本身失败（帧丢、宿主未应答）：按未答处理并回落，绝不因 UI 故障放行
+        unanswered = true
       }
     } else if (canPrompt && typeof ui.confirm === 'function') {
       try {
@@ -640,14 +663,15 @@ export default function pathGuardExtension(pi) {
           text.dialogMessage(blockedPath, allow, outside),
           { timeout: GUARD_CONFIRM_TIMEOUT_MS },
         )
-        // 老宿主只有是/否：是 = 仅本次
+        // 老宿主只有是/否：是 = 仅本次；否/超时/取消同为 false（协议不区分），按原拦截文案
         if (ok) return undefined
       } catch {
-        // 同上：按拒绝处理
+        // 弹窗本身失败（帧丢、宿主未应答）：按未答处理并回落，绝不因 UI 故障放行
+        unanswered = true
       }
     }
     pending = { path: blockedPath, branchLen: branch.length }
-    return { block: true, reason }
+    return { block: true, reason: unanswered ? text.timeoutReason(blockedPath) : reason }
   }
 
   pi.on('tool_call', async (event, ctx) => {

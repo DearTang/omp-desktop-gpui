@@ -1814,7 +1814,7 @@
         "desktop-gpui/src/settings/usage_view.rs",
         "omp-core/src/usage.rs"
       ],
-      "note": "分模型（前 5 + 其他）/分供应商环形图 canvas 自绘；缺悬浮提示；未影子验收"
+      "note": "分模型（前 5 + 其他，6 行不折）/分供应商环形图 canvas 自绘（220px，内径 62%/外径 86%）；中心区间总量、图例（>6 行内滚）、扇区悬浮提示、空态；未影子验收"
     },
     "src/views/settings/components/UsageHeatmap.vue": {
       "status": "partial",
@@ -1822,7 +1822,7 @@
         "desktop-gpui/src/settings/usage_view.rs",
         "omp-core/src/usage.rs"
       ],
-      "note": "整年日历热力 MyContributionGrid（周一对齐）+ 年份下拉；缺逐格 tooltip 与月份标签；未影子验收"
+      "note": "整年热力图自绘（月份轴/周几/少→多图例/4 项统计/逐格悬浮/按卡片宽反推格子 6~12px，触底 4px 横向滚动）+ 年份下拉；未影子验收"
     },
     "src/views/settings/components/UsagePanel.vue": {
       "status": "partial",
@@ -1830,7 +1830,7 @@
         "desktop-gpui/src/settings/usage_view.rs",
         "omp-core/src/usage.rs"
       ],
-      "note": "异步加载、1/7/30/90/全部/自定义区间、概览 7 指标、Token 构成、每日趋势折线、分项目表；缺悬浮提示、窗口聚焦补拉、供应商别名；未影子验收"
+      "note": "全历史概览（左主卡累计 Token + 3×2 次级指标）、近 1/7/30/90 天/全部/自定义区间（日期框只读回填 + 应用）、Token 构成、平滑趋势（y/x 轴、图例、日总量线、逐点悬浮、单日点）、双环形、项目表（占比条/已归档/含已删除会话）、错误态/空态、窗口激活重拉、供应商别名与品牌名、窄窗口响应式；未影子验收"
     },
     "src/views/settings/components/ZaiLoginDialog.vue": {
       "status": "partial",
@@ -1858,7 +1858,7 @@
         "desktop-gpui/src/settings/appearance_view.rs",
         "desktop-gpui/src/settings/extensions_view.rs"
       ],
-      "note": "设置中心 6 域 35 页 148 字段；GPUI 已实现全部 35 页（通用、外观、模型与对话、扩展、工作区、数据与系统）；未影子验收"
+      "note": "设置中心 6 域 35 页 155 字段；GPUI 已实现全部 35 页（通用、外观、模型与对话、扩展、工作区、数据与系统）；未影子验收"
     },
     "src/views/workbench/components/AbnormalSessionsDialog.vue": {
       "status": "partial",

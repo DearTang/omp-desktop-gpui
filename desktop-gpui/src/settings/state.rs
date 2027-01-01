@@ -78,6 +78,8 @@ pub enum SettingsEvent {
     SetNumber(String, f64),
     SetText(String, String),
     GcPreview,
+    /// 模型配置（models.yml）已变更：让工作台重读并刷新模型选择器。
+    ModelsChanged,
     /// 设置页左上角「返回首页」：由宿主关闭设置页。
     Back,
 }
@@ -98,10 +100,14 @@ pub struct SettingsState {
     pub proxy: ProxySettings,
     saved_proxy: ProxySettings,
     pub only_desktop_sessions: bool,
+    /// 子智能体并发上限（omp config.yml 的 task.maxConcurrency；未设置时显示默认 5）。
+    pub subagent_max_concurrency: i64,
     pub language: Language,
     pub domain: String,
     pub page: String,
     pub selected_field: Option<String>,
+    /// 正在录制快捷键的动作键（search / newSession / ...）；None 表示未录制。
+    pub shortcut_recording: Option<String>,
     pub query: String,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -120,6 +126,23 @@ pub struct SettingsState {
     inputs: BTreeMap<String, Entity<my_gpui_kit::component::input::InputState>>,
     textareas: BTreeMap<String, Entity<my_gpui_kit::component::input::TextareaState>>,
     subscriptions: Vec<Subscription>,
+}
+
+/// 把开机自启动偏好落到系统启动项；测试构建只验证偏好保存，不碰注册表。
+fn apply_autostart(enable: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    omp_core::autostart::set_enabled(crate::APP_TITLE, enable)
+}
+
+/// 子智能体并发上限的唯一数据源是 omp config.yml 的 task.maxConcurrency；未设置按默认 5 展示。
+fn read_subagent_max_concurrency(dirs: &AppDirs) -> i64 {
+    omp_core::omp_config::read_config(dirs, None)
+        .ok()
+        .and_then(|snapshot| snapshot.task_max_concurrency)
+        .map(|value| value as i64)
+        .unwrap_or(5)
 }
 
 /// 主题字符串（dark/light/system）按当前实际明暗解析：system 看 KitConfig 当前模式。
@@ -200,6 +223,7 @@ impl SettingsState {
         // 遥测开关的唯一真值是 telemetry-consent.json，设置项只是镜像。
         values.telemetry_enabled = omp_core::telemetry::consent_status(&dirs).enabled;
         let only_desktop_sessions = projects.unwrap_or_default().only_desktop_sessions;
+        let subagent_max_concurrency = read_subagent_max_concurrency(&dirs);
         let saved_values = values.clone();
         let autoswitch = store::load_autoswitch(&dirs);
         if error.is_none() {
@@ -224,10 +248,12 @@ impl SettingsState {
             proxy,
             saved_proxy,
             only_desktop_sessions,
+            subagent_max_concurrency,
             language: Language::Zh,
             domain: "appearance".into(),
             page: "appearance.theme".into(),
             selected_field: None,
+            shortcut_recording: None,
             query: String::new(),
             error,
             notice: None,
@@ -610,12 +636,15 @@ impl SettingsState {
         let previous = self.values.clone();
         let previous_autoswitch = self.autoswitch.clone();
         match &event {
+            SettingsEvent::ModelsChanged => {}
             SettingsEvent::Back => {
+                self.shortcut_recording = None;
                 cx.emit(event);
                 cx.notify();
                 return;
             }
             SettingsEvent::Domain(id) => {
+                self.shortcut_recording = None;
                 self.domain = id.clone();
                 if let Some(page) = super::model::Catalog::get().domain_pages(id).first() {
                     self.page = page.id.clone();
@@ -623,8 +652,12 @@ impl SettingsState {
                 self.selected_field = None;
             }
             SettingsEvent::Page(id) => {
+                self.shortcut_recording = None;
                 self.page = id.clone();
                 self.selected_field = None;
+                if id == "general.runtime" {
+                    self.subagent_max_concurrency = read_subagent_max_concurrency(&self.dirs);
+                }
             }
             SettingsEvent::SelectField(value) => {
                 self.query = value.clone();
@@ -977,7 +1010,13 @@ impl SettingsState {
                     self.apply_field_bool(id, *value);
                 }
             }
-            SettingsEvent::SetNumber(id, value) => self.apply_field_number(id, *value),
+            SettingsEvent::SetNumber(id, value) => {
+                if id == "general.runtime.subagentMaxConcurrency" {
+                    self.apply_subagent_max_concurrency(*value);
+                } else {
+                    self.apply_field_number(id, *value);
+                }
+            }
             SettingsEvent::SetText(id, value) => self.apply_field_text(id, value),
             SettingsEvent::GcPreview => {
                 // 白名单内开关：会话范围用 --stale，日志/缓存范围用 --blobs，其余走默认预览。
@@ -1027,31 +1066,9 @@ impl SettingsState {
                 self.notice = Some("自动切换设置已保存".into());
             }
         } else if self.values != previous {
-            if let Err(error) = store::save(&self.dirs, &self.values) {
-                self.values = self.saved_values.clone();
-                self.reliability_draft = self.values.reliability.clone();
-                self.refresh_reliability_inputs = true;
-                self.error = Some(error);
-            } else {
-                self.saved_values = self.values.clone();
-                if previous.cross_session != self.values.cross_session
-                    || previous.cross_session_mode != self.values.cross_session_mode
-                    || previous.output_language != self.values.output_language
-                {
-                    if let Err(error) = crate::app_ui_actions::sync_cross_session_config(
-                        &self.dirs,
-                        &self.values,
-                        None,
-                    ) {
-                        log::warn!("同步跨项目协作配置失败：{error}");
-                    }
-                }
-                super::view::apply_kit(&self.values, cx);
-                self.notice = Some("设置已保存".into());
-                if previous.log_retention != self.values.log_retention {
-                    crate::logging::cleanup_now(&self.dirs);
-                }
-            }
+            // 与批量保存同一套顺序与回滚：先落盘成功再动开机自启注册表，
+            // 避免保存失败时内存回滚了而注册表已改。
+            let _ = self.commit_patched_values(previous.clone(), cx);
         }
         if self.values != previous {
             self.reliability_draft = self.values.reliability.clone();
@@ -1121,6 +1138,27 @@ impl SettingsState {
         }
     }
 
+    /// 子智能体并发上限写入 omp config.yml（1–64），不落 settings.json。
+    fn apply_subagent_max_concurrency(&mut self, value: f64) {
+        let limit = value.round().clamp(1.0, 64.0) as i64;
+        match omp_core::omp_config::save_config_patch(
+            &self.dirs,
+            None,
+            &serde_json::json!({ "taskMaxConcurrency": limit }),
+        ) {
+            Ok(snapshot) => {
+                self.subagent_max_concurrency = snapshot
+                    .task_max_concurrency
+                    .map(|value| value as i64)
+                    .unwrap_or(limit);
+                self.notice = Some("子智能体并发上限已保存到 omp config.yml".into());
+            }
+            Err(error) => {
+                self.error = Some(error);
+            }
+        }
+    }
+
     fn apply_field_number(&mut self, id: &str, value: f64) {
         match id {
             "general.runtime.idleExitMinutes" => self.values.idle_exit_minutes = value.round() as i64,
@@ -1165,7 +1203,11 @@ impl SettingsState {
             | "general.shortcuts.fontDecrease"
             | "general.shortcuts.fontReset" => {
                 let key = id.trim_start_matches("general.shortcuts.").to_string();
-                self.values.shortcuts.insert(key, value.to_string());
+                if crate::shortcut_keys::parse_shortcut(value).is_none() {
+                    self.error = Some(format!("快捷键格式无效：{value}（示例：Ctrl+K）"));
+                    return;
+                }
+                self.values.shortcuts.insert(key, value.trim().to_string());
             }
             _ => {}
         }
@@ -1437,6 +1479,19 @@ impl SettingsState {
             cx.notify();
             return Err(error);
         }
+        if previous.autostart != self.values.autostart {
+            if let Err(error) = apply_autostart(self.values.autostart) {
+                self.values.autostart = previous.autostart;
+                if let Err(restore) = store::save(&self.dirs, &self.values) {
+                    log::warn!("回滚自启动设置失败：{restore}");
+                }
+                self.reliability_draft = self.values.reliability.clone();
+                self.refresh_reliability_inputs = true;
+                self.error = Some(error.clone());
+                cx.notify();
+                return Err(error);
+            }
+        }
         self.saved_values = self.values.clone();
         self.reliability_draft = self.values.reliability.clone();
         if previous.cross_session != self.values.cross_session
@@ -1458,6 +1513,28 @@ impl SettingsState {
         self.notice = Some("设置已保存".into());
         cx.notify();
         Ok(())
+    }
+
+    /// 开始录制某个动作的快捷键（值：search / newSession / ...）。
+    pub fn begin_shortcut_recording(&mut self, key: String, cx: &mut Context<Self>) {
+        self.error = None;
+        self.notice = None;
+        self.shortcut_recording = Some(key);
+        cx.notify();
+    }
+
+    /// 取消录制（Esc）。
+    pub fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        if self.shortcut_recording.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 录制完成：把新组合写回设置并走统一保存链路。
+    pub fn finish_shortcut_recording(&mut self, key: &str, chord: String, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        let id = format!("general.shortcuts.{key}");
+        self.on_event(SettingsEvent::SetText(id, chord), cx);
     }
 
     pub fn push_rpc_result(&mut self, tag: String, result: Result<serde_json::Value, String>, cx: &mut Context<Self>) {
@@ -2435,6 +2512,39 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn shortcut_recording_rejects_invalid_and_persists_valid_binding(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, dirs, status) = setup();
+        cx.update(|app| my_gpui_kit::init(app));
+        let entity = cx.update(|cx| cx.new(|_| SettingsState::new(dirs.clone(), status)));
+        entity.update(cx, |state, cx| {
+            // 非法文本拒绝且保留旧值
+            state.on_event(
+                SettingsEvent::SetText("general.shortcuts.search".into(), "Ctrl+".into()),
+                cx,
+            );
+            assert!(state.error.is_some(), "非法快捷键应报错");
+            assert!(!state.values.shortcuts.contains_key("search"));
+
+            // 录制流程：开始 → 完成写入并持久化
+            state.begin_shortcut_recording("search".into(), cx);
+            assert_eq!(state.shortcut_recording.as_deref(), Some("search"));
+            state.finish_shortcut_recording("search", "Ctrl+P".into(), cx);
+            assert!(state.shortcut_recording.is_none());
+            assert_eq!(
+                state.values.shortcuts.get("search").map(String::as_str),
+                Some("Ctrl+P")
+            );
+        });
+        let loaded = crate::settings::store::load(&dirs).unwrap();
+        assert_eq!(
+            loaded.shortcuts.get("search").map(String::as_str),
+            Some("Ctrl+P")
+        );
+    }
+
+    #[my_gpui_kit::test]
     fn proxy_test_result_is_polled_into_the_page(cx: &mut my_gpui_kit::TestAppContext) {
         let (_temp, dirs, status) = setup();
         let entity = cx.update(|cx| cx.new(|_| SettingsState::new(dirs, status)));
@@ -2493,7 +2603,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 92);
+        assert_eq!(count, 91);
     }
 
     #[test]
@@ -2533,7 +2643,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 63);
+        assert_eq!(count, 64);
     }
 
     #[my_gpui_kit::test]
@@ -2600,6 +2710,53 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn subagent_max_concurrency_writes_omp_config_and_clamps(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (_temp, dirs, status) = setup();
+        cx.update(|app| my_gpui_kit::init(app));
+        let entity = cx.update(|cx| cx.new(|_| SettingsState::new(dirs.clone(), status)));
+        cx.run_until_parked();
+        entity.update(cx, |state, cx| {
+            assert_eq!(state.subagent_max_concurrency, 5);
+            state.on_event(
+                SettingsEvent::SetNumber("general.runtime.subagentMaxConcurrency".into(), 8.0),
+                cx,
+            );
+            assert_eq!(state.subagent_max_concurrency, 8);
+            assert!(state.error.is_none());
+        });
+        let snapshot = omp_core::omp_config::read_config(&dirs, None).unwrap();
+        assert_eq!(snapshot.task_max_concurrency, Some(8));
+        entity.update(cx, |state, cx| {
+            state.on_event(
+                SettingsEvent::SetNumber("general.runtime.subagentMaxConcurrency".into(), 100.0),
+                cx,
+            );
+            assert_eq!(state.subagent_max_concurrency, 64);
+            state.on_event(
+                SettingsEvent::SetNumber("general.runtime.subagentMaxConcurrency".into(), 0.0),
+                cx,
+            );
+            assert_eq!(state.subagent_max_concurrency, 1);
+        });
+        let snapshot = omp_core::omp_config::read_config(&dirs, None).unwrap();
+        assert_eq!(snapshot.task_max_concurrency, Some(1));
+        // 外部改 config.yml 后切到「会话与并发」页应刷新；重新打开设置也读同一份值。
+        omp_core::omp_config::save_config_patch(
+            &dirs,
+            None,
+            &serde_json::json!({ "taskMaxConcurrency": 12 }),
+        )
+        .unwrap();
+        entity.update(cx, |state, cx| {
+            state.on_event(SettingsEvent::Page("general.runtime".into()), cx);
+            assert_eq!(state.subagent_max_concurrency, 12);
+        });
+        assert_eq!(read_subagent_max_concurrency(&dirs), 12);
+    }
+
+    #[my_gpui_kit::test]
     fn s4_telemetry_toggle_writes_consent(cx: &mut my_gpui_kit::TestAppContext) {
         let (_temp, dirs, status) = setup();
         cx.update(|app| my_gpui_kit::init(app));
@@ -2614,8 +2771,9 @@ mod tests {
             assert!(state.error.is_none());
         });
         let consent = omp_core::telemetry::consent_status(&dirs);
-        assert!(!consent.enabled);
-        assert!(!consent.configured);
+        // 只断言开关落盘的结果：`configured` 取决于编译期 OMP_TELEMETRY_* 配置，
+        // 与本次关闭操作无关，带上它会让测试在配置了遥测的机器上必然失败。
+        assert!(!consent.enabled, "关闭遥测后同意状态必须落盘为禁用");
     }
 
     #[test]

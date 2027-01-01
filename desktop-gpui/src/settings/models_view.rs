@@ -3,11 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use my_gpui_kit::ScrollableElement as _;
+use my_gpui_kit::ext::Draggable;
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, Context, Entity, InteractiveElement as _, IntoElement,
     MyEmpty, MySection, ParentElement as _, Render, Styled as _, TestSupportExt as _, Window,
 };
 use omp_core::host::AppDirs;
+use omp_core::local_models::{self, LocalPreset};
 use omp_core::login_capture::{self, LoginCaptureProfile};
 use omp_core::model_catalog::{self, ModelEntry, ProviderEntry};
 use omp_core::model_discovery::{self, ModelMetadata};
@@ -354,6 +356,40 @@ fn result_summary(tag: &str, result: &Result<Value, String>) -> String {
     }
 }
 
+/// 供应商列表拖动载荷。
+#[derive(Clone)]
+struct ProviderDrag {
+    id: String,
+}
+
+/// 模型清单拖动载荷。
+#[derive(Clone)]
+struct ModelDrag {
+    id: String,
+}
+
+/// 把 `dragged` 移到 `target` 的位置：原来在目标之前则放到目标之后，反之放到目标之前。
+fn move_id_to(ids: &mut Vec<String>, dragged: &str, target: &str) {
+    if dragged == target {
+        return;
+    }
+    let Some(from) = ids.iter().position(|id| id == dragged) else {
+        return;
+    };
+    let Some(target_index) = ids.iter().position(|id| id == target) else {
+        return;
+    };
+    let item = ids.remove(from);
+    let mut to = ids
+        .iter()
+        .position(|id| id == target)
+        .unwrap_or(ids.len());
+    if from < target_index {
+        to += 1;
+    }
+    ids.insert(to, item);
+}
+
 pub struct ModelsPanel {
     dirs: AppDirs,
     settings: my_gpui_kit::WeakEntity<SettingsState>,
@@ -394,6 +430,7 @@ pub struct ModelsPanel {
     quota_epoch: u64,
     pull: Option<PullDraft>,
     pulling: bool,
+    local_importing: bool,
     pull_error: Option<String>,
     pull_epoch: u64,
 }
@@ -440,6 +477,7 @@ impl ModelsPanel {
             quota_epoch: 0,
             pull: None,
             pulling: false,
+            local_importing: false,
             pull_error: None,
             pull_epoch: 0,
         }
@@ -708,26 +746,37 @@ impl ModelsPanel {
         let Some(mut draft) = self.draft.clone() else {
             return;
         };
-        let id = self.form.input_value(cx, "provider-id").trim().to_string();
-        if id.is_empty() {
-            self.error = Some("供应商 ID 不能为空".into());
-            cx.notify();
-            return;
-        }
-        draft.id = id;
+        draft.id = self.form.input_value(cx, "provider-id").trim().to_string();
         draft.alias = self.form.input_value(cx, "provider-alias").trim().to_string();
         draft.api = self.api.trim().to_string();
         draft.base_url = self.form.input_value(cx, "provider-base-url").trim().to_string();
         draft.api_key = self.form.input_value(cx, "provider-api-key").trim().to_string();
-        if draft.api.is_empty() {
+        self.save_draft_provider(draft, "供应商与模型已保存到 models.yml", true, cx);
+    }
+
+    /// 把供应商草稿写入 models.yml；`reset_provider_form` 为真时重置连接设置输入框。
+    /// 返回是否保存成功。
+    fn save_draft_provider(
+        &mut self,
+        draft: ProviderEntry,
+        notice: &str,
+        reset_provider_form: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if draft.id.trim().is_empty() {
+            self.error = Some("供应商 ID 不能为空".into());
+            cx.notify();
+            return false;
+        }
+        if draft.api.trim().is_empty() {
             self.error = Some("请选择接口协议".into());
             cx.notify();
-            return;
+            return false;
         }
-        if draft.base_url.is_empty() {
+        if draft.base_url.trim().is_empty() {
             self.error = Some("Base URL 不能为空".into());
             cx.notify();
-            return;
+            return false;
         }
         let saved = crate::control::execute_data(
             &self.dirs,
@@ -738,7 +787,7 @@ impl ModelsPanel {
         match saved {
             Ok(_) => {
                 let saved_id = draft.id.clone();
-                self.notice = Some("供应商与模型已保存到 models.yml".into());
+                self.notice = Some(notice.to_string());
                 self.error = None;
                 self.selected = Some(saved_id.clone());
                 self.is_new = false;
@@ -752,20 +801,77 @@ impl ModelsPanel {
                         .find(|provider| provider.id == saved_id)
                         .cloned();
                 }
-                self.form.forget("provider-");
+                if reset_provider_form {
+                    self.form.forget("provider-");
+                }
                 self.model_form.forget("model-draft-");
                 self.model_form_refresh = false;
                 self.model_epoch = self.model_epoch.wrapping_add(1);
                 self.editing_model = None;
                 self.model_draft = None;
                 self.sync_quota_draft();
+                self.emit_models_changed(cx);
                 cx.notify();
+                true
             }
             Err(error) => {
                 self.error = Some(error);
                 cx.notify();
+                false
             }
         }
+    }
+
+    /// 通知工作台重读 models.yml：模型选择器按新配置/顺序实时刷新。
+    fn emit_models_changed(&self, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings.upgrade() else {
+            return;
+        };
+        settings.update(cx, |settings, cx| {
+            settings.on_event(SettingsEvent::ModelsChanged, cx);
+        });
+    }
+
+    /// 拖动模型清单：把模型移到目标位置并立即保存顺序（编辑模型草稿/新建供应商期间禁止）。
+    fn move_model_to(&mut self, id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if id == target_id {
+            return;
+        }
+        if self.model_draft.is_some() {
+            self.error = Some("请先应用或取消当前模型编辑".into());
+            cx.notify();
+            return;
+        }
+        if self.is_new {
+            self.error = Some("请先保存供应商".into());
+            cx.notify();
+            return;
+        }
+        let Some(provider) = self.draft.clone() else {
+            return;
+        };
+        let mut ids = provider
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect::<Vec<_>>();
+        let before = ids.clone();
+        move_id_to(&mut ids, id, target_id);
+        if ids == before {
+            return;
+        }
+        // 按新顺序重排模型清单（保留未保存的模型增删改，随保存一并落盘）。
+        let mut remaining = provider.models.clone();
+        let mut models = Vec::with_capacity(remaining.len());
+        for model_id in &ids {
+            if let Some(pos) = remaining.iter().position(|model| &model.id == model_id) {
+                models.push(remaining.remove(pos));
+            }
+        }
+        models.append(&mut remaining);
+        let mut reordered = provider;
+        reordered.models = models;
+        self.save_draft_provider(reordered, "模型顺序已保存", false, cx);
     }
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
@@ -804,6 +910,7 @@ impl ModelsPanel {
                 self.show_api_key = false;
                 self.tab = ModelTab::Connection;
                 self.sync_quota_draft();
+                self.emit_models_changed(cx);
                 cx.notify();
             }
             Err(error) => {
@@ -836,6 +943,7 @@ impl ModelsPanel {
                     "供应商 {id} 已{}",
                     if enabled { "启用" } else { "停用" }
                 ));
+                self.emit_models_changed(cx);
             }
             Err(error) => self.error = Some(error),
         }
@@ -871,6 +979,40 @@ impl ModelsPanel {
                     self.providers = providers;
                 }
                 self.notice = Some("供应商顺序已保存".into());
+                self.emit_models_changed(cx);
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// 拖动供应商：把 `id` 移到 `target_id` 的位置并保存顺序。
+    fn move_provider_to(&mut self, id: &str, target_id: &str, cx: &mut Context<Self>) {
+        if id == target_id {
+            return;
+        }
+        let mut ids = self
+            .providers
+            .iter()
+            .map(|provider| provider.id.clone())
+            .collect::<Vec<_>>();
+        let before = ids.clone();
+        move_id_to(&mut ids, id, target_id);
+        if ids == before {
+            return;
+        }
+        match crate::control::execute_data(
+            &self.dirs,
+            "models.providers.reorder",
+            &json!({ "ids": ids }),
+            "",
+        ) {
+            Ok(_) => {
+                if let Ok(providers) = model_catalog::load_providers(&self.dirs) {
+                    self.providers = providers;
+                }
+                self.notice = Some("供应商顺序已保存".into());
+                self.emit_models_changed(cx);
             }
             Err(error) => self.error = Some(error),
         }
@@ -884,6 +1026,61 @@ impl ModelsPanel {
         } else {
             value
         }
+    }
+
+    /// 一键接入本地模型：后台探测 Ollama / LM Studio 并写入 models.yml，成功后选中该供应商。
+    fn start_import_local(&mut self, preset: LocalPreset, cx: &mut Context<Self>) {
+        if self.local_importing {
+            return;
+        }
+        let dirs = self.dirs.clone();
+        self.local_importing = true;
+        self.error = None;
+        self.notice = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { local_models::import(&dirs, preset) })
+                .await;
+            this.update(cx, |panel, cx| {
+                panel.local_importing = false;
+                match result {
+                    Ok(outcome) => {
+                        if let Ok(providers) = model_catalog::load_providers(&panel.dirs) {
+                            panel.providers = providers;
+                        }
+                        panel.selected = Some(outcome.provider_id.clone());
+                        panel.draft = panel
+                            .providers
+                            .iter()
+                            .find(|provider| provider.id == outcome.provider_id)
+                            .cloned();
+                        panel.is_new = false;
+                        panel.api = outcome.provider.api.clone();
+                        panel.show_api_key = false;
+                        panel.editing_model = None;
+                        panel.model_draft = None;
+                        panel.model_epoch = panel.model_epoch.wrapping_add(1);
+                        panel.form.forget("provider-");
+                        panel.model_form.forget("model-draft-");
+                        panel.pull = None;
+                        panel.pull_error = None;
+                        panel.error = None;
+                        panel.notice = Some(format!(
+                            "已接入 {}：新增 {} 个模型，共 {} 个",
+                            outcome.label, outcome.added, outcome.total
+                        ));
+                        panel.sync_quota_draft();
+                        panel.emit_models_changed(cx);
+                    }
+                    Err(error) => panel.error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_pull_models(&mut self, cx: &mut Context<Self>) {
@@ -2279,100 +2476,127 @@ impl ModelsPanel {
                 } else {
                     model.name.clone()
                 };
+                let weak_drop = weak.clone();
+                let drop_id = model_id.clone();
                 let row = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .p_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.bg_surface)
+                    .id(format!("models-model-drop-{}", model.id))
+                    .drag_over::<ModelDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
+                    .can_drop(|payload, _, _| payload.is::<ModelDrag>())
+                    .on_drop::<ModelDrag>(move |dragged: &ModelDrag, _, cx| {
+                        if let Some(panel) = weak_drop.upgrade() {
+                            panel.update(cx, |panel, cx| {
+                                panel.move_model_to(&dragged.id, &drop_id, cx)
+                            });
+                        }
+                    })
                     .child(
-                        my_gpui_kit::MyListRow::new(format!("models-model-row-{}", model.id))
-                            .aria_label(format!("{name} · {model_id}"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
+                        Draggable::new(
+                            ModelDrag {
+                                id: model_id.clone(),
+                            },
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.bg_surface)
+                                .child(
+                                    my_gpui_kit::MyListRow::new(format!(
+                                        "models-model-row-{}",
+                                        model.id
+                                    ))
+                                    .aria_label(format!("{name} · {model_id}"))
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.text_tertiary)
-                                            .child(format!(
-                                                "{model_id} · 上下文 {} · 最大输出 {}",
-                                                if model.context_window == 0 {
-                                                    "—".to_string()
-                                                } else {
-                                                    model.context_window.to_string()
-                                                },
-                                                if model.max_tokens == 0 {
-                                                    "—".to_string()
-                                                } else {
-                                                    model.max_tokens.to_string()
-                                                }
-                                            )),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                                                    .child(name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_tertiary)
+                                                    .child(format!(
+                                                        "{model_id} · 上下文 {} · 最大输出 {}",
+                                                        if model.context_window == 0 {
+                                                            "—".to_string()
+                                                        } else {
+                                                            model.context_window.to_string()
+                                                        },
+                                                        if model.max_tokens == 0 {
+                                                            "—".to_string()
+                                                        } else {
+                                                            model.max_tokens.to_string()
+                                                        }
+                                                    )),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .when(model.reasoning, |this| {
-                        this.child(
-                            my_gpui_kit::MyTag::new("推理")
-                                .tone(my_gpui_kit::MyTone::Info),
+                                )
+                                .when(model.reasoning, |this| {
+                                    this.child(
+                                        my_gpui_kit::MyTag::new("推理")
+                                            .tone(my_gpui_kit::MyTone::Info),
+                                    )
+                                })
+                                .when(has_input_type(model, "image"), |this| {
+                                    this.child(my_gpui_kit::MyTag::new("图像"))
+                                })
+                                .when(has_input_type(model, "audio"), |this| {
+                                    this.child(my_gpui_kit::MyTag::new("音频"))
+                                })
+                                .when(has_input_type(model, "video"), |this| {
+                                    this.child(my_gpui_kit::MyTag::new("视频"))
+                                })
+                                .child(
+                                    my_gpui_kit::MyIconButton::new(
+                                        format!("models-model-edit-{}", model.id),
+                                        "Edit",
+                                    )
+                                        .label("编辑模型")
+                                        .size(px(crate::ui_metrics::icon::BUTTON))
+                                        .on_click({
+                                            let weak = weak.clone();
+                                            move |window, cx| {
+                                                if let Some(panel) = weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.start_edit_model(index, window, cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    my_gpui_kit::MyIconButton::new(
+                                        format!("models-model-delete-{}", model.id),
+                                        "Delete",
+                                    )
+                                        .label("移除模型")
+                                        .size(px(crate::ui_metrics::icon::BUTTON))
+                                        .color(p.danger_text)
+                                        .on_click({
+                                            let weak = weak.clone();
+                                            move |_, cx| {
+                                                if let Some(panel) = weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.remove_model(index, cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                ),
                         )
-                    })
-                    .when(has_input_type(model, "image"), |this| {
-                        this.child(my_gpui_kit::MyTag::new("图像"))
-                    })
-                    .when(has_input_type(model, "audio"), |this| {
-                        this.child(my_gpui_kit::MyTag::new("音频"))
-                    })
-                    .when(has_input_type(model, "video"), |this| {
-                        this.child(my_gpui_kit::MyTag::new("视频"))
-                    })
-                    .child(
-                        my_gpui_kit::MyIconButton::new(
-                            format!("models-model-edit-{}", model.id),
-                            "Edit",
-                        )
-                            .label("编辑模型")
-                            .size(px(crate::ui_metrics::icon::BUTTON))
-                            .on_click({
-                                let weak = weak.clone();
-                                move |window, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| {
-                                            panel.start_edit_model(index, window, cx)
-                                        });
-                                    }
-                                }
-                            }),
-                    )
-                    .child(
-                        my_gpui_kit::MyIconButton::new(
-                            format!("models-model-delete-{}", model.id),
-                            "Delete",
-                        )
-                            .label("移除模型")
-                            .size(px(crate::ui_metrics::icon::BUTTON))
-                            .color(p.danger_text)
-                            .on_click({
-                                let weak = weak.clone();
-                                move |_, cx| {
-                                    if let Some(panel) = weak.upgrade() {
-                                        panel.update(cx, |panel, cx| panel.remove_model(index, cx));
-                                    }
-                                }
-                            }),
+                        .id(format!("model-drag-{}", model.id))
+                        .label(name),
                     );
                 list = list.child(row);
             }
@@ -3283,6 +3507,24 @@ impl ModelsPanel {
                         }),
                 ),
         );
+        pane = pane.child(
+            div().flex().items_center().gap_2().children(
+                LocalPreset::ALL.into_iter().map(|preset| {
+                    let weak = weak.clone();
+                    my_gpui_kit::MyButton::new(format!("models-local-{}", preset.id()))
+                        .label(format!("接入 {}", preset.label()))
+                        .ghost()
+                        .small()
+                        .loading(self.local_importing)
+                        .disabled(self.local_importing)
+                        .on_click(move |_, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| panel.start_import_local(preset, cx));
+                            }
+                        })
+                }),
+            ),
+        );
         let provider_query = self.provider_query.clone();
         let provider_search = self.form.input(
             window,
@@ -3332,11 +3574,29 @@ impl ModelsPanel {
             let enabled = provider.enabled.unwrap_or(true);
             let status_color = if enabled { p.success_text } else { p.text_tertiary };
             let id = provider.id.clone();
+            let drag_label = if provider.alias.is_empty() {
+                provider.id.clone()
+            } else {
+                provider.alias.clone()
+            };
+            let weak_drop = weak.clone();
+            let drop_id = provider.id.clone();
             let row = div()
                 .id(format!("models-provider-row-{}", provider.id))
                 .test_support()
+                .drag_over::<ProviderDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
+                .can_drop(|payload, _, _| payload.is::<ProviderDrag>())
+                .on_drop::<ProviderDrag>(move |dragged: &ProviderDrag, _, cx| {
+                    if let Some(panel) = weak_drop.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            panel.move_provider_to(&dragged.id, &drop_id, cx)
+                        });
+                    }
+                })
                 .child(
-                    my_gpui_kit::MyListRow::new(format!("models-provider-select-{}", provider.id))
+                    Draggable::new(
+                        ProviderDrag { id: id.clone() },
+                        my_gpui_kit::MyListRow::new(format!("models-provider-select-{}", provider.id))
                         .aria_label(format!("{} · {}", provider.alias, provider.id))
                         .selected(selected)
                         .child(
@@ -3398,6 +3658,9 @@ impl ModelsPanel {
                                 }
                             }
                         }),
+                    )
+                    .id(format!("provider-drag-{}", provider.id))
+                    .label(drag_label),
                 );
             list = list.child(row);
             visible_count += 1;
@@ -4011,6 +4274,115 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn drag_reorder_persists_provider_and_model_order(cx: &mut my_gpui_kit::TestAppContext) {
+        let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::new(
+            "models-view-drag-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        assert!(omp_core::app_state::initialize(&dirs));
+        cx.update(|app| my_gpui_kit::init(app));
+        let model = |id: &str| ModelEntry {
+            id: id.into(),
+            name: id.into(),
+            ..default_model()
+        };
+        let mut provider_a = default_provider();
+        provider_a.id = "provider-a".into();
+        provider_a.alias = "供应商 A".into();
+        provider_a.base_url = "https://a.example/v1".into();
+        provider_a.models = vec![model("m1"), model("m2"), model("m3")];
+        let mut provider_b = default_provider();
+        provider_b.id = "provider-b".into();
+        provider_b.alias = "供应商 B".into();
+        provider_b.base_url = "https://b.example/v1".into();
+        model_catalog::save_provider(&dirs, provider_a.clone()).unwrap();
+        model_catalog::save_provider(&dirs, provider_b.clone()).unwrap();
+        let settings = cx.new(|_| SettingsState::new(dirs.clone(), test_status(&dirs)));
+        let events = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let captured = events.clone();
+        let _sub = cx.update(|app| {
+            app.subscribe(&settings, move |_, event: &SettingsEvent, _| {
+                if matches!(event, SettingsEvent::ModelsChanged) {
+                    *captured.borrow_mut() += 1;
+                }
+            })
+        });
+        let panel = cx.new(|_| ModelsPanel::new(&dirs, settings.downgrade()));
+        panel.update(cx, |panel, _| {
+            panel.providers = model_catalog::load_providers(&dirs).unwrap();
+            panel.selected = Some("provider-a".into());
+            panel.draft = Some(provider_a);
+            panel.sync_quota_draft();
+        });
+        let disk_models = || -> Vec<String> {
+            model_catalog::load_providers(&dirs)
+                .unwrap()
+                .into_iter()
+                .find(|provider| provider.id == "provider-a")
+                .map(|provider| provider.models.into_iter().map(|model| model.id).collect())
+                .unwrap_or_default()
+        };
+
+        // 向下拖到 m3：放到目标之后并立即落盘、通知模型选择器刷新。
+        panel.update(cx, |panel, cx| panel.move_model_to("m1", "m3", cx));
+        assert_eq!(disk_models(), ["m2", "m3", "m1"]);
+        let draft_order: Vec<String> = cx.update(|cx| {
+            panel
+                .read(cx)
+                .draft
+                .as_ref()
+                .unwrap()
+                .models
+                .iter()
+                .map(|model| model.id.clone())
+                .collect()
+        });
+        assert_eq!(draft_order, ["m2", "m3", "m1"]);
+        assert!(*events.borrow() >= 1);
+        // 向上拖到 m2：放到目标之前。
+        panel.update(cx, |panel, cx| panel.move_model_to("m1", "m2", cx));
+        assert_eq!(disk_models(), ["m1", "m2", "m3"]);
+
+        // 编辑模型草稿期间、新建供应商未保存时禁止拖动。
+        panel.update(cx, |panel, cx| {
+            panel.model_draft = Some(default_model());
+            panel.move_model_to("m1", "m3", cx);
+            assert!(panel
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("当前模型编辑")));
+            panel.model_draft = None;
+            panel.is_new = true;
+            panel.move_model_to("m1", "m3", cx);
+            assert!(panel
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("请先保存供应商")));
+            panel.is_new = false;
+        });
+        assert_eq!(disk_models(), ["m1", "m2", "m3"]);
+
+        // 供应商拖动：把 provider-b 拖到 provider-a → 放到 a 之前并落盘。
+        panel.update(cx, |panel, cx| panel.move_provider_to("provider-b", "provider-a", cx));
+        let disk_provider_ids = || -> Vec<String> {
+            model_catalog::load_providers(&dirs)
+                .unwrap()
+                .into_iter()
+                .map(|provider| provider.id)
+                .collect()
+        };
+        assert_eq!(disk_provider_ids(), ["provider-b", "provider-a"]);
+        let panel_provider_ids: Vec<String> =
+            cx.update(|cx| panel.read(cx).providers.iter().map(|p| p.id.clone()).collect());
+        assert_eq!(panel_provider_ids, ["provider-b", "provider-a"]);
+    }
+
+    #[my_gpui_kit::test]
     fn models_panel_renders_master_detail_and_tabs(cx: &mut my_gpui_kit::TestAppContext) {
         let _provider_lock = PROVIDER_EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
@@ -4044,6 +4416,8 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("settings-models-panel").is_some());
             assert!(window.try_find("models-provider-search-input").is_some());
+            assert!(window.try_find("models-local-ollama").is_some());
+            assert!(window.try_find("models-local-lmstudio").is_some());
             assert!(window.try_find("models-provider-detail").is_some());
             assert!(window.try_find("models-provider-save").is_some());
             assert!(window.try_find("models-provider-tabs-tab-0").is_some());

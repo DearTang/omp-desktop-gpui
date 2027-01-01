@@ -1,4 +1,89 @@
 # Changelog
+## 2.24.0 - 2027-01-01
+
+### Added
+
+- certs/isrg-root-x1.crt
+- 通知中心：事件分级 + Windows 系统 Toast（desktop-gpui/src/notification_center.rs）
+- 可配置全局快捷键：解析设置里的 "Ctrl+K" 形式文本并映射到动作（desktop-gpui/src/shortcut_keys.rs）
+- 运行中状态行的随机状态语：只在等待空白期显示（desktop-gpui/src/status_quips.rs）
+- docs/30-perf-budget.md
+- docs/README.md
+- docs/perf-baseline.json
+- 开机自启动：Windows 自管 `HKCU\...\Run` 项（omp-core/src/autostart.rs）
+- omp-core/src/build_env.rs
+- 按轮检查点：每轮提示发送前快照工作区里的脏文件（omp-core/src/checkpoint_store.rs）
+- 应用控制接口的 MCP（Model Context Protocol）stdio 适配层（omp-core/src/control_mcp.rs）
+- 本地模型一键接入：探测 Ollama / LM Studio（omp-core/src/local_models.rs）
+- omp-core/update_pubkey.txt
+- 文档与仓库事实一致性门禁：版本号、设置字段/页面数、应用控制能力数、真机 QA 统计、功能台账统计（scripts/check-doc-consistency.mjs）
+- scripts/check-doc-consistency.test.mjs
+- Rust 编译警告预算门禁：统计 workspace 自身 crate 的唯一编译警告数（scripts/check-rust-warnings.mjs）
+- scripts/check-rust-warnings.test.mjs
+- GPUI 性能基线：测量 release exe / 测试包体积与 CLI 冷启动耗时（scripts/gpui-perf-baseline.mjs）
+- scripts/gpui-perf-baseline.test.mjs
+- scripts/gpui-perf-budget.json
+- scripts/rust-warning-budget.json
+- 发版文档同步：把文档里的「当前版本」引用同步到目标版本（scripts/sync-release-docs.mjs）
+- 验证发版文档同步脚本（scripts/sync-release-docs.mjs）：（scripts/sync-release-docs.test.mjs）
+
+### Changed
+
+- docs/17-logging-telemetry.md
+- .github/workflows/ci.yml
+- .gitignore
+- AGENTS.md
+- README.md
+- desktop-gpui/src/app.rs
+- 文件树与文件预览两个标签（desktop-gpui/src/file_tree_panel.rs）
+- 桌面悬浮球：独立 64×64 透明置顶小窗（对齐 Tauri `views/float-ball`）（desktop-gpui/src/float_ball.rs）
+- desktop-gpui/src/lib.rs
+- desktop-gpui/src/main.rs
+- 浮层与滚动统一约定：限高计算 + 带常显细滚动条的滚动容器（desktop-gpui/src/overlay.rs）
+- 历史问题面板：从 `get_tree` 里抽出用户提问（desktop-gpui/src/question_history.rs）
+- 待提交队列面板（含 omp 原生队列只读行）与队列编辑 / 整合方案两个弹窗（desktop-gpui/src/queue_panel.rs）
+- desktop-gpui/src/session_actor.rs
+- 会话输入卡上方的文件变更胶囊：只累计本会话改过的文件（desktop-gpui/src/session_changes_pill.rs）
+- 通用设置 8 页：语言、启动、运行时、网络代理、通知、快捷键、隐私、诊断（desktop-gpui/src/settings/general_view.rs）
+- desktop-gpui/src/settings/labels.json
+- 模型与对话：供应商、模型、登录/登录捕获与上下文阈值（desktop-gpui/src/settings/models_view.rs）
+- desktop-gpui/src/settings/settings-fields.json
+- desktop-gpui/src/settings/state.rs
+- 使用统计页：概览、整年热力图、区间构成与趋势、分模型 / 供应商 / 项目明细（desktop-gpui/src/settings/usage_view.rs）
+- desktop-gpui/src/settings/view.rs
+- 工作区：项目、终端、远程开发、omp 配置浏览与远程访问配置（desktop-gpui/src/settings/workspace_view.rs）
+- desktop-gpui/src/sidebar_view.rs
+- 右上任务 HUD：任务 / 终端 / 我的终端 / 子智能体计数芯片（desktop-gpui/src/task_hud.rs）
+- 底部终端坞：按归属（会话 id 或 `welcome:<cwd>`）各一套终端标签（desktop-gpui/src/terminal_dock.rs）
+- 转录区顶部状态条：会话状态呼吸点、用时/速度/本会话用量读数、（desktop-gpui/src/transcript_status_bar.rs）
+- 会话对话行模型：把消息流压成稳定 key 的行（desktop-gpui/src/transcript_store.rs）
+- 会话对话视图：基于 [`TranscriptStore`] 的行模型增量渲染（desktop-gpui/src/transcript_view.rs）
+- desktop-gpui/src/workbench.rs
+- desktop-gpui/tests/status_window.rs
+- docs/15-manual-qa.md
+- docs/16-settings-redesign.md
+- docs/18-home-behavior-baseline.md
+- docs/19-gpui-home-parity.md
+- docs/20-gpui-feature-inventory.md
+- docs/23-gpui-migration-method.md
+- docs/24-rpc-compat.md
+- docs/25-app-control-contract.md
+- docs/26-omp-feature-integration.md
+- docs/28-gpui-optimization-plan.md
+- docs/gpui-feature-status.json
+- docs/gpui-session-handoff.md
+- docs/manual-qa.json
+- omp-core/build.rs
+- 应用更新链路：抓 Gitee release 列表页解析最新发布（omp-core/src/app_update.rs）
+- Shared ompDesktop runtime. Hosts provide paths（omp-core/src/lib.rs）
+- ompDesktop 路径护栏（以 omp 扩展形式加载）（omp-core/src/ompdesktop_path_guard.js）
+- 智能计划识别：从消息流里找出完整产出的计划卡片与待确认计划（omp-core/src/plan_detect.rs）
+- 会话界面内存状态：按会话 id 隔离（omp-core/src/session_ui_state.rs）
+- 遥测上报：封闭事件、同意状态、限流队列与 HTTPS 发送（omp-core/src/telemetry_client.rs）
+- 使用统计：扫描全部会话 JSONL（omp-core/src/usage.rs）
+- 为 OMP Desktop GPUI 创建 Gitee release 并上传发布产物（scripts/publish-gitee-release.mjs）
+- scripts/publish-gitee-release.test.mjs
+
 ## 2.23.0 - 2027-01-01
 
 ### Added

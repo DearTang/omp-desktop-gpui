@@ -963,13 +963,6 @@ impl OmpConfigPanel {
                 snapshot.marketplace_auto_update.clone(),
             ),
             (
-                "ompcfg-task-concurrency",
-                snapshot
-                    .task_max_concurrency
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-            ),
-            (
                 "ompcfg-task-per-call-model",
                 snapshot.task_per_call_model.clone(),
             ),
@@ -1057,19 +1050,6 @@ impl OmpConfigPanel {
             "taskMaxEffort",
             self.form.input_value(cx, "ompcfg-task-max-effort"),
         );
-        let concurrency = self.form.input_value(cx, "ompcfg-task-concurrency");
-        if !concurrency.trim().is_empty() {
-            match concurrency.trim().parse::<u32>() {
-                Ok(value) => {
-                    patch.insert("taskMaxConcurrency".into(), Value::from(value));
-                }
-                Err(_) => {
-                    self.error = Some(format!("任务并发不是数字：{concurrency}"));
-                    cx.notify();
-                    return;
-                }
-            }
-        }
         for (key, field) in [
             ("startupQuiet", "ompcfg-startup-quiet"),
             ("startupShowSplash", "ompcfg-startup-splash"),
@@ -1195,7 +1175,6 @@ impl Render for OmpConfigPanel {
             ("ompcfg-memory-backend", "记忆后端（off/local/hindsight/mnemopi）"),
             ("ompcfg-approval-mode", "审批模式（always-ask/write/yolo）"),
             ("ompcfg-marketplace-auto-update", "市场自动更新（off/notify/auto）"),
-            ("ompcfg-task-concurrency", "任务并发（1-64）"),
             ("ompcfg-task-per-call-model", "任务单次调用模型"),
             ("ompcfg-task-max-effort", "任务最大推理强度"),
         ];

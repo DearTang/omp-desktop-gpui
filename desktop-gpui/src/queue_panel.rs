@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 
 use my_gpui_kit::ScrollableElement as _;
+use my_gpui_kit::ext::Draggable;
 use my_gpui_kit::{
     config, div, prelude::FluentBuilder as _, px, App, Context, DialogSize, Global,
     InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MyIcon,
@@ -12,9 +13,15 @@ use my_gpui_kit::{
     Styled as _, StyledImage as _, TestSupportExt as _, WeakEntity, Window,
 };
 
-use crate::workbench::{QueueMove, QueuedPrompt, Workbench};
+use crate::workbench::{QueuedPrompt, Workbench};
 
 pub(crate) type QueueWeak = WeakEntity<Workbench>;
+
+/// 队列行拖动载荷：被拖动条目的 id。
+#[derive(Clone)]
+struct QueueDrag {
+    id: u64,
+}
 
 /// 队列图片预览的来源：队列行里的图片，或「编辑待提交」草稿里的图片。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -251,14 +258,12 @@ pub(crate) fn queue_preview(item: &QueuedPrompt) -> String {
 /// 行内按钮对应的 Workbench 动作。
 #[derive(Clone, Copy, Debug)]
 enum QueueRowAction {
-    Move(QueueMove),
     Edit,
     Run,
-    Steer,
     Remove,
 }
 
-/// 待提交队列面板：头部（标题 / 提示 / 整合 / 清空）+ 行内重排、编辑、立即执行、插入、删除
+/// 待提交队列面板：头部（标题 / 提示 / 整合 / 清空）+ 行内拖动重排、编辑、立即执行、删除
 /// + OMP 侧队列计数与只读行。本地队列、原生队列、OMP 计数都为空时不占位。
 pub fn render(wb: &Workbench, weak: &QueueWeak, cx: &Context<Workbench>) -> my_gpui_kit::AnyElement {
     let p = config(cx).theme.palette;
@@ -328,71 +333,80 @@ pub fn render(wb: &Workbench, weak: &QueueWeak, cx: &Context<Workbench>) -> my_g
     for (index, item) in queue.iter().enumerate() {
         let id = item.id;
         let summary = crate::workbench::queue_item_summary(item);
-        let button = |label: &'static str, suffix: &'static str, action: QueueRowAction| {
+        let action_button = |icon: &'static str,
+                             label: &'static str,
+                             suffix: &'static str,
+                             action: QueueRowAction| {
             let weak = weak.clone();
-            my_gpui_kit::MyButton::new(format!("queue-panel-{suffix}-{id}"))
+            my_gpui_kit::MyIconButton::new(format!("queue-panel-{suffix}-{id}"), icon)
                 .label(label)
-                .small()
-                .ghost()
+                .size(px(crate::ui_metrics::icon::BUTTON))
+                .hit_size(px(24.0))
                 .on_click(move |_, cx| {
                     let Some(wb) = weak.upgrade() else {
                         return;
                     };
                     wb.update(cx, |wb, cx| match action {
-                        QueueRowAction::Move(movement) => wb.move_queued(id, movement, cx),
                         QueueRowAction::Edit => wb.edit_queued(id, cx),
                         QueueRowAction::Run => wb.run_queued_now(id, cx),
-                        QueueRowAction::Steer => wb.steer_queued(id, cx),
                         QueueRowAction::Remove => wb.remove_queued(id, cx),
                     });
                 })
         };
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_1()
+            .text_xs()
+            .child(
+                div()
+                    .w(px(18.0))
+                    .text_color(p.text_tertiary)
+                    .child(format!("{}", index + 1)),
+            )
+            .children(queue_image_thumbs(item, id, weak))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.text_primary)
+                    .child(queue_preview(item)),
+            )
+            .when(!summary.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id(format!("queue-panel-summary-{id}"))
+                        .test_support()
+                        .text_color(p.text_tertiary)
+                        .child(summary),
+                )
+            })
+            .child(action_button("Edit", "编辑", "edit", QueueRowAction::Edit))
+            .child(action_button("Play", "立即执行", "run", QueueRowAction::Run))
+            .child(
+                action_button("Delete", "删除", "remove", QueueRowAction::Remove)
+                    .color(p.danger_text),
+            );
+        let weak_drop = weak.clone();
         rows.push(
             div()
                 .id(format!("queue-panel-item-{id}"))
                 .test_support()
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_3()
-                .py_1()
-                .text_xs()
+                .drag_over::<QueueDrag>(move |style, _, _, _| style.bg(p.accent_subtle))
+                .can_drop(|payload, _, _| payload.is::<QueueDrag>())
+                .on_drop::<QueueDrag>(move |dragged: &QueueDrag, _, cx| {
+                    if let Some(wb) = weak_drop.upgrade() {
+                        wb.update(cx, |wb, cx| wb.move_queued_to(dragged.id, id, cx));
+                    }
+                })
                 .child(
-                    div()
-                        .w(px(18.0))
-                        .text_color(p.text_tertiary)
-                        .child(format!("{}", index + 1)),
-                )
-                .children(queue_image_thumbs(item, id, weak))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(p.text_primary)
-                        .child(queue_preview(item)),
-                )
-                .when(!summary.is_empty(), |this| {
-                    this.child(
-                        div()
-                            .id(format!("queue-panel-summary-{id}"))
-                            .test_support()
-                            .text_color(p.text_tertiary)
-                            .child(summary),
-                    )
-                })
-                .when(index > 0, |this| {
-                    this.child(button("↑", "up", QueueRowAction::Move(QueueMove::Up)))
-                        .child(button("⤒", "first", QueueRowAction::Move(QueueMove::First)))
-                })
-                .when(index + 1 < count, |this| {
-                    this.child(button("↓", "down", QueueRowAction::Move(QueueMove::Down)))
-                        .child(button("⤓", "last", QueueRowAction::Move(QueueMove::Last)))
-                })
-                .child(button("编辑", "edit", QueueRowAction::Edit))
-                .child(button("立即执行", "run", QueueRowAction::Run))
-                .child(button("插入", "steer", QueueRowAction::Steer))
-                .child(button("删除", "remove", QueueRowAction::Remove)),
+                    Draggable::new(QueueDrag { id }, row)
+                        .id(format!("queue-drag-{id}"))
+                        .label(queue_preview(item)),
+                ),
         );
     }
     let mut list = div().flex().flex_col().children(rows);

@@ -36,7 +36,6 @@ pub enum RowKind {
     },
     TurnSummary { summary: TurnSummary },
     PlanCard { card: PlanCard },
-    Waiting,
     /// 一轮执行过程的折叠摘要行（点击展开/收起整轮过程）。
     ///
     /// 行模型与展示模式无关；`never` 模式下由视图隐藏该行，不参与折叠。
@@ -296,6 +295,8 @@ pub struct TranscriptStore {
     forced_expanded: HashMap<String, bool>,
     /// 全局详情切换后强制展开轮次外壳（用户仍可单独折叠某一轮）。
     forced_fold_expanded: HashMap<String, bool>,
+    /// 设置里的「详情默认状态」：未手动切换且无会话级强制时，为详情块提供默认展开值。
+    details_default_expanded: bool,
 }
 
 impl Default for TranscriptStore {
@@ -316,6 +317,7 @@ impl TranscriptStore {
             collapse_order: VecDeque::new(),
             forced_expanded: HashMap::new(),
             forced_fold_expanded: HashMap::new(),
+            details_default_expanded: false,
         }
     }
 
@@ -456,7 +458,17 @@ impl TranscriptStore {
         if key.starts_with("md:") {
             return default;
         }
-        self.forced_expanded.get(session).copied().unwrap_or(default)
+        match self.forced_expanded.get(session).copied() {
+            Some(forced) => forced,
+            None => default || self.details_default_expanded,
+        }
+    }
+
+    /// 设置「详情默认状态」偏好；返回是否发生变化。
+    pub fn set_details_default_expanded(&mut self, value: bool) -> bool {
+        let changed = self.details_default_expanded != value;
+        self.details_default_expanded = value;
+        changed
     }
 
     /// 设置会话级三态折叠：None 自动，Some(true) 展开全部，Some(false) 折叠全部。
@@ -488,9 +500,12 @@ impl TranscriptStore {
         changed
     }
 
-    /// 当前会话详情块是否展开（默认按展开兜底，实际由 View 写入设置默认值）。
+    /// 当前会话详情块是否展开：会话级强制优先，否则跟随设置里的默认状态。
     pub fn details_expanded(&self) -> bool {
-        self.forced_expanded.get(&self.session).copied().unwrap_or(true)
+        self.forced_expanded
+            .get(&self.session)
+            .copied()
+            .unwrap_or(self.details_default_expanded)
     }
 
     /// 全局详情切换前清掉思考/工具块的手动例外，保留正文折叠状态。
@@ -608,7 +623,6 @@ fn row_contains(row: &TranscriptRow, index: usize) -> bool {
         RowKind::ToolGroup { indices, .. } => indices.contains(&index),
         RowKind::TurnSummary { .. }
         | RowKind::PlanCard { .. }
-        | RowKind::Waiting
         | RowKind::TurnFold { .. }
         | RowKind::RunningStatus { .. } => false,
     }
@@ -767,31 +781,25 @@ fn build_rows(transcript: &Transcript, prose_only: bool) -> (Vec<TranscriptRow>,
         }
         index += 1;
     }
-    apply_turn_folds(&mut rows, messages, &summaries);
-    let has_running_tool = messages.iter().any(|message| {
-        !is_internal_wrapped_message(message) && message.tool_status.as_deref() == Some("running")
-    });
-    let has_streaming = messages
-        .iter()
-        .any(|message| !is_internal_wrapped_message(message) && message.streaming);
-    let has_running_status_row = rows.iter().any(|row| match &row.kind {
-        RowKind::TurnFold { fold } => fold.running,
-        RowKind::TurnSummary { summary } => summary.running,
-        _ => false,
-    });
-    if has_running_status_row {
-        // 运行中轮次已有单行状态行（TurnFold/TurnSummary），不再追加第二行。
-    } else if (transcript.busy || transcript.awaiting_response || transcript.retrying)
-        && !has_running_tool
-        && !has_streaming
-    {
-        rows.push(TranscriptRow {
-            key: "waiting".into(),
-            kind: RowKind::Waiting,
-            fold: None,
-        });
-    } else if live && (has_running_tool || has_streaming) {
-        let start_at = summaries.last().map(|summary| summary.start_at).unwrap_or(now);
+    apply_turn_folds(&mut rows, messages, &summaries, live);
+    // 每轮只有一条状态行：轮末已有 TurnFold/TurnSummary 时不再追加独立行，
+    // 避免运行间隙里多出一行再收回造成列表上下跳。
+    let has_turn_status_row = matches!(
+        rows.last().map(|row| &row.kind),
+        Some(RowKind::TurnFold { .. } | RowKind::TurnSummary { .. })
+    );
+    if !has_turn_status_row && live {
+        let start_at = summaries
+            .last()
+            .map(|summary| summary.start_at)
+            .filter(|start_at| *start_at > 0)
+            .or_else(|| {
+                messages
+                    .last()
+                    .map(|message| message.created_at)
+                    .filter(|start_at| *start_at > 0)
+            })
+            .unwrap_or(0);
         rows.push(TranscriptRow {
             key: "running-status".into(),
             kind: RowKind::RunningStatus { start_at },
@@ -809,6 +817,7 @@ fn apply_turn_folds(
     rows: &mut Vec<TranscriptRow>,
     messages: &[TranscriptMessage],
     summaries: &[TurnSummary],
+    session_live: bool,
 ) {
     let summary_by_question: HashMap<&str, &TurnSummary> = summaries
         .iter()
@@ -840,7 +849,10 @@ fn apply_turn_folds(
         let Some(summary) = summary_by_question.get(question.id.as_str()).copied() else {
             continue;
         };
-        let running = summary.running;
+        // 会话仍在运行时，最后一轮视为进行中：消息 streaming/tool_status 在工具间隙
+        // 会瞬时为 false，直接跟随它会让整轮过程在运行中反复自动收起/展开。
+        // 会话空闲（真正完成）后 running 变回 false，按「回答完成后折叠」收起。
+        let running = summary.running || (session_live && turn_index + 1 == user_rows.len());
         let final_row = rows[start..end]
             .iter()
             .rposition(|row| matches!(&row.kind, RowKind::Assistant { tools, .. } if tools.is_empty()))
@@ -943,7 +955,6 @@ fn extra_row(kind: RowKind, messages: &[TranscriptMessage]) -> TranscriptRow {
             .first()
             .and_then(|index| messages.get(*index))
             .map_or_else(|| "tools:unknown".into(), |message| format!("tools:{}", message.id)),
-        RowKind::Waiting => "waiting".into(),
         RowKind::TurnFold { fold } => fold.key.clone(),
         RowKind::RunningStatus { .. } => "running-status".into(),
     };
@@ -1334,6 +1345,32 @@ mod tests {
     }
 
     #[test]
+    fn details_default_expands_only_when_not_forced_and_respects_block_default() {
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &Transcript::default());
+        assert!(!store.details_expanded(), "默认偏好为收起");
+        // 未设置展开偏好时，显式默认 true（运行中思考 / 完全不折叠）仍然展开。
+        assert!(store.is_expanded_with_default("s1", "think:t1", true));
+        assert!(!store.is_expanded_with_default("s1", "think:t1", false));
+
+        assert!(store.set_details_default_expanded(true));
+        assert!(!store.set_details_default_expanded(true), "重复设置不算变化");
+        assert!(store.details_expanded());
+        // 显式默认 true（运行中思考/工具组）不受详情默认收起偏好压制。
+        assert!(store.is_expanded_with_default("s1", "think:t1", true));
+        assert!(store.is_expanded_with_default("s1", "group:g1", true));
+        // 会话级强制（全部收起）优先于设置偏好。
+        store.set_force_expanded("s1", Some(false));
+        assert!(!store.is_expanded_with_default("s1", "think:t1", false));
+        assert!(!store.is_expanded_with_default("s1", "group:g1", false));
+        assert!(!store.details_expanded());
+        // 正文折叠与轮次外壳不受详情默认状态影响。
+        store.set_force_expanded("s1", None);
+        assert!(!store.is_expanded_with_default("s1", "md:m1", false));
+        assert!(!store.is_expanded_with_default("s1", "fold:q1", false));
+    }
+
+    #[test]
     fn details_force_skips_turn_folds_and_markdown_and_clears_manual_details() {
         let mut store = TranscriptStore::new();
         store.sync("s1", &Transcript::default());
@@ -1361,18 +1398,46 @@ mod tests {
     }
 
     #[test]
-    fn waiting_row_appears_while_awaiting() {
+    fn running_status_row_appears_while_awaiting() {
         let mut transcript = Transcript::default();
         transcript.messages = vec![message("u1", "user", "hi")];
         transcript.awaiting_response = true;
         let mut store = TranscriptStore::new();
         store.sync("s1", &transcript);
-        assert!(matches!(store.rows().last().unwrap().kind, RowKind::Waiting));
+        assert!(matches!(
+            store.rows().last().unwrap().kind,
+            RowKind::RunningStatus { .. }
+        ));
         transcript.awaiting_response = false;
         transcript.revision += 1;
         let sync = store.sync("s1", &transcript);
         assert!(sync.patch.is_some());
-        assert!(!matches!(store.rows().last().unwrap().kind, RowKind::Waiting));
+        assert!(!matches!(
+            store.rows().last().unwrap().kind,
+            RowKind::RunningStatus { .. }
+        ));
+    }
+
+    #[test]
+    fn turn_status_row_is_the_only_running_row() {
+        let mut transcript = Transcript::default();
+        let mut user = message("u1", "user", "问");
+        user.created_at = 1_000;
+        let mut reply = message("a1", "assistant", "答");
+        reply.created_at = 1_100;
+        reply.completed_at = Some(1_200);
+        transcript.messages = vec![user, reply];
+        transcript.awaiting_response = true;
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert!(matches!(
+            store.rows().last().unwrap().kind,
+            RowKind::TurnSummary { .. }
+        ));
+        assert!(!store
+            .rows()
+            .iter()
+            .any(|row| matches!(row.kind, RowKind::RunningStatus { .. })));
     }
 
     #[test]
@@ -1411,6 +1476,43 @@ mod tests {
             .rows()
             .iter()
             .any(|row| matches!(row.kind, RowKind::ToolGroup { .. })));
+    }
+
+    #[test]
+    fn 运行中工具间隙最后一轮不自动收起() {
+        let mut transcript = Transcript::default();
+        transcript.busy = true;
+        let mut user = message("u1", "user", "问");
+        user.created_at = 1_000;
+        let mut tool = message("t1", "tool", "");
+        tool.tool_name = Some("read".into());
+        tool.tool_status = Some("success".into());
+        tool.created_at = 1_100;
+        let mut reply = message("a1", "assistant", "答");
+        reply.created_at = 1_200;
+        reply.completed_at = Some(1_300);
+        transcript.messages = vec![user, tool, reply];
+        let fold_running = |store: &TranscriptStore| {
+            store
+                .rows()
+                .iter()
+                .find_map(|row| match &row.kind {
+                    RowKind::TurnFold { fold } => Some(fold.running),
+                    _ => None,
+                })
+                .expect("有过程的轮次应生成折叠摘要行")
+        };
+        let mut store = TranscriptStore::new();
+        store.sync("s1", &transcript);
+        assert!(
+            fold_running(&store),
+            "会话运行中即使工具间隙无 streaming/running 消息，最后一轮也应保持运行中不收起"
+        );
+
+        transcript.busy = false;
+        transcript.revision += 1;
+        store.sync("s1", &transcript);
+        assert!(!fold_running(&store), "会话空闲后轮次完成，按默认收起");
     }
 
     #[test]

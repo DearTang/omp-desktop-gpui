@@ -261,6 +261,7 @@ pub fn render_status_bar(
         context_open,
         capability_open,
         fast,
+        safety,
         compaction,
         readouts,
         status,
@@ -365,6 +366,7 @@ pub fn render_status_bar(
             wb.context_open,
             wb.capability_open,
             wb.active_fast_mode(),
+            safety_chip(wb.mode_label()),
             compaction,
             readouts,
             status,
@@ -554,6 +556,20 @@ pub fn render_status_bar(
                     .text_xs()
                     .text_color(p.accent)
                     .child("极速模式"),
+            )
+        })
+        .when_some(safety, |this, (label, detail, warn)| {
+            this.child(
+                MyTooltip::new("transcript-safety-tip", detail).child(
+                    div()
+                        .id("transcript-safety-chip")
+                        .test_support()
+                        .px_1p5()
+                        .rounded(px(4.0))
+                        .text_xs()
+                        .text_color(if warn { p.warning_text } else { p.text_secondary })
+                        .child(label),
+                ),
             )
         })
         .when(retry_active, |this| {
@@ -800,6 +816,28 @@ pub fn render_status_bar(
     bar.into_any_element()
 }
 
+/// 审批档位芯片：模式 → (标签, 说明, 是否高风险强调)；未知模式不显示。
+pub(crate) fn safety_chip(mode_label: &str) -> Option<(&'static str, &'static str, bool)> {
+    match crate::workbench::approval_mode(mode_label)? {
+        "always-ask" => Some((
+            "审批：逐项确认",
+            "写入与危险命令前逐项确认（规划 / 确认模式）",
+            false,
+        )),
+        "write" => Some((
+            "审批：编辑自动",
+            "允许直接编辑文件，危险命令仍需确认（编辑模式）",
+            false,
+        )),
+        "yolo" => Some((
+            "审批：完全访问",
+            "完全访问档：直接执行任务与必要命令，不再请求确认（完全模式）",
+            true,
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +920,17 @@ mod tests {
         ));
         transcript.history_window_trimmed = false;
         assert!(history_chip(&transcript).is_none());
+    }
+
+    #[test]
+    fn 审批档位芯片覆盖四种模式并标出完全访问风险() {
+        assert_eq!(safety_chip("规划").map(|chip| chip.0), Some("审批：逐项确认"));
+        assert_eq!(safety_chip("确认").map(|chip| chip.0), Some("审批：逐项确认"));
+        assert_eq!(safety_chip("编辑").map(|chip| chip.0), Some("审批：编辑自动"));
+        let yolo = safety_chip("完全").expect("完全模式必须有芯片");
+        assert_eq!(yolo.0, "审批：完全访问");
+        assert!(yolo.2, "完全访问档必须用风险色强调");
+        assert!(safety_chip("未知").is_none());
     }
 
     #[test]

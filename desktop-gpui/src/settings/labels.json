@@ -491,9 +491,9 @@
     "自动更新",
     "Automatic updates"
   ],
-  "workspace.ompConfig.taskConcurrency": [
-    "任务并发数",
-    "Task concurrency"
+  "general.runtime.subagentMaxConcurrency": [
+    "子智能体并发上限（默认 5）",
+    "Subagent concurrency limit (default 5)"
   ],
   "workspace.ompConfig.taskPerCallModel": [
     "单次任务模型",

@@ -367,6 +367,11 @@ pub enum Update {
         request: Value,
         received_at_ms: i64,
     },
+    /// 引擎侧撤销了一个待确认请求（扩展 UI 请求超时或被取消）：界面据此收起对应弹窗。
+    ApprovalCancelled {
+        task_id: String,
+        request_id: String,
+    },
     SessionCreated {
         task_id: String,
         session: SessionMeta,
@@ -3691,6 +3696,28 @@ impl Actor {
                         .get("method")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    // `cancel` 是引擎收回待确认请求的单向通知（targetId 指向原请求），
+                    // 不是新的弹窗请求：按 targetId 出队并让界面收起对应弹窗，不回响应。
+                    if method == "cancel" {
+                        let target_id = value
+                            .get("targetId")
+                            .or_else(|| value.get("target_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        log::debug!(
+                            "扩展 UI 取消帧 tab={tab_id} request_id={request_id} target_id={target_id}"
+                        );
+                        if !target_id.is_empty() {
+                            if let Some(pending) = self.approvals.remove(&target_id) {
+                                let _ = self.updates.send(Update::ApprovalCancelled {
+                                    task_id: pending.task_id,
+                                    request_id: target_id,
+                                });
+                            }
+                        }
+                        return;
+                    }
                     let yolo = self.session_modes.get(&tab_id).map(String::as_str) == Some("yolo")
                         || self
                             .identities
@@ -3742,6 +3769,17 @@ impl Actor {
                             serde_json::json!({"confirmed": true})
                         };
                         let _ = self.respond_ui(&tab_id, &request_id, &fields);
+                        return;
+                    }
+                    // 只有六类弹窗方法进队列：setTitle / set_editor_text 等单向通知与未来未知
+                    // 方法不能落进确认弹窗兜底（会渲染成空白「OMP 请求确认」）。
+                    if !matches!(
+                        method,
+                        "select" | "confirm" | "input" | "editor" | "ask" | "form"
+                    ) {
+                        log::debug!(
+                            "忽略非弹窗扩展 UI 请求 tab={tab_id} request_id={request_id} method={method}"
+                        );
                         return;
                     }
                     let received_at_ms = std::time::SystemTime::now()
@@ -3849,6 +3887,8 @@ impl Actor {
                             .get(&tab_id)
                             .cloned()
                             .unwrap_or_else(|| tab_id.clone());
+                        self.dirty_publish.remove(&tab_id);
+                        self.publish(&tab_id);
                         let _ = self.updates.send(Update::TurnFinished { task_id });
                     }
                     self.finish_management_run(&tab_id, true, "");
@@ -3922,6 +3962,10 @@ impl Actor {
                         self.set_run_state(&tab_id, false, Some(reason));
                     }
                     if self.active_turns.remove(&tab_id) {
+                        // 先发布转录再发回合结束：通知分级读 last_stop_reason，
+                        // 不能让它落在 80ms 节流窗口后面读到上一回合。
+                        self.dirty_publish.remove(&tab_id);
+                        self.publish(&tab_id);
                         let _ = self.updates.send(Update::TurnFinished { task_id });
                     }
                     let settings = self.reliability.clone();
@@ -5749,6 +5793,62 @@ mod tests {
             update,
             Update::ExtensionNotice { text, .. } if text == "test"
         )));
+    }
+
+    #[test]
+    fn cancel_frame_withdraws_pending_approval_and_unknown_methods_are_ignored() {
+        let (mut actor, _dirs, _temp, mut updates) = actor_with_updates();
+        let tab_id = "gpui-new-cancel";
+        actor.tabs.insert(tab_id.into(), tab_id.into());
+        actor
+            .transcripts
+            .insert(tab_id.into(), Transcript::default());
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type": "extension_ui_request",
+                "id": "req-1",
+                "method": "select",
+                "title": "允许修改项目外文件？",
+                "options": ["仅允许本次", "拒绝"]
+            }),
+        );
+        assert!(actor.approvals.contains_key("req-1"));
+        updates.try_iter().for_each(drop);
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type": "extension_ui_request",
+                "id": "cancel-1",
+                "method": "cancel",
+                "targetId": "req-1"
+            }),
+        );
+        assert!(actor.approvals.is_empty());
+        let cancelled: Vec<Update> = updates.try_iter().collect();
+        assert!(cancelled.iter().any(|update| matches!(
+            update,
+            Update::ApprovalCancelled { request_id, .. } if request_id == "req-1"
+        )));
+        assert!(!cancelled
+            .iter()
+            .any(|update| matches!(update, Update::Approval { .. })));
+        apply_frame(
+            &mut actor,
+            tab_id,
+            serde_json::json!({
+                "type": "extension_ui_request",
+                "id": "title-1",
+                "method": "setTitle",
+                "title": "x"
+            }),
+        );
+        assert!(actor.approvals.is_empty());
+        assert!(!updates
+            .try_iter()
+            .any(|update| matches!(update, Update::Approval { .. })));
     }
 
     #[test]

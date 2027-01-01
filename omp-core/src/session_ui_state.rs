@@ -10,7 +10,7 @@ pub const MAX_SESSION_UI: usize = 20;
 /// 标签条规范顺序：标签位置固定，不随打开先后跳动。
 pub const SIDE_PANEL_ORDER: [&str; 6] = ["agents", "terminal", "files", "changes", "git", "preview"];
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionUiState {
     pub btw_open: bool,
     pub subagents_open: bool,
@@ -43,6 +43,46 @@ pub struct SessionUiState {
     pub info_open: bool,
     pub prose_only: bool,
     pub plan_notes: HashMap<String, PlanAnnotationDraft>,
+}
+
+// 与 Tauri `session-ui-state.ts` defaults() 一致：任务（进程）组与子智能体默认展开，
+// 终端与「我的终端」默认收起。放在 Default 而不是首次渲染时补丁，否则条目被其它
+// 界面操作先创建（默认全 false）时，任务列表就默认折叠了。
+impl Default for SessionUiState {
+    fn default() -> Self {
+        Self {
+            btw_open: false,
+            subagents_open: false,
+            memories_open: false,
+            history_open: false,
+            context_panel_open: false,
+            capability_panel_open: false,
+            hud_collapsed: false,
+            hud_proc_open: true,
+            hud_terminal_open: false,
+            hud_agents_open: true,
+            hud_my_terminal_open: false,
+            focused_agent_id: None,
+            side_tabs: Vec::new(),
+            side_tab: None,
+            preview_url: String::new(),
+            preview_screenshot: None,
+            focused_run_id: None,
+            focused_file_path: None,
+            focused_file_root: None,
+            focused_file_line: None,
+            focused_file_end_line: None,
+            change_preselect: Vec::new(),
+            change_request: None,
+            file_draft_dirty: false,
+            selected_subagent_id: None,
+            force_expanded: None,
+            info_bar_expanded: None,
+            info_open: false,
+            prose_only: false,
+            plan_notes: HashMap::new(),
+        }
+    }
 }
 
 /// 打开（或激活）侧栏标签：已打开只切激活，否则按规范顺序插入。
@@ -204,6 +244,16 @@ mod tests {
         assert_eq!(registry.peek("real").unwrap().side_tab.as_deref(), Some("git"));
         registry.discard("real");
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn default_opens_hud_task_and_agent_sections() {
+        let state = SessionUiState::default();
+        assert!(state.hud_proc_open);
+        assert!(state.hud_agents_open);
+        assert!(!state.hud_collapsed);
+        assert!(!state.hud_terminal_open);
+        assert!(!state.hud_my_terminal_open);
     }
 
     #[test]

@@ -1608,6 +1608,34 @@ impl Render for FilePreviewPanel {
                             .child(path.clone()),
                     )
                     .child(
+                        my_gpui_kit::MyButton::new("file-preview-open-default")
+                            .label("用默认程序打开")
+                            .ghost()
+                            .small()
+                            .on_click({
+                                let path = path.clone();
+                                move |_, cx| {
+                                    if let Err(error) = open_with_default_app(&path) {
+                                        my_gpui_kit::services::toast_error(cx, error);
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("file-preview-open-code")
+                            .label("用 VS Code 打开")
+                            .ghost()
+                            .small()
+                            .on_click({
+                                let path = path.clone();
+                                move |_, cx| {
+                                    if let Err(error) = crate::app::open_in_vs_code_path(&path) {
+                                        my_gpui_kit::services::toast_error(cx, error);
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
                         my_gpui_kit::MyButton::new("file-preview-reveal")
                             .label("在文件管理器中显示")
                             .ghost()
@@ -1817,6 +1845,12 @@ mod tests {
         let lines: String = (1..=120).map(|index| format!("line {index}\n")).collect();
         std::fs::write(&text_file, lines).unwrap();
         set_preview(cx, text_file.to_string_lossy().into_owned());
+        cx.update_window(window, |_, window, _| {
+            assert!(window.try_find("file-preview-open-default").is_some());
+            assert!(window.try_find("file-preview-open-code").is_some());
+            assert!(window.try_find("file-preview-reveal").is_some());
+        })
+        .unwrap();
         let line5_before = cx
             .update_window(window, |_, window, _| {
                 assert!(window.try_find("file-preview-line-5").is_some());

@@ -15,9 +15,10 @@
  *   3. 仓库根 .gitee-token.json 的 access_token 字段
  * 任何路径都不得把 token 值打印或写进报错。
  */
-import { createHash } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -62,6 +63,49 @@ export function buildChecksumText(entries) {
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
+}
+
+/** 从私钥导出与客户端内置格式相同的 32 字节 ed25519 公钥（base64）。 */
+export function signingPublicKeyB64(privateKeyPem) {
+  const der = createPublicKey(createPrivateKey(privateKeyPem)).export({ type: 'spki', format: 'der' })
+  return Buffer.from(der).subarray(-32).toString('base64')
+}
+
+/** 用 ed25519 私钥对清单原文签名，返回 base64（签名对象是清单 UTF-8 字节）。 */
+export function signChecksums(manifestText, privateKeyPemOrKey) {
+  const key =
+    typeof privateKeyPemOrKey === 'string' ? createPrivateKey(privateKeyPemOrKey) : privateKeyPemOrKey
+  return signEd25519(null, Buffer.from(manifestText, 'utf8'), key).toString('base64')
+}
+
+/**
+ * 签名私钥来源：`$OMP_UPDATE_SIGNING_KEY`（PEM 内容）> `$OMP_UPDATE_SIGNING_KEY_FILE`
+ * > `~/.omp-update-key.pem`。都没有时返回 null，由调用方告警。
+ */
+export function resolveSigningKey() {
+  const inline = process.env.OMP_UPDATE_SIGNING_KEY?.trim()
+  if (inline) return inline
+  const filePath =
+    process.env.OMP_UPDATE_SIGNING_KEY_FILE?.trim() || join(homedir(), '.omp-update-key.pem')
+  if (!existsSync(filePath)) return null
+  return readFileSync(filePath, 'utf8')
+}
+
+/**
+ * 生成 `SHA256SUMS.sig` 内容；无私钥返回 null。
+ * 私钥导出的公钥必须与 `omp-core/update_pubkey.txt` 一致，否则签发后客户端会拒绝整个 release。
+ */
+export function signReleaseChecksums(
+  checksumText,
+  { privateKeyPem = resolveSigningKey(), pubkeyPath = join(ROOT, 'omp-core', 'update_pubkey.txt') } = {},
+) {
+  if (!privateKeyPem) return null
+  const publicKeyB64 = signingPublicKeyB64(privateKeyPem)
+  const pinned = existsSync(pubkeyPath) ? readFileSync(pubkeyPath, 'utf8').trim() : ''
+  if (publicKeyB64 !== pinned) {
+    throw new Error('更新签名私钥与 omp-core/update_pubkey.txt 不匹配：签发后客户端会拒绝整个 release')
+  }
+  return { signature: `${signChecksums(checksumText, privateKeyPem)}\n` }
 }
 
 function resolveToken() {
@@ -251,10 +295,23 @@ async function main(argv = process.argv.slice(2)) {
     { name: basename(installer), sha256: sha256(exeData) },
     { name: basename(zipPath), sha256: sha256(zipData) },
   ])
+  const signed = signReleaseChecksums(checksumText)
+  if (!signed) {
+    console.warn(
+      '[publish] 未找到更新签名私钥（$OMP_UPDATE_SIGNING_KEY / $OMP_UPDATE_SIGNING_KEY_FILE / ~/.omp-update-key.pem）',
+    )
+    console.warn('[publish] 本次不生成 SHA256SUMS.sig：客户端会拒绝自动更新（手动下载安装包不受影响）')
+  }
   await uploadAttachment(token, releaseId, { name: basename(installer), data: exeData })
   await uploadAttachment(token, releaseId, { name: basename(zipPath), data: zipData })
   // 清单最后传：中途失败时不会出现「清单指向不存在的包」。
   await uploadAttachment(token, releaseId, { name: 'SHA256SUMS', data: Buffer.from(checksumText, 'utf8') })
+  if (signed) {
+    await uploadAttachment(token, releaseId, {
+      name: 'SHA256SUMS.sig',
+      data: Buffer.from(signed.signature, 'utf8'),
+    })
+  }
   console.log(`=== 完成: https://gitee.com/${OWNER}/${REPO}/releases/tag/${tag} ===`)
 }
 

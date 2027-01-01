@@ -1,10 +1,10 @@
 # 16 · 设置中心重设计规范
 
 > 本文是设置中心信息架构与交互的**单一权威**。桌面端重建为 GPUI 原生应用时按本文施工；
-> 字段归属的唯一事实源是 `src/config/settings-fields.json`（由 `scripts/gen-settings-fields.mjs` 生成，
-> `tests/settings-field-metadata.test.ts` 守双向覆盖）。GPUI 侧副本为
-> `desktop-gpui/src/settings/settings-fields.json`，已按 2026-12-24 决定移除桌宠字段（35 页 148 字段），
-> 与冻结 Tauri 快照的 150 字段不同。
+> 本仓字段元数据唯一事实源是 `desktop-gpui/src/settings/settings-fields.json`（当前 35 页 155 字段）；
+> `src/config/settings-fields.json`、`scripts/gen-settings-fields.mjs`、`tests/settings-field-metadata.test.ts`
+> 属冻结 Tauri 快照 `reference/tauri-4f710ca/` 的历史路径，不在本仓。
+> 已按 2026-12-24 决定移除桌宠字段（当时 35 页 148 字段），此后新增字段至 155。
 >
 > 状态：v1（2026-12-19）。对应实施计划「阶段 3：设置中心重建」。
 
@@ -231,7 +231,7 @@ GPUI 侧的 `MySettingsPanel` 只支持单级分区列表，装不下两级，�
 
 ### 5.1 字段元数据表
 
-唯一事实源：`src/config/settings-fields.json`。GPUI 副本 `desktop-gpui/src/settings/settings-fields.json` 已移除桌宠字段（148 字段）。
+唯一事实源：`desktop-gpui/src/settings/settings-fields.json`（本仓；当前 155 字段）。`src/config/settings-fields.json` 属冻结 Tauri 快照。
 
 ```jsonc
 {

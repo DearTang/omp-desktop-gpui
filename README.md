@@ -10,16 +10,17 @@ omp 编码代理桌面客户端的原生 GPUI 实现，独立于 Tauri 版 `ompD
 ## 当前状态
 
 - 版本线：`desktop-gpui/Cargo.toml` 的 `package.version`（独立于 Tauri 版）。
-- 版本 `2.21.1` 起仍处于迁移收口阶段：核心会话/设置/工作台已可用，
-  部分能力（远程 relay、Hermes、内嵌浏览器预览等）为已知降级，见
+- 当前版本 `2.24.0`（唯一来源 `desktop-gpui/Cargo.toml`），处于迁移收口阶段：核心会话/设置/工作台已可用，
+  部分能力（远程 relay、Hermes 网关、内嵌浏览器预览等）为已知降级，见
   `docs/23-gpui-migration-method.md` §6 与 `docs/28-gpui-optimization-plan.md`。
 - 功能台账与真机 QA 清单：`docs/20-gpui-feature-inventory.md`、`docs/manual-qa.json`。
+- 文档总索引：`docs/README.md`（分类、维护方式、维护命令）。
 
 ## 结构
 
 - `omp-core/` — 与 UI 无关的会话/进程/文件/计划/统计核心逻辑（库）。
 - `desktop-gpui/` — GPUI 原生桌面壳（二进制 `desktop-gpui`）。
-- `docs/` — 迁移基线与真机测试台账（`docs/manual-qa.json` 为真相，`docs/15-manual-qa.md` 由它生成）。
+- `docs/` — 设计、契约、台账与验收文档（索引 `docs/README.md`；`docs/manual-qa.json` 为真机 QA 真相，`docs/15-manual-qa.md` 由它生成）。
 - `scripts/` — 测试包打包、真机测试、影子验收脚本。
 
 ## 构建与测试
@@ -38,6 +39,7 @@ cargo test -p desktop-gpui --test status_window
 - 打包测试渠道 NSIS 安装包：`pnpm gpui:build:installer`（先出测试包，再用 makensis 生成 `*-setup.exe`；makensis 取 `MAKENSIS` 环境变量或 tauri 缓存的 NSIS，图标用 `desktop-gpui/icons/icon.ico`）。
 - 真机测试台账：`pnpm test:manual -- --json`，记录用 `pnpm test:manual -- record ...`，改完 JSON 跑 `pnpm test:manual:sync` 重新生成 Markdown。
 - 脚本单测：`pnpm test:scripts`。
+- 文档一致性门禁：`pnpm doc:check`。
 
 ## 与 Tauri 版的关系
 

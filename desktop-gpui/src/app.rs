@@ -30,18 +30,46 @@ pub(crate) fn open_path(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn open_with_vs_code(target: &str, goto_line: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // 路径经环境变量传给 cmd 且只展开一次：引号保护 `&`/`^`/`()`，
+    // 展开后的值不再被 cmd 二次解析，避免仓库里 `a&calc.exe` 这类文件名执行命令。
+    // `/S /C "..."` 整体加引号，保留参数里的双引号（cmd /S 会剥去最外层一对引号）。
+    let args = if goto_line {
+        "/S /C \"code -g \"%OMP_VSCODE_TARGET%\"\""
+    } else {
+        "/S /C \"code \"%OMP_VSCODE_TARGET%\"\""
+    };
+    std::process::Command::new("cmd")
+        .env("OMP_VSCODE_TARGET", target)
+        .raw_arg(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("用 VS Code 打开失败：{error}"))
+}
+
 fn open_in_vs_code(cwd: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "code", cwd])
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("用 VS Code 打开目录失败：{error}"))
+        open_with_vs_code(cwd, false)
     }
     #[cfg(not(windows))]
     {
         let _ = cwd;
+        Ok(())
+    }
+}
+
+/// 用 VS Code 打开单个文件（`code -g <path>` 直接定位到该文件）。
+pub(crate) fn open_in_vs_code_path(path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        open_with_vs_code(path, true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
         Ok(())
     }
 }
@@ -266,33 +294,79 @@ impl OmpDesktopApp {
             return;
         };
         let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
+        let shift = event.keystroke.modifiers.shift;
         let key = event.keystroke.key.as_str();
         let composing = workbench
             .read(cx)
             .composer
             .as_ref()
             .is_some_and(|input| input.read(cx).is_composing());
+        // 快捷键录制：设置页等待下一次按键时，Esc 取消，其余组合写入绑定并消费事件。
+        if let Some(settings) = self.settings.clone() {
+            if let Some(recording_key) = settings.read(cx).shortcut_recording.clone() {
+                if key == "escape" {
+                    settings.update(cx, |state, cx| state.cancel_shortcut_recording(cx));
+                } else if let Some(chord) =
+                    crate::shortcut_keys::format_chord(ctrl, alt, shift, key)
+                {
+                    settings.update(cx, |state, cx| {
+                        state.finish_shortcut_recording(&recording_key, chord, cx)
+                    });
+                }
+                return;
+            }
+        }
+        let shortcuts = self
+            .settings
+            .as_ref()
+            .map(|settings| settings.read(cx).values.shortcuts.clone())
+            .unwrap_or_default();
         if workbench.read(cx).palette_open {
-            if crate::workbench::palette_close_shortcut(ctrl, key, composing) {
+            if crate::workbench::palette_close_shortcut(
+                &shortcuts, ctrl, alt, shift, key, composing,
+            ) {
                 workbench.update(cx, |wb, cx| wb.close_command_palette(window, cx));
             }
             return;
         }
-        // 字号快捷键：Ctrl + - / Ctrl + = / Ctrl + 0。
-        // 作用域按鼠标最后落点分流（应用 / 终端 / 会话）。
-        if ctrl && !event.keystroke.modifiers.alt {
-            if let Some(delta) = crate::font_size::font_size_shortcut_delta(key) {
+        // 快捷键来自设置（可录制）；作用域按鼠标最后落点分流（应用 / 终端 / 会话）。
+        use crate::shortcut_keys::{shortcut_action, ShortcutAction};
+        match shortcut_action(&shortcuts, ctrl, alt, shift, key, composing) {
+            Some(ShortcutAction::FontIncrease) => {
                 let target = workbench.read(cx).resolve_font_size_target();
-                workbench.update(cx, |wb, cx| wb.adjust_font_size(target, delta, false, cx));
+                workbench.update(cx, |wb, cx| {
+                    wb.adjust_font_size(
+                        target,
+                        crate::font_size::FONT_SIZE_STEP_PX,
+                        false,
+                        cx,
+                    )
+                });
                 return;
             }
-            if key == "0" {
+            Some(ShortcutAction::FontDecrease) => {
+                let target = workbench.read(cx).resolve_font_size_target();
+                workbench.update(cx, |wb, cx| {
+                    wb.adjust_font_size(
+                        target,
+                        -crate::font_size::FONT_SIZE_STEP_PX,
+                        false,
+                        cx,
+                    )
+                });
+                return;
+            }
+            Some(ShortcutAction::FontReset) => {
                 let target = workbench.read(cx).resolve_font_size_target();
                 workbench.update(cx, |wb, cx| wb.adjust_font_size(target, 0.0, true, cx));
                 return;
             }
+            _ => {}
         }
-        if let Some(event) = crate::workbench::workbench_shortcut_event(ctrl, key, composing) {
+        if let Some(event) = crate::workbench::workbench_shortcut_event(
+            &shortcuts, ctrl, alt, shift, key, composing,
+        ) {
             workbench.update(cx, |_, cx| cx.emit(event));
         }
     }
@@ -314,6 +388,9 @@ impl OmpDesktopApp {
         let t = std::time::Instant::now();
         let settings = cx.new(|_| crate::settings::state::SettingsState::new(dirs.clone(), status.clone()));
         log::info!("启动计时：SettingsState::new {}ms", t.elapsed().as_millis());
+        if !cfg!(test) {
+            omp_core::autostart::bootstrap(crate::APP_TITLE);
+        }
         let quota_store = cx.new(|_| crate::quota_store::QuotaStore::new(dirs.clone()));
         let values = settings.read(cx).values.clone();
         let t = std::time::Instant::now();
@@ -690,6 +767,15 @@ impl Render for OmpDesktopApp {
                     if matches!(event, crate::settings::state::SettingsEvent::Back) {
                         app.settings_page_open = false;
                         cx.notify();
+                        return;
+                    }
+                    if matches!(
+                        event,
+                        crate::settings::state::SettingsEvent::ModelsChanged
+                    ) {
+                        if let Some(workbench) = &app.workbench {
+                            workbench.update(cx, |wb, cx| wb.reload_model_providers(cx));
+                        }
                         return;
                     }
                     if let crate::settings::state::SettingsEvent::RpcRequest {
@@ -1218,7 +1304,7 @@ impl OmpDesktopApp {
         cx: &mut Context<Self>,
     ) {
         use crate::workbench::UiEvent as E;
-        if let E::TurnFinished(_) = &event {
+        if let E::TurnFinished(task_id) = &event {
             let enabled = self
                 .settings
                 .as_ref()
@@ -1226,7 +1312,35 @@ impl OmpDesktopApp {
                 .read(cx)
                 .values
                 .done_notice_enabled;
-            crate::completion_notice::notify_if_needed(enabled, window.is_window_active(), window);
+            let (failed, context) = self
+                .workbench
+                .as_ref()
+                .map(|workbench| {
+                    let workbench = workbench.read(cx);
+                    let failed = workbench.turn_failed(task_id);
+                    let context = workbench
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == *task_id)
+                        .map(|session| {
+                            let title = session.title.trim();
+                            if title.is_empty() {
+                                session.id.clone()
+                            } else {
+                                title.to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    (failed, context)
+                })
+                .unwrap_or((false, String::new()));
+            crate::notification_center::notify_turn_finished(
+                enabled,
+                window.is_window_active(),
+                failed,
+                &context,
+                window,
+            );
             return;
         }
         if let E::RpcDiagnostics {
@@ -1818,6 +1932,44 @@ impl OmpDesktopApp {
                     },
                 );
                 // toast 服务只改全局 overlay 状态、不主动通知视图；不重绘会看不到卡片。
+                cx.notify();
+            }
+            E::SessionAwaitingInput { task_id, title } => {
+                let workbench = workbench.clone();
+                let task_id = task_id.clone();
+                let title = title.clone();
+                let label = if title.trim().is_empty() {
+                    "会话".to_string()
+                } else {
+                    format!("「{}」", title.trim())
+                };
+                my_gpui_kit::services::toast(
+                    cx,
+                    format!("{label}等待你的确认"),
+                    my_gpui_kit::services::ToastOptions {
+                        kind: Some(my_gpui_kit::services::FeedbackKind::Warning),
+                        dedupe_key: Some(format!("session-awaiting-{task_id}").into()),
+                        duration_ms: Some(10_000),
+                        action: Some(my_gpui_kit::services::FeedbackAction {
+                            label: "打开会话".into(),
+                            handler: std::rc::Rc::new(move |_, cx| {
+                                let task_id = task_id.clone();
+                                workbench.update(cx, |wb, cx| wb.open_session_by_id(&task_id, cx));
+                            }),
+                        }),
+                        closable: Some(true),
+                    },
+                );
+                if let Some(settings) = &self.settings {
+                    let enabled = settings.read(cx).values.done_notice_enabled;
+                    crate::notification_center::notify_event(
+                        crate::notification_center::NotificationKind::WaitingApproval,
+                        enabled,
+                        window.is_window_active(),
+                        &title,
+                        window,
+                    );
+                }
                 cx.notify();
             }
             E::OpenFolder | E::OpenInVsCode => {

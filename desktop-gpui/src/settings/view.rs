@@ -1,6 +1,6 @@
 use my_gpui_kit::{
     div, prelude::FluentBuilder as _, px, App, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, Styled as _, TestSupportExt as _, Window,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 
 use super::{
@@ -711,28 +711,55 @@ pub fn render_field(
             " GB",
             &p,
         ),
+        "general.runtime.subagentMaxConcurrency" => slider_control(
+            state,
+            &entity,
+            id,
+            state.subagent_max_concurrency as f64,
+            1.0,
+            64.0,
+            1.0,
+            " 个",
+            &p,
+        ),
         "general.shortcuts.search"
         | "general.shortcuts.newSession"
         | "general.shortcuts.fontIncrease"
         | "general.shortcuts.fontDecrease"
         | "general.shortcuts.fontReset" => {
-            let key = id.trim_start_matches("general.shortcuts.");
-            let binding = state
-                .values
-                .shortcuts
-                .get(key)
-                .cloned()
-                .unwrap_or_else(|| default_shortcut(key).to_string());
+            let key = id.trim_start_matches("general.shortcuts.").to_string();
+            let recording = state.shortcut_recording.as_deref() == Some(key.as_str());
+            let binding = if recording {
+                "按下新快捷键…（Esc 取消）".to_string()
+            } else {
+                state
+                    .values
+                    .shortcuts
+                    .get(&key)
+                    .cloned()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| default_shortcut(&key).to_string())
+            };
+            let click_entity = entity.clone();
+            let click_key = key.clone();
             div()
                 .id(format!("setting-shortcut-{key}"))
-                .test_support()
                 .px_3()
                 .py_1()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(p.border_strong)
+                .border_color(if recording { p.accent } else { p.border_strong })
                 .text_xs()
+                .cursor_pointer()
                 .child(binding)
+                .on_click(move |_, _, cx| {
+                    if let Some(entity) = click_entity.upgrade() {
+                        entity.update(cx, |state, cx| {
+                            state.begin_shortcut_recording(click_key.clone(), cx)
+                        });
+                    }
+                })
+                .test_support()
                 .into_any_element()
         }
         "general.privacy.telemetry" => toggle_control(

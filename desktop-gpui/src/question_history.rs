@@ -145,6 +145,9 @@ impl Render for QuestionHistoryDialog {
             .filter(|entries| !entries.is_empty());
         let from_tree = tree_entries.is_some();
         let entries = tree_entries.unwrap_or_else(|| self.entries.clone());
+        let latest_entry_id = entries
+            .last()
+            .map(|entry| (entry.message_id.clone(), entry.created_at, entry.text.clone()));
         let mut body = div()
             .flex()
             .flex_col()
@@ -195,10 +198,14 @@ impl Render for QuestionHistoryDialog {
             let view_jump = view.clone();
             let view_branch = view.clone();
             let view_idle = view.clone();
+            let view_recall = view.clone();
             let text = entry.text.clone();
             let created_at = entry.created_at;
             let branch_text = entry.text.clone();
-            // get_tree 条目的 message_id 即 tree entry id（可作 fork 的 entryId）；本地解析无此语义。
+            let is_latest = latest_entry_id.as_ref().is_some_and(|(id, at, body)| {
+                id == &entry.message_id && *at == entry.created_at && body == &entry.text
+            });
+            // get_tree 条目的 message_id 即 tree entry id（可作 fork / navigate_tree 的 entryId）；本地解析无此语义。
             let fork_entry =
                 (from_tree && !entry.message_id.is_empty()).then(|| entry.message_id.clone());
             let icon_size = px(crate::ui_metrics::icon::BUTTON);
@@ -247,23 +254,59 @@ impl Render for QuestionHistoryDialog {
                 my_gpui_kit::services::copy_text(cx, text.clone());
                 my_gpui_kit::services::toast_success(cx, "已复制");
             });
-            let idle_button = my_gpui_kit::MyIconButton::new(
-                SharedString::from(format!(
-                    "history-idle-{}-{}",
-                    entry.message_id, entry.created_at
-                )),
-                "AlarmClock",
-            )
-            .size(icon_size)
-            .color(p.text_secondary)
-            .label("保存为闲时")
-            .on_click({
-                let workbench = workbench.clone();
-                let text = entry.text.clone();
-                move |_, cx| {
-                    workbench.update(cx, |wb, cx| wb.request_save_idle(text.clone(), cx));
-                    view_idle.update(cx, |_, cx| cx.notify());
-                }
+            let idle_button = is_latest.then(|| {
+                my_gpui_kit::MyIconButton::new(
+                    SharedString::from(format!(
+                        "history-idle-{}-{}",
+                        entry.message_id, entry.created_at
+                    )),
+                    "AlarmClock",
+                )
+                .size(icon_size)
+                .color(p.text_secondary)
+                .label("撤回并添加闲时")
+                .on_click({
+                    let workbench = workbench.clone();
+                    let text = entry.text.clone();
+                    move |_, cx| {
+                        workbench.update(cx, |wb, cx| {
+                            wb.request_save_idle_with_recall(text.clone(), true, cx);
+                        });
+                        view_idle.update(cx, |_, cx| cx.notify());
+                    }
+                })
+            });
+            let recall_button = (is_latest && fork_entry.is_some()).then(|| {
+                let entry_id = fork_entry.clone().unwrap_or_default();
+                my_gpui_kit::MyIconButton::new(
+                    SharedString::from(format!(
+                        "history-recall-{}-{}",
+                        entry.message_id, entry.created_at
+                    )),
+                    "RefreshLeft",
+                )
+                .size(icon_size)
+                .color(p.text_secondary)
+                .label("撤回")
+                .tooltip("撤回该问题并回填输入栏")
+                .on_click(move |_, cx| {
+                    let wb = view_recall.read(cx).workbench.read(cx);
+                    let busy = wb
+                        .active_id
+                        .as_ref()
+                        .is_some_and(|id| wb.is_session_busy(id));
+                    if busy {
+                        my_gpui_kit::services::toast_warning(cx, "等待当前回合结束后再撤回");
+                        return;
+                    }
+                    view_recall.update(cx, |this, cx| {
+                        this.workbench.update(cx, |wb, cx| {
+                            wb.history_open = false;
+                            wb.navigate_tree_from_entry(&entry_id, "app-ui-recall", cx);
+                        });
+                        cx.notify();
+                    });
+                })
             });
             let branch_button = my_gpui_kit::MyIconButton::new(
                 SharedString::from(format!(
@@ -276,12 +319,12 @@ impl Render for QuestionHistoryDialog {
             .color(p.text_secondary)
             .label("从此问题开新分支")
             .on_click(move |_, cx| {
-                // 会话树条目带 entryId 时走 RPC `fork` 开分支；否则保留新建会话草稿降级。
+                // 同文件切分支（navigate_tree，老 omp 自动回退 fork）；无 entryId 时退回新建草稿。
                 if let Some(entry_id) = fork_entry.clone() {
                     view_branch.update(cx, |this, cx| {
                         this.workbench.update(cx, |wb, cx| {
                             wb.history_open = false;
-                            wb.fork_from_entry(&entry_id, cx);
+                            wb.navigate_tree_from_entry(&entry_id, "app-ui-navigate", cx);
                         });
                         cx.notify();
                     });
@@ -352,7 +395,8 @@ impl Render for QuestionHistoryDialog {
                                     .gap_0p5()
                                     .child(jump_button)
                                     .child(copy_button)
-                                    .child(idle_button)
+                                    .children(recall_button)
+                                    .children(idle_button)
                                     .child(branch_button),
                             ),
                     )

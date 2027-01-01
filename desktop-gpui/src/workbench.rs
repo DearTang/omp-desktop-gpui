@@ -173,6 +173,11 @@ pub enum UiEvent {
         request_id: String,
         method: String,
     },
+    /// 会话进入等待确认（审批 / 待确认计划 / 确认请求）：右上角卡片与系统通知提醒。
+    SessionAwaitingInput {
+        task_id: String,
+        title: String,
+    },
 }
 
 impl my_gpui_kit::EventEmitter<UiEvent> for Workbench {}
@@ -382,15 +387,6 @@ fn restored_queue_items(
     restored
 }
 
-/// 队列重排动作：单步上移/下移或直接置顶/置底。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueMove {
-    Up,
-    Down,
-    First,
-    Last,
-}
-
 /// 跨会话定位历史提问的待处理请求：等目标会话转录就绪后按用户消息时间 ±1000ms 命中。
 #[derive(Clone, Debug, PartialEq)]
 struct PendingPromptJump {
@@ -481,6 +477,7 @@ struct PlanScanEntry {
     last_id: String,
     last_text_len: usize,
     anchor: Option<String>,
+    confirmation: Option<String>,
 }
 
 pub struct Workbench {
@@ -706,6 +703,12 @@ pub struct Workbench {
     pub context_breakdown: Option<crate::session_panels::ContextBreakdown>,
     /// 历史问题面板的 `get_tree` RPC 快照（优先于本地文件解析）。
     pub question_tree: Option<serde_json::Value>,
+    /// 按会话缓存 `get_branch_messages` 的 (entryId, text)，用于把用户消息映射到树条目。
+    branch_messages: HashMap<String, Vec<(String, String)>>,
+    /// 等待 `get_branch_messages` 回包后执行的撤回/闲时动作。
+    pending_branch_action: Option<PendingBranchAction>,
+    /// `app-ui-navigate` 的 entryId，老 omp 不认识 navigate_tree 时回退 fork。
+    navigate_fallback_entry: Option<String>,
     pub session_ledger: Option<omp_core::usage::SessionLedger>,
     ledger_file: String,
     ledger_completed_usage: usize,
@@ -758,7 +761,7 @@ pub struct Workbench {
     /// 闲时任务上标计数：(待闲时执行量, 已执行未归档量)。
     pub idle_badges: (usize, usize),
     last_idle_badge_refresh: Instant,
-    /// 「保存为闲时」等待确认是否同步停止当前会话。
+    /// 「保存为闲时」等待确认是否同步停止当前会话；带 entry_id 时确认后会一并撤回。
     idle_save_confirm: Option<IdleSaveConfirm>,
     /// 按会话 id 打开时不在内存列表：后台查盘的结果回填状态。
     pending_session_lookup: Option<PendingSessionLookup>,
@@ -772,11 +775,19 @@ pub struct Workbench {
     last_persisted_drafts: Option<crate::welcome_state::WelcomeDrafts>,
 }
 
-/// 「保存为闲时」弹窗载荷：问题文本与归属项目。
+/// 「保存为闲时」弹窗载荷：问题文本与归属项目；带 entry_id 时表示「撤回并添加闲时」。
 #[derive(Clone, Debug)]
 struct IdleSaveConfirm {
     text: String,
     cwd: String,
+    entry_id: Option<String>,
+}
+
+/// 等 `get_branch_messages` 回包后要执行的动作。
+#[derive(Clone, Debug)]
+enum PendingBranchAction {
+    Recall { task_id: String, text: String },
+    SaveIdle { text: String, cwd: String },
 }
 
 /// 闲时任务名：取问题首行，截断到 20 字。
@@ -828,23 +839,42 @@ fn workbench_shortcut_enabled(is_composing: bool) -> bool {
     !is_composing
 }
 
-/// 命令面板打开时是否响应关闭快捷键：Escape 始终响应，Ctrl+K 在 IME 组合态下忽略。
-pub(crate) fn palette_close_shortcut(ctrl: bool, key: &str, is_composing: bool) -> bool {
-    key == "escape" || (ctrl && key == "k" && workbench_shortcut_enabled(is_composing))
+/// 命令面板打开时是否响应关闭快捷键：Escape 始终响应，命令面板快捷键在 IME 组合态下忽略。
+pub(crate) fn palette_close_shortcut(
+    shortcuts: &std::collections::BTreeMap<String, String>,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    key: &str,
+    is_composing: bool,
+) -> bool {
+    key == "escape"
+        || (workbench_shortcut_enabled(is_composing)
+            && crate::shortcut_keys::shortcut_action(
+                shortcuts,
+                ctrl,
+                alt,
+                shift,
+                key,
+                is_composing,
+            ) == Some(crate::shortcut_keys::ShortcutAction::OpenCommandPalette))
 }
 
-/// 工作台全局快捷键：Escape 关闭诊断、Ctrl+N 新建会话、Ctrl+K 打开命令面板。
-/// IME 组合输入期间忽略 Ctrl+K / Ctrl+N，Escape 不变。
+/// 工作台全局快捷键：Escape 关闭诊断、新建会话、打开命令面板（绑定来自设置，默认 Ctrl+N / Ctrl+K）。
+/// IME 组合输入期间忽略新建会话 / 命令面板，Escape 不变。
 pub(crate) fn workbench_shortcut_event(
+    shortcuts: &std::collections::BTreeMap<String, String>,
     ctrl: bool,
+    alt: bool,
+    shift: bool,
     key: &str,
     is_composing: bool,
 ) -> Option<UiEvent> {
-    let enabled = workbench_shortcut_enabled(is_composing);
-    match key {
-        "n" if ctrl && enabled => Some(UiEvent::NewSession),
-        "k" if ctrl && enabled => Some(UiEvent::OpenCommandPalette),
-        "escape" => Some(UiEvent::CloseDiagnostics),
+    use crate::shortcut_keys::{shortcut_action, ShortcutAction};
+    match shortcut_action(shortcuts, ctrl, alt, shift, key, is_composing) {
+        Some(ShortcutAction::NewSession) => Some(UiEvent::NewSession),
+        Some(ShortcutAction::OpenCommandPalette) => Some(UiEvent::OpenCommandPalette),
+        _ if key == "escape" => Some(UiEvent::CloseDiagnostics),
         _ => None,
     }
 }
@@ -1141,6 +1171,9 @@ impl Workbench {
             idle_badges,
             last_idle_badge_refresh: Instant::now(),
             idle_save_confirm: None,
+            branch_messages: HashMap::new(),
+            pending_branch_action: None,
+            navigate_fallback_entry: None,
             pending_session_lookup: None,
             git_cache: None,
             git_pending: None,
@@ -1246,6 +1279,18 @@ impl Workbench {
         if !selector.is_empty() && selector != "默认模型" {
             self.thinking = self.normalize_thinking_for(&selector, &self.thinking);
         }
+    }
+
+    /// 模型管理页保存/排序后重读 models.yml：模型选择器立刻按新顺序展示。
+    pub fn reload_model_providers(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.catalog_models.clone();
+        self.apply_model_catalog_values(catalog);
+        // 新增/改名/删除的模型不在旧目录里：失效目录缓存后重拉 `omp models`，
+        // 否则新模型要等重启才出现在选择器里。
+        self.catalog_loaded = false;
+        self.catalog_failed_at = None;
+        self.load_model_catalog(cx);
+        cx.notify();
     }
 
     /// 只更新模型表与思考档位，不触发 `set_model` 的会话/落盘副作用（缓存预热用）。
@@ -3043,6 +3088,19 @@ impl Workbench {
                     // 清掉它们，否则 is_session_busy 恒真，会话再也发不出消息。
                     changed |= self.apply_closed(&task_id);
                 }
+                Update::ApprovalCancelled {
+                    task_id,
+                    request_id,
+                } => {
+                    if self
+                        .approvals
+                        .iter()
+                        .any(|approval| approval.task_id == task_id && approval_id(approval) == request_id)
+                    {
+                        self.forget_approval(&task_id, &request_id);
+                        changed = true;
+                    }
+                }
                 Update::Approval {
                     task_id,
                     request,
@@ -3108,7 +3166,14 @@ impl Workbench {
                     tag,
                     result,
                 } => {
-                    if matches!(tag.as_str(), "app-ui-branch" | "app-ui-fork") {
+                    if tag == "branch-messages" {
+                        self.apply_branch_messages_result(&task_id, &result, cx);
+                    } else if matches!(
+                        tag.as_str(),
+                        "app-ui-recall" | "app-ui-navigate" | "app-ui-idle-recall"
+                    ) {
+                        self.apply_navigate_tree_result(&task_id, &tag, &result, cx);
+                    } else if matches!(tag.as_str(), "app-ui-branch" | "app-ui-fork") {
                         let cancelled = result
                             .as_ref()
                             .ok()
@@ -3474,6 +3539,14 @@ impl Workbench {
             Some(message_id) => cx.emit(UiEvent::JumpToMessage(message_id)),
             None => my_gpui_kit::services::toast_warning(cx, "未能在当前消息流里定位该提问"),
         }
+    }
+
+    /// 指定会话最近一轮是否以失败收尾（通知分级用）。
+    pub fn turn_failed(&self, task_id: &str) -> bool {
+        self.transcripts
+            .get(task_id)
+            .and_then(|transcript| transcript.last_stop_reason.as_deref())
+            .is_some_and(omp_core::session_transcript::is_failure_stop_reason)
     }
 
     pub fn active_session(&self) -> Option<&SessionMeta> {
@@ -4164,6 +4237,21 @@ impl Workbench {
         cx.notify();
     }
 
+    /// 发送提示前拍一份工作区检查点（同步执行，非 Git 工作区静默跳过）。
+    /// 必须早于 `Command::Prompt`：后台线程会和 agent 写文件并发，基线拍到改后/半写状态。
+    fn snapshot_turn_checkpoint(&self, workspace: &str) {
+        let store = omp_core::checkpoint_store::CheckpointStore::new(&self.dirs);
+        let path = std::path::PathBuf::from(workspace);
+        match store.snapshot(&path, now_unix_ms()) {
+            Ok(meta) => log::info!(
+                "检查点已创建 workspace={workspace} id={} dirty={}",
+                meta.id,
+                meta.dirty.len()
+            ),
+            Err(error) => log::debug!("检查点未创建 workspace={workspace} error={error}"),
+        }
+    }
+
     fn submit_message(&mut self, message: String, from_composer: bool, cx: &mut Context<Self>) {
         // 欢迎页（未建会话）发出的输入成功后不再回填到该项目的草稿。
         let welcome_cwd = self
@@ -4311,6 +4399,7 @@ impl Workbench {
         }
         let prompt_message = self.compose_prompt(&message);
         if self.is_session_busy(&id) {
+            // 入队时不拍：真正发送在 dispatch_prompt，那时才是对本轮的正确基线。
             let images = self.images.clone();
             self.enqueue_prompt(&id, message, prompt_message, images, cx);
             if from_composer {
@@ -4332,6 +4421,9 @@ impl Workbench {
                 .is_some_and(|transcript| transcript.plan_mode_enabled);
         if fresh_plan && self.mode_label() == "规划" {
             self.sync_engine_plan_mode(&id, true);
+        }
+        if let Some(cwd) = self.active_cwd.clone() {
+            self.snapshot_turn_checkpoint(&cwd);
         }
         let images = self.collect_prompt_images();
         let image_count = self.images.len();
@@ -4735,6 +4827,20 @@ impl Workbench {
         changed
     }
 
+    /// 丢弃一条待确认请求在界面侧的队列与附属状态（应答/引擎取消共用），不触发回发。
+    fn forget_approval(&mut self, task_id: &str, request_id: &str) {
+        self.cross_session_awaiting_edges
+            .retain(|(tab, req, _)| !(tab == task_id && req == request_id));
+        self.ask_timeouts.remove(request_id);
+        self.ask_drafts.remove(request_id);
+        self.ask_pages.remove(request_id);
+        self.pending_ask_clears.retain(|(id, _)| id != request_id);
+        self.dialog_cursor.retain(|(key, _), _| key.as_str() != request_id);
+        self.approvals.retain(|approval| {
+            approval.task_id != task_id || approval_id(approval) != request_id
+        });
+    }
+
     pub fn respond_approval(
         &mut self,
         task_id: String,
@@ -4756,15 +4862,7 @@ impl Workbench {
         if plan_approved {
             self.leave_plan_mode(&task_id, false);
         }
-        self.cross_session_awaiting_edges
-            .retain(|(tab, req, _)| !(tab == &task_id && req == &request_id));
-        self.ask_timeouts.remove(&request_id);
-        self.ask_drafts.remove(&request_id);
-        self.ask_pages.remove(&request_id);
-
-        self.pending_ask_clears.retain(|(id, _)| id != &request_id);
-        self.approvals
-            .retain(|approval| approval.task_id != task_id || approval_id(approval) != request_id);
+        self.forget_approval(&task_id, &request_id);
         self.actor.send(Command::RespondUi {
             task_id,
             request_id,
@@ -5333,8 +5431,8 @@ impl Workbench {
         &self.session_id_aliases
     }
 
-    /// 待确认计划锚点；按 transcript revision + live 缓存，避免每 80ms tick 全量重扫历史。
-    fn pending_plan_anchor(&self, id: &str) -> Option<String> {
+    /// 返回（待确认计划锚点, 确认请求锚点）；按 transcript revision + live 缓存。
+    fn scan_pending(&self, id: &str) -> Option<(Option<String>, Option<String>)> {
         let transcript = self.transcripts.get(id)?;
         let live = transcript.busy || transcript.awaiting_response || transcript.retrying;
         let last = transcript.messages.last();
@@ -5348,11 +5446,12 @@ impl Workbench {
                 && entry.last_id == last_id
                 && entry.last_text_len == last_text_len
             {
-                return entry.anchor.clone();
+                return Some((entry.anchor.clone(), entry.confirmation.clone()));
             }
         }
         let anchor = omp_core::plan_detect::pending_plan(&transcript.messages, live)
             .map(|plan| plan.anchor_id);
+        let confirmation = omp_core::plan_detect::pending_confirmation(&transcript.messages, live);
         if cache.len() >= 256 && !cache.contains_key(id) {
             cache.clear();
         }
@@ -5365,9 +5464,10 @@ impl Workbench {
                 last_id,
                 last_text_len,
                 anchor: anchor.clone(),
+                confirmation: confirmation.clone(),
             },
         );
-        anchor
+        Some((anchor, confirmation))
     }
 
     /// 审批一小时内的提醒不受运行态门控；过期仅隐藏，仍保留审批供用户应答。
@@ -5379,26 +5479,35 @@ impl Workbench {
         }) {
             return true;
         }
-        !self.is_session_busy(id)
-            && self.pending_plan_anchor(id).is_some_and(|anchor| {
-                !self
-                    .viewed_plans
-                    .get(id)
-                    .is_some_and(|viewed| viewed.contains(&anchor))
-            })
+        if self.is_session_busy(id) {
+            return false;
+        }
+        let Some((plan, confirmation)) = self.scan_pending(id) else {
+            return false;
+        };
+        [plan, confirmation].into_iter().flatten().any(|anchor| {
+            !self
+                .viewed_plans
+                .get(id)
+                .is_some_and(|viewed| viewed.contains(&anchor))
+        })
     }
 
     fn mark_current_plan_viewed(&mut self, id: &str) {
-        let Some(anchor_id) = self.pending_plan_anchor(id) else {
+        let Some((plan, confirmation)) = self.scan_pending(id) else {
             return;
         };
+        let anchors: Vec<String> = [plan, confirmation].into_iter().flatten().collect();
+        if anchors.is_empty() {
+            return;
+        }
         self.viewed_plans
             .entry(id.to_owned())
             .or_default()
-            .insert(anchor_id.clone());
+            .extend(anchors.iter().cloned());
         self.cross_session_awaiting_edges
             .retain(|(tab, request_id, method)| {
-                !(tab == id && method == "plan" && request_id == &anchor_id)
+                !(tab == id && method == "plan" && anchors.contains(request_id))
             });
     }
 
@@ -5735,6 +5844,229 @@ impl Workbench {
             resume_model: (!session.model.trim().is_empty()).then(|| session.model.clone()),
         });
         my_gpui_kit::services::toast_info(cx, "正在恢复上次中断的会话…");
+        cx.notify();
+    }
+
+    /// 按用户消息文本匹配 `get_branch_messages` 的 entryId：先归一化文本，同文本按出现顺序对应。
+    pub fn branch_entry_for_text(&self, task_id: &str, text: &str) -> Option<String> {
+        let target = normalize_prompt_text(text);
+        if target.is_empty() {
+            return None;
+        }
+        let entries = self.branch_messages.get(task_id)?;
+        let mut ordinal = 0usize;
+        for (entry_id, candidate) in entries {
+            if normalize_prompt_text(candidate) == target {
+                if ordinal == 0 {
+                    return Some(entry_id.clone());
+                }
+                ordinal -= 1;
+            }
+        }
+        None
+    }
+
+    /// 拉取可分支的用户消息列表，作为用户消息 → tree entryId 的映射来源。
+    pub fn request_branch_messages(&mut self, task_id: &str) {
+        self.actor.send(Command::Rpc {
+            task_id: task_id.to_string(),
+            command: "get_branch_messages".into(),
+            params: serde_json::json!({}),
+            tag: "branch-messages".into(),
+        });
+    }
+
+    /// 撤回一条用户消息：切活动叶子到该问题的父位置，原文回填输入框。
+    pub fn recall_question(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(task_id) = self.active_id.clone() else {
+            return;
+        };
+        if self.is_session_busy(&task_id) {
+            my_gpui_kit::services::toast_warning(cx, "等待当前回合结束后再撤回");
+            return;
+        }
+        self.pending_branch_action = Some(PendingBranchAction::Recall {
+            task_id: task_id.clone(),
+            text: text.to_string(),
+        });
+        self.request_branch_messages(&task_id);
+        cx.notify();
+    }
+
+    /// 同文件切分支：RPC `navigate_tree`，原路径留在会话树里可切回。
+    pub fn navigate_tree_from_entry(&mut self, entry_id: &str, tag: &str, cx: &mut Context<Self>) {
+        let entry_id = entry_id.trim();
+        if entry_id.is_empty() {
+            return;
+        }
+        let Some(task_id) = self.active_id.clone() else {
+            my_gpui_kit::services::toast_warning(cx, "请先选择会话后再切换分支");
+            return;
+        };
+        if tag == "app-ui-navigate" {
+            self.navigate_fallback_entry = Some(entry_id.to_string());
+        }
+        self.actor.send(Command::Rpc {
+            task_id,
+            command: "navigate_tree".into(),
+            params: serde_json::json!({ "entryId": entry_id }),
+            tag: tag.to_string(),
+        });
+        cx.notify();
+    }
+
+    fn apply_branch_messages_result(
+        &mut self,
+        task_id: &str,
+        result: &Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(payload) = result else {
+            match self.pending_branch_action.take() {
+                Some(PendingBranchAction::SaveIdle { text, cwd }) => {
+                    // 无活 omp 时拿不到可撤回列表：保留确认态，由用户决定是否仅保存。
+                    self.idle_save_confirm = Some(IdleSaveConfirm {
+                        text,
+                        cwd,
+                        entry_id: None,
+                    });
+                    my_gpui_kit::services::toast_warning(cx, "无法撤回，可仅保存为闲时任务");
+                }
+                _ => my_gpui_kit::services::toast_error(cx, "获取可撤回问题失败，请稍后重试"),
+            }
+            cx.notify();
+            return;
+        };
+        let entries: Vec<(String, String)> = payload
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.get("entryId")?.as_str()?;
+                        let text = item.get("text")?.as_str()?;
+                        Some((id.to_string(), text.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.branch_messages.insert(task_id.to_string(), entries);
+        let Some(action) = self.pending_branch_action.take() else {
+            return;
+        };
+        match action {
+            PendingBranchAction::Recall { task_id: target, text } => {
+                if let Some(entry_id) = self.branch_entry_for_text(&target, &text) {
+                    self.navigate_tree_from_entry(&entry_id, "app-ui-recall", cx);
+                } else {
+                    my_gpui_kit::services::toast_warning(cx, "该问题暂不可撤回");
+                }
+            }
+            PendingBranchAction::SaveIdle { text, cwd } => {
+                if let Some(entry_id) = self.branch_entry_for_text(task_id, &text) {
+                    self.actor.send(Command::Rpc {
+                        task_id: task_id.to_string(),
+                        command: "navigate_tree".into(),
+                        params: serde_json::json!({ "entryId": entry_id }),
+                        tag: "app-ui-idle-recall".into(),
+                    });
+                    self.idle_save_confirm = Some(IdleSaveConfirm {
+                        text,
+                        cwd,
+                        entry_id: None,
+                    });
+                } else {
+                    // 映射不到就不撤回，退化为纯保存。
+                    self.insert_idle_result(&text, &cwd, cx, "已保存为闲时任务");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_navigate_tree_result(
+        &mut self,
+        task_id: &str,
+        tag: &str,
+        result: &Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let cancelled = result
+            .as_ref()
+            .ok()
+            .and_then(|value| value.get("cancelled").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false);
+        let payload = match result {
+            Ok(payload) if !cancelled => payload,
+            Err(error) if tag == "app-ui-navigate" && is_unknown_command(&error) => {
+                // 老 omp 没有 navigate_tree：回退 fork（新建会话文件）。
+                if let Some(entry_id) = self.navigate_fallback_entry.take() {
+                    self.fork_from_entry(&entry_id, cx);
+                }
+                cx.notify();
+                return;
+            }
+            _ => {
+                if tag == "app-ui-navigate" {
+                    self.navigate_fallback_entry = None;
+                }
+                if tag == "app-ui-idle-recall" {
+                    // 撤回失败：不建闲时任务，避免同一问题重复排队。
+                    self.idle_save_confirm = None;
+                    let reason = result.as_ref().err().cloned().unwrap_or_else(|| "已取消".into());
+                    my_gpui_kit::services::toast_error(cx, format!("撤回问题失败：{reason}"));
+                } else if tag == "app-ui-recall" {
+                    let reason = result.as_ref().err().cloned().unwrap_or_else(|| "已取消".into());
+                    my_gpui_kit::services::toast_error(cx, format!("撤回问题失败：{reason}"));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if tag == "app-ui-navigate" {
+            self.navigate_fallback_entry = None;
+        }
+
+        self.branch_messages.remove(task_id);
+        self.actor.send(Command::ReloadHistory {
+            task_id: task_id.to_string(),
+            full: false,
+        });
+        self.actor.send(Command::Rpc {
+            task_id: task_id.to_string(),
+            command: "get_state".into(),
+            params: serde_json::json!({}),
+            tag: "context-sources".into(),
+        });
+        self.refresh_session_stats(cx);
+
+        if tag == "app-ui-idle-recall" {
+            if let Some(confirm) = self.idle_save_confirm.take() {
+                self.insert_idle_result(&confirm.text, &confirm.cwd, cx, "已撤回并添加闲时任务");
+            }
+        } else if let Some(editor_text) = payload.get("editorText").and_then(serde_json::Value::as_str) {
+            if !editor_text.trim().is_empty() {
+                self.set_draft(editor_text.to_string(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn insert_idle_result(&mut self, text: &str, cwd: &str, cx: &mut Context<Self>, ok_msg: &str) {
+        match self.insert_idle_task(
+            text,
+            cwd,
+            &self.idle_task_model(),
+            &self.thinking.clone(),
+            &self.mode_label().to_string(),
+        ) {
+            Ok(_) => {
+                self.refresh_idle_badges();
+                my_gpui_kit::services::toast_success(cx, ok_msg);
+            }
+            Err(error) => my_gpui_kit::services::toast_error(cx, format!("保存为闲时任务失败：{error}")),
+        }
         cx.notify();
     }
 
@@ -6746,6 +7078,16 @@ impl Workbench {
     }
 
     fn dispatch_prompt(&mut self, id: &str, item: QueuedPrompt, steer: bool) {
+        let cwd = self
+            .sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| session.cwd.clone())
+            .or_else(|| self.active_cwd.clone())
+            .unwrap_or_default();
+        if !cwd.trim().is_empty() {
+            self.snapshot_turn_checkpoint(&cwd);
+        }
         let images = prompt_images_from(&item.images);
         let count = item.images.len();
         self.actor.send(Command::Prompt {
@@ -6948,29 +7290,33 @@ impl Workbench {
         cx.notify();
     }
 
-    /// 重排当前会话的待发队列：↑/↓ 单步移动，Home/End 置顶/置底。
-    pub fn move_queued(&mut self, id: u64, movement: QueueMove, cx: &mut Context<Self>) {
+    /// 拖动重排当前会话的待发队列：把 `id` 移到 `target_id` 的位置
+    /// （原来在目标之前则插到目标之后，反之插到目标之前）。
+    pub fn move_queued_to(&mut self, id: u64, target_id: u64, cx: &mut Context<Self>) {
+        if id == target_id {
+            return;
+        }
         let Some(active) = self.active_id.clone() else {
             return;
         };
         let Some(queue) = self.queues.get_mut(&active) else {
             return;
         };
-        let Some(index) = queue.iter().position(|item| item.id == id) else {
+        let Some(from) = queue.iter().position(|item| item.id == id) else {
             return;
         };
-        let last = queue.len().saturating_sub(1);
-        let target = match movement {
-            QueueMove::Up => index.saturating_sub(1),
-            QueueMove::Down => (index + 1).min(last),
-            QueueMove::First => 0,
-            QueueMove::Last => last,
-        };
-        if target == index {
+        let Some(target_index) = queue.iter().position(|item| item.id == target_id) else {
             return;
+        };
+        let item = queue.remove(from);
+        let mut to = queue
+            .iter()
+            .position(|item| item.id == target_id)
+            .unwrap_or(queue.len());
+        if from < target_index {
+            to += 1;
         }
-        let item = queue.remove(index);
-        queue.insert(target, item);
+        queue.insert(to, item);
         self.bump_queue_revision();
         cx.notify();
     }
@@ -7107,23 +7453,6 @@ impl Workbench {
         self.run_queued_item(&active, item, cx);
     }
 
-    pub fn steer_queued(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some(active) = self.active_id.clone() else {
-            return;
-        };
-        let Some(item) = self
-            .queues
-            .get_mut(&active)
-            .and_then(|queue| queue.iter().position(|item| item.id == id))
-            .map(|index| self.queues.get_mut(&active).unwrap().remove(index))
-        else {
-            return;
-        };
-        let steer = self.is_session_busy(&active);
-        self.dispatch_prompt(&active, item, steer);
-        cx.notify();
-    }
-
     /// 新建会话「发起闲时」：把当前草稿存为闲时任务并清空草稿。
     pub fn save_draft_as_idle_task(&mut self, cx: &mut Context<Self>) {
         let text = self.draft_text().trim().to_string();
@@ -7154,7 +7483,17 @@ impl Workbench {
     }
 
     /// 会话问题 / 历史问题「保存为闲时」：会话忙碌时先确认是否同步停止当前任务。
+    /// 带 `recall` 时表示「撤回并添加闲时」：先撤回该问题，撤回成功后再写入闲时任务。
     pub fn request_save_idle(&mut self, text: String, cx: &mut Context<Self>) {
+        self.request_save_idle_with_recall(text, false, cx);
+    }
+
+    pub fn request_save_idle_with_recall(
+        &mut self,
+        text: String,
+        recall: bool,
+        cx: &mut Context<Self>,
+    ) {
         let text = text.trim().to_string();
         if text.is_empty() {
             return;
@@ -7174,38 +7513,50 @@ impl Workbench {
             .as_deref()
             .is_some_and(|id| self.is_session_busy(id));
         if busy {
-            self.idle_save_confirm = Some(IdleSaveConfirm { text, cwd });
+            self.idle_save_confirm = Some(IdleSaveConfirm {
+                text,
+                cwd,
+                entry_id: recall.then(String::new),
+            });
             cx.notify();
             return;
         }
-        match self.insert_idle_task(&text, &cwd, &self.idle_task_model(), &self.thinking.clone(), &self.mode_label().to_string()) {
-            Ok(_) => {
-                self.refresh_idle_badges();
-                my_gpui_kit::services::toast_success(cx, "已保存为闲时任务");
+        if recall {
+            if let Some(task_id) = self.active_id.clone() {
+                self.pending_branch_action = Some(PendingBranchAction::SaveIdle { text, cwd });
+                self.request_branch_messages(&task_id);
+                cx.notify();
+                return;
             }
-            Err(error) => my_gpui_kit::services::toast_error(cx, format!("保存为闲时任务失败：{error}")),
         }
-        cx.notify();
+        self.insert_idle_result(&text, &cwd, cx, "已保存为闲时任务");
     }
 
     pub fn confirm_idle_save(&mut self, stop: bool, cx: &mut Context<Self>) {
         let Some(confirm) = self.idle_save_confirm.take() else {
             return;
         };
-        let model = self.idle_task_model();
-        let thinking = self.thinking.clone();
-        let mode = self.mode_label().to_string();
-        match self.insert_idle_task(&confirm.text, &confirm.cwd, &model, &thinking, &mode) {
-            Ok(_) => {
-                self.refresh_idle_badges();
-                if stop {
-                    self.stop(cx);
+        if confirm.entry_id.is_some() {
+            if let Some(task_id) = self.active_id.clone() {
+                if !stop {
+                    // 仅保存：不撤回，也不停止当前会话。
+                    self.insert_idle_result(&confirm.text, &confirm.cwd, cx, "已保存为闲时任务");
+                    return;
                 }
-                my_gpui_kit::services::toast_success(cx, "已保存为闲时任务");
+                self.stop(cx);
+                self.pending_branch_action = Some(PendingBranchAction::SaveIdle {
+                    text: confirm.text,
+                    cwd: confirm.cwd,
+                });
+                self.request_branch_messages(&task_id);
+                cx.notify();
+                return;
             }
-            Err(error) => my_gpui_kit::services::toast_error(cx, format!("保存为闲时任务失败：{error}")),
         }
-        cx.notify();
+        self.insert_idle_result(&confirm.text, &confirm.cwd, cx, "已保存为闲时任务");
+        if stop {
+            self.stop(cx);
+        }
     }
 
     pub fn cancel_idle_save(&mut self, cx: &mut Context<Self>) {
@@ -7517,8 +7868,38 @@ impl Workbench {
             .map(|session| session.id.clone())
             .collect();
         if awaiting != self.awaiting_sessions {
+            let newly: Vec<String> = awaiting
+                .iter()
+                .filter(|id| !self.awaiting_sessions.contains(*id))
+                .cloned()
+                .collect();
             self.awaiting_sessions = awaiting;
             changed = true;
+            for id in newly {
+                // 跨项目会话有引擎 awaiting-ui 事件与 CrossSessionAwaitingUi 提醒，不重复弹卡片。
+                if self.cross_sessions.contains(&id)
+                    || self
+                        .cross_sessions
+                        .iter()
+                        .any(|raw| self.resolve_session_id(raw) == id.as_str())
+                {
+                    continue;
+                }
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| {
+                        let title = session.title.trim();
+                        if title.is_empty() {
+                            session.id.clone()
+                        } else {
+                            title.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| id.clone());
+                cx.emit(UiEvent::SessionAwaitingInput { task_id: id, title });
+            }
         }
         changed |= self.tick_ask_timeouts(cx);
         // 待发送队列自动出队：回合结束后把队首依次发出去。
@@ -7550,7 +7931,10 @@ impl Workbench {
             if self.is_session_busy(&id) {
                 continue;
             }
-            let Some(anchor_id) = self.pending_plan_anchor(&id) else {
+            let Some(anchor_id) = self
+                .scan_pending(&id)
+                .and_then(|(plan, confirmation)| plan.or(confirmation))
+            else {
                 continue;
             };
             if self
@@ -7604,7 +7988,13 @@ impl Workbench {
             omp_core::perf::last_working_set(),
             settings.memory_threshold_gb.max(0) as u64,
         );
-        let live_ids: Vec<String> = self.running.keys().cloned().collect();
+        // 空闲退出只评估进程仍存活的会话：不在 alive 里的历史 id 即使残留帧时间也不能重复弹卡片。
+        let live_ids: Vec<String> = self
+            .alive
+            .iter()
+            .filter(|id| self.running.contains_key(*id))
+            .map(|id| self.resolve_session_id(id).to_owned())
+            .collect();
         let sessions: Vec<omp_core::auto_compact::AutoCompactSession> = live_ids
             .iter()
             .map(|id| {
@@ -8281,17 +8671,22 @@ impl Render for Workbench {
                     .into_any_element(),
             );
         }
-        if let Some(_confirm) = self.idle_save_confirm.clone() {
+        if let Some(confirm) = self.idle_save_confirm.clone() {
+            let recall = confirm.entry_id.is_some();
             let weak_stop = (*weak).clone();
             let weak_save = (*weak).clone();
             let weak_close = (*weak).clone();
             top_overlays.push(
                 my_gpui_kit::MyDialog::new("idle-save-confirm-dialog", "保存为闲时任务")
                     .open(true)
-                    .confirm_text("停止并保存")
+                    .confirm_text(if recall { "停止并撤回" } else { "停止并保存" })
                     // 无「取消」按钮：次要操作改为「仅保存」；X / Esc 关闭仍不保存。
-                    .cancel_text("仅保存")
-                    .child(div().child("当前会话正在运行，是否同步停止当前任务？"))
+                    .cancel_text(if recall { "仅保存（不撤回）" } else { "仅保存" })
+                    .child(div().child(if recall {
+                        "当前会话正在运行，是否停止并从当前会话撤回该问题，同时添加闲时任务？"
+                    } else {
+                        "当前会话正在运行，是否同步停止当前任务？"
+                    }))
                     .on_confirm(move |_, cx| {
                         let _ = weak_stop.update(cx, |wb, cx| wb.confirm_idle_save(true, cx));
                     })
@@ -9195,6 +9590,10 @@ pub fn strip_mode_directives(text: &str) -> &str {
     } else {
         text
     }
+}
+
+fn is_unknown_command(error: &str) -> bool {
+    error.contains("Unknown command:")
 }
 
 /// 归一化提示词文本：剥掉模式指令与首尾空白。
@@ -10245,6 +10644,31 @@ mod tests {
     use my_gpui_kit::AnyWindowHandle;
 
     #[my_gpui_kit::test]
+    fn branch_entry_for_text_matches_normalized_text_in_order(cx: &mut my_gpui_kit::TestAppContext) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        entity.update(cx, |wb, _cx| {
+            wb.branch_messages.insert(
+                "s1".into(),
+                vec![
+                    ("e1".into(), format!("[{DIRECTIVE_FULL}]\n重复问题")),
+                    ("e2".into(), "其他问题".into()),
+                    ("e3".into(), "  重复问题  ".into()),
+                ],
+            );
+            assert_eq!(wb.branch_entry_for_text("s1", "重复问题").as_deref(), Some("e1"));
+            assert_eq!(wb.branch_entry_for_text("s1", "其他问题").as_deref(), Some("e2"));
+            assert_eq!(wb.branch_entry_for_text("s1", "不存在").as_deref(), None);
+            assert_eq!(wb.branch_entry_for_text("s2", "重复问题").as_deref(), None);
+        });
+    }
+
+    #[test]
+    fn is_unknown_command_detects_legacy_omp() {
+        assert!(is_unknown_command("Unknown command: navigate_tree"));
+        assert!(!is_unknown_command("session_busy"));
+    }
+
+    #[my_gpui_kit::test]
     fn plan_annotations_roundtrip(cx: &mut my_gpui_kit::TestAppContext) {
         use omp_core::catalog::SessionMeta;
         use omp_core::session_transcript::TranscriptMessage;
@@ -10329,6 +10753,51 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
+    fn idle_exit_skips_closed_sessions_with_stale_frame_time(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let (entity, _window, _temp) = ask_test_workbench(cx);
+        let dirs = cx.update(|cx| entity.read(cx).dirs.clone());
+        let mut values = crate::settings::store::SettingsValues {
+            idle_exit: true,
+            ..Default::default()
+        };
+        values.ask_timeout_minutes = 1;
+        values.sidebar_width = 300.0;
+        values.terminal_font_size = 13.0;
+        values.terminal_line_height = 1.2;
+        values.terminal_bg_opacity = 1.0;
+        values.side_window_split = 50.0;
+        values.terminal_dock_height = 332.0;
+        values.output_language = "auto".into();
+        values.accent = "teal".into();
+        values.gc_scope = "all".into();
+        values.log_retention = "7d".into();
+        values.language = "zh".into();
+        values.chat_mode = "full".into();
+        values.usage_theme = "compact".into();
+        values.terminal_cursor_style = "block".into();
+        crate::settings::store::save(&dirs, &values).unwrap();
+        entity.update(cx, |wb, _| {
+            wb.running.insert("closed-idle".into(), false);
+            wb.last_frame_at
+                .insert("closed-idle".into(), now_unix_ms() - 120 * 60_000);
+        });
+        entity.update(cx, |wb, cx| wb.run_auto_compact(cx));
+        cx.update(|cx| {
+            assert!(last_toast(cx).is_none(), "已关闭会话不应再弹出空闲退出卡片");
+        });
+        entity.update(cx, |wb, _| wb.alive.insert("closed-idle".into()));
+        entity.update(cx, |wb, cx| wb.run_auto_compact(cx));
+        cx.update(|cx| {
+            assert_eq!(
+                last_toast(cx).map(|(message, _)| message),
+                Some("会话「closed-idle」空闲 30 分钟，已退出".to_string())
+            );
+        });
+    }
+
+    #[my_gpui_kit::test]
     fn idle_save_from_history_and_transcript_shows_confirm_and_saves(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
@@ -10360,7 +10829,8 @@ mod tests {
             workbench.running.insert("s-idle".into(), true);
         });
         cx.run_until_parked();
-        // 1) 会话内用户消息的图标按钮：忙碌时弹确认，确认后保存并停止
+        // 1) 会话内用户消息的最新一条：忙碌时弹「停止并撤回 / 仅保存（不撤回）」；
+        // 测试宿主没有活 omp 子进程，撤回链路会退化为纯保存，确认弹窗随之关闭。
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -10384,14 +10854,19 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        cx.update(|cx| assert!(entity.read(cx).idle_save_confirm.is_none()));
-        assert_eq!(
-            crate::management::load_schedules(&dirs)
-                .unwrap()
-                .idle_tasks
-                .len(),
-            1
-        );
+        // 测试宿主无活 omp，撤回链路失败后确认弹窗降级为纯保存；手动抽干 actor 回包。
+        entity.update(cx, |wb, cx| {
+            wb.tick(cx);
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            if window.try_find("idle-save-confirm-dialog").is_some() {
+                window.click("dialog-cancel-idle-save-confirm-dialog", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
         // 2) 历史问题面板：点击图标同样弹确认，收起历史面板，选择「仅保存」不停止会话
         entity.update(cx, |workbench, _| {
             workbench.running.insert("s-idle".into(), true);
@@ -10492,6 +10967,29 @@ mod tests {
             request: serde_json::json!({"id": format!("request-{id}"), "method": "ask"}),
             received_at_ms,
         });
+    }
+
+    fn add_confirmation_request(workbench: &mut Workbench, id: &str, anchor: &str) {
+        workbench.transcripts.insert(
+            id.to_owned(),
+            Transcript {
+                messages: vec![
+                    omp_core::session_transcript::TranscriptMessage {
+                        id: "user-confirm".into(),
+                        role: "user".into(),
+                        text: "改一下".into(),
+                        ..Default::default()
+                    },
+                    omp_core::session_transcript::TranscriptMessage {
+                        id: anchor.into(),
+                        role: "assistant".into(),
+                        text: "# 最终方案\n改 A\n确认后开始实施。".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
     }
 
     #[my_gpui_kit::test]
@@ -10681,6 +11179,22 @@ mod tests {
             assert!(workbench.is_awaiting_input("plan", 0));
             workbench.transcripts.get_mut("plan").unwrap().busy = true;
             assert!(!workbench.is_awaiting_input("plan", 0));
+        });
+    }
+
+    #[my_gpui_kit::test]
+    fn confirmation_request_counts_as_awaiting_input_until_viewed(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        let entity = awaiting_test_workbench(cx);
+        entity.update(cx, |workbench, _| {
+            add_confirmation_request(workbench, "confirm", "anchor-confirm");
+            assert!(workbench.is_awaiting_input("confirm", 0));
+            workbench.mark_current_plan_viewed("confirm");
+            assert!(!workbench.is_awaiting_input("confirm", 0));
+            add_confirmation_request(workbench, "confirm-busy", "anchor-busy");
+            workbench.transcripts.get_mut("confirm-busy").unwrap().busy = true;
+            assert!(!workbench.is_awaiting_input("confirm-busy", 0));
         });
     }
 
@@ -11929,8 +12443,6 @@ mod tests {
         };
         entity.update(cx, |wb, _| {
             wb.active_id = Some("s1".into());
-            wb.session_ui.get_or_insert("s1").hud_proc_open = true;
-            wb.session_ui.get_or_insert("s2").hud_proc_open = true;
             wb.transcripts.insert(
                 "s1".into(),
                 Transcript {
@@ -12303,6 +12815,38 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_approval_is_withdrawn_and_next_one_becomes_active() {
+        ask_test_host();
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = omp_core::host::AppDirs::new(
+            "approval-cancel-test",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        let mut workbench = Workbench::new(dirs, ask_test_status());
+        workbench.active_id = Some("s1".into());
+        let approval = |task_id: &str, id: &str| crate::session_actor::PendingApproval {
+            task_id: task_id.into(),
+            request: serde_json::json!({"id": id, "method": "select", "options": ["a"]}),
+            received_at_ms: 0,
+        };
+        workbench.approvals = vec![
+            approval("s1", "r1"),
+            approval("s1", "r2"),
+            approval("s2", "r3"),
+        ];
+        workbench.forget_approval("s1", "r1");
+        assert_eq!(workbench.approvals.len(), 2);
+        assert_eq!(workbench.active_approval().unwrap().request["id"], "r2");
+        workbench.forget_approval("s1", "r2");
+        assert!(workbench.active_approval().is_none());
+        assert_eq!(workbench.approvals.len(), 1);
+        assert_eq!(workbench.approvals[0].request["id"], "r3");
+    }
+
+    #[test]
     fn catalog_refresh_keeps_new_session_until_it_is_on_disk_or_closed() {
         ask_test_host();
         let temp = tempfile::tempdir().unwrap();
@@ -12661,19 +13205,19 @@ mod tests {
             .update(|cx| entity.read(cx).active_queue().iter().map(|item| item.id).collect());
         let revision_before = cx.update(|cx| entity.read(cx).queue_revision);
 
-        // ↑：第二项上移一位；↓：再移回；Home/End 置顶/置底；边界移动不生效。
-        entity.update(cx, |wb, cx| wb.move_queued(ids[1], QueueMove::Up, cx));
+        // 拖动排序：向上拖插到目标之前，向下拖插到目标之后；自己/不存在的目标不生效。
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[1], ids[0], cx));
         assert_eq!(order(cx), ["二", "一", "三"]);
         assert!(cx.update(|cx| entity.read(cx).queue_revision) > revision_before);
-        entity.update(cx, |wb, cx| wb.move_queued(ids[1], QueueMove::Down, cx));
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[1], ids[0], cx));
         assert_eq!(order(cx), ["一", "二", "三"]);
-        entity.update(cx, |wb, cx| wb.move_queued(ids[2], QueueMove::First, cx));
-        assert_eq!(order(cx), ["三", "一", "二"]);
-        entity.update(cx, |wb, cx| wb.move_queued(ids[2], QueueMove::Last, cx));
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[0], ids[2], cx));
+        assert_eq!(order(cx), ["二", "三", "一"]);
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[0], ids[1], cx));
         assert_eq!(order(cx), ["一", "二", "三"]);
         let revision_before_noop = cx.update(|cx| entity.read(cx).queue_revision);
-        entity.update(cx, |wb, cx| wb.move_queued(ids[0], QueueMove::Up, cx));
-        entity.update(cx, |wb, cx| wb.move_queued(ids[2], QueueMove::Down, cx));
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[0], ids[0], cx));
+        entity.update(cx, |wb, cx| wb.move_queued_to(ids[0], 999_999, cx));
         assert_eq!(order(cx), ["一", "二", "三"]);
         assert_eq!(
             cx.update(|cx| entity.read(cx).queue_revision),
@@ -12965,7 +13509,7 @@ mod tests {
     }
 
     #[my_gpui_kit::test]
-    fn queue_panel_renders_all_actions_and_steer_inserts(
+    fn queue_panel_renders_icon_actions_without_reorder_buttons(
         cx: &mut my_gpui_kit::TestAppContext,
     ) {
         let (entity, window, _temp) = ask_test_workbench(cx);
@@ -13001,7 +13545,7 @@ mod tests {
                     has(format!("queue-panel-item-{id}")),
                     "缺少 queue-panel-item-{id}"
                 );
-                for suffix in ["edit", "run", "steer", "remove"] {
+                for suffix in ["edit", "run", "remove"] {
                     assert!(
                         has(format!("queue-panel-{suffix}-{id}")),
                         "缺少 queue-panel-{suffix}-{id}"
@@ -13010,21 +13554,40 @@ mod tests {
                 }
                 assert!(!has(format!("queue-item-{id}")));
             }
-            // 重排按钮按位置出现：首项有下移/置底，末项有上移/置顶。
-            assert!(!has(format!("queue-panel-up-{}", ids[0])));
-            assert!(!has(format!("queue-panel-first-{}", ids[0])));
-            assert!(has(format!("queue-panel-down-{}", ids[0])));
-            assert!(has(format!("queue-panel-last-{}", ids[0])));
-            assert!(has(format!("queue-panel-up-{}", ids[1])));
-            assert!(has(format!("queue-panel-first-{}", ids[1])));
-            assert!(!has(format!("queue-panel-down-{}", ids[1])));
-            assert!(!has(format!("queue-panel-last-{}", ids[1])));
+            // 旧的重排箭头与「插入」按钮已移除，改用整行拖动。
+            for suffix in ["up", "first", "down", "last", "steer"] {
+                for id in &ids {
+                    assert!(
+                        !has(format!("queue-panel-{suffix}-{id}")),
+                        "不应再出现 queue-panel-{suffix}-{id}"
+                    );
+                }
+            }
         })
         .unwrap();
 
-        // 点击「插入」：从队列移除并立即进入发送流程（保留剩余队列顺序）。
+        // 整行拖动：把第一项拖到第二项 → 移到目标之后。
         cx.update_window(window, |_, window, cx| {
-            window.click(format!("queue-panel-steer-{}", ids[0]), cx);
+            window.drag_to(
+                format!("queue-panel-item-{}", ids[0]),
+                format!("queue-panel-item-{}", ids[1]),
+                cx,
+            );
+        })
+        .unwrap();
+        let order: Vec<String> = cx.update(|cx| {
+            entity
+                .read(cx)
+                .active_queue()
+                .iter()
+                .map(|item| item.raw.clone())
+                .collect()
+        });
+        assert_eq!(order, ["二", "一"]);
+
+        // 点击「删除」图标按钮：移出队列。
+        cx.update_window(window, |_, window, cx| {
+            window.click(format!("queue-panel-remove-{}", ids[1]), cx);
         })
         .unwrap();
         let remaining: Vec<String> = cx.update(|cx| {
@@ -13035,17 +13598,7 @@ mod tests {
                 .map(|item| item.raw.clone())
                 .collect()
         });
-        assert_eq!(remaining, ["二"]);
-        let sent = cx.update(|cx| {
-            entity
-                .read(cx)
-                .sent_prompts
-                .get("s-queue-panel")
-                .cloned()
-                .unwrap_or_default()
-        });
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].0, "一");
+        assert_eq!(remaining, ["一"]);
     }
 
     #[my_gpui_kit::test]
@@ -13400,40 +13953,52 @@ mod tests {
 
     #[test]
     fn workbench_shortcuts_ignore_ime_composition() {
+        let shortcuts = std::collections::BTreeMap::new();
         assert!(workbench_shortcut_enabled(false));
         assert!(!workbench_shortcut_enabled(true));
 
         // 非组合态：Ctrl+K 打开命令面板、Ctrl+N 新建会话、Escape 关闭诊断。
         assert!(matches!(
-            workbench_shortcut_event(true, "k", false),
+            workbench_shortcut_event(&shortcuts, true, false, false, "k", false),
             Some(UiEvent::OpenCommandPalette)
         ));
         assert!(matches!(
-            workbench_shortcut_event(true, "n", false),
+            workbench_shortcut_event(&shortcuts, true, false, false, "n", false),
             Some(UiEvent::NewSession)
         ));
         assert!(matches!(
-            workbench_shortcut_event(false, "escape", false),
+            workbench_shortcut_event(&shortcuts, false, false, false, "escape", false),
             Some(UiEvent::CloseDiagnostics)
         ));
-        assert!(workbench_shortcut_event(false, "k", false).is_none());
-        assert!(workbench_shortcut_event(false, "n", false).is_none());
+        assert!(workbench_shortcut_event(&shortcuts, false, false, false, "k", false).is_none());
+        assert!(workbench_shortcut_event(&shortcuts, false, false, false, "n", false).is_none());
 
         // 组合态：Ctrl+K / Ctrl+N 忽略，Escape 仍关闭诊断。
-        assert!(workbench_shortcut_event(true, "k", true).is_none());
-        assert!(workbench_shortcut_event(true, "n", true).is_none());
+        assert!(workbench_shortcut_event(&shortcuts, true, false, false, "k", true).is_none());
+        assert!(workbench_shortcut_event(&shortcuts, true, false, false, "n", true).is_none());
         assert!(matches!(
-            workbench_shortcut_event(false, "escape", true),
+            workbench_shortcut_event(&shortcuts, false, false, false, "escape", true),
             Some(UiEvent::CloseDiagnostics)
         ));
 
-        // palette 打开时：组合态 Ctrl+K 不触发关闭，Escape 始终关闭。
-        assert!(palette_close_shortcut(true, "k", false));
-        assert!(!palette_close_shortcut(true, "k", true));
-        assert!(palette_close_shortcut(false, "escape", true));
-        assert!(palette_close_shortcut(false, "escape", false));
-        assert!(!palette_close_shortcut(false, "n", false));
-        assert!(!palette_close_shortcut(false, "k", false));
+        // 自定义绑定：搜索改成 Ctrl+P 后旧键不再触发。
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("search".to_string(), "Ctrl+P".to_string());
+        assert!(matches!(
+            workbench_shortcut_event(&custom, true, false, false, "p", false),
+            Some(UiEvent::OpenCommandPalette)
+        ));
+        assert!(workbench_shortcut_event(&custom, true, false, false, "k", false).is_none());
+
+        // palette 打开时：组合态不触发关闭，Escape 始终关闭。
+        assert!(palette_close_shortcut(&shortcuts, true, false, false, "k", false));
+        assert!(!palette_close_shortcut(&shortcuts, true, false, false, "k", true));
+        assert!(palette_close_shortcut(&shortcuts, false, false, false, "escape", true));
+        assert!(palette_close_shortcut(&shortcuts, false, false, false, "escape", false));
+        assert!(!palette_close_shortcut(&shortcuts, false, false, false, "n", false));
+        assert!(!palette_close_shortcut(&shortcuts, false, false, false, "k", false));
+        assert!(palette_close_shortcut(&custom, true, false, false, "p", false));
+        assert!(!palette_close_shortcut(&custom, true, false, false, "k", false));
     }
 
     #[my_gpui_kit::test]

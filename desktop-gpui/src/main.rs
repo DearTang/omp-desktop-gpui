@@ -133,10 +133,59 @@ fn wait_for_job(
     }
 }
 
+/// MCP stdio 入口：`control mcp [--no-start]`，按行收发 JSON-RPC，转发到运行中的桌面实例。
+fn run_control_mcp(extra: &[String]) -> i32 {
+    use std::io::{BufRead as _, Write as _};
+    let auto_start = !extra.iter().any(|arg| arg == "--no-start");
+    let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(request) => omp_core::control_mcp::handle_request(
+                &request,
+                desktop_gpui::APP_VERSION,
+                &mut |action, args| {
+                    let tab_id = args
+                        .get("tabId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    let request = omp_core::control_http::CallRequest {
+                        action: action.to_string(),
+                        args,
+                        tab_id,
+                        version: omp_core::control::PROTOCOL_VERSION,
+                    };
+                    call_with_cold_start(&dirs, request, auto_start, 20)
+                },
+            ),
+            Err(error) => Some(omp_core::control_mcp::parse_error_response(&format!(
+                "解析 JSON-RPC 失败：{error}"
+            ))),
+        };
+        if let Some(response) = response {
+            if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+    }
+    0
+}
+
 fn run_control_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("control") {
         return None;
+    }
+    if args.get(1).map(String::as_str) == Some("mcp") {
+        return Some(run_control_mcp(&args[2..]));
     }
     let mut action = String::new();
     let mut payload = serde_json::json!({});
@@ -200,6 +249,7 @@ fn run_control_cli() -> Option<i32> {
             "--help" | "-h" => {
                 println!("用法：control --action <动作> [--args '<JSON>'|--args -] [--tab-id <会话ID>] [--stdin-secret <字段路径>]... [--wait] [--timeout 秒] [--no-start]");
                 println!("      control jobs list|get <作业ID>|cancel <作业ID>");
+                println!("      control mcp [--no-start]   # MCP stdio 服务：把能力目录暴露为 omp_* 工具");
                 println!("示例：control --action control.capabilities");
                 println!("示例：echo sk-xxx | control --action models.providers.save --args '{{\"provider\":{{\"id\":\"openai\",\"apiKey\":\"\"}}}}' --stdin-secret provider.apiKey");
                 return Some(0);
@@ -368,7 +418,8 @@ fn main() {
             window_decorations: Some(WindowDecorations::Client),
             window_bounds: Some(bounds),
             window_background: WindowBackgroundAppearance::Opaque,
-            window_min_size: Some(my_gpui_kit::size(px(680.0), px(480.0))),
+            // 对齐 Tauri 版 tauri.conf.json 的 minWidth / minHeight。
+            window_min_size: Some(my_gpui_kit::size(px(960.0), px(600.0))),
             app_id: Some(desktop_gpui::APP_IDENTIFIER.to_string()),
             ..Default::default()
         };

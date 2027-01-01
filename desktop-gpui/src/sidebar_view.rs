@@ -9269,9 +9269,11 @@ mod tests {
             Some(temp.path().to_path_buf()),
         );
         assert!(omp_core::app_state::initialize(&dirs));
-        omp_core::sidebar_state::ProjectsState::default()
-            .save(&dirs)
-            .unwrap();
+        // 测试窗口不走桌面会话过滤：并发测试的 actor 线程会写入 desktop_sessions 基线，
+        // 默认开启的过滤会把测试注入的会话滤掉。
+        let mut projects_state = omp_core::sidebar_state::ProjectsState::default();
+        projects_state.only_desktop_sessions = false;
+        projects_state.save(&dirs).unwrap();
         cx.update(|app| my_gpui_kit::init(app));
         let settings_cell = Rc::new(std::cell::RefCell::new(None));
         let sidebar_cell = Rc::new(std::cell::RefCell::new(None));
@@ -10008,9 +10010,14 @@ mod tests {
 
     fn seed_sidebar_sessions(
         sidebar: &mut SidebarView,
-        sessions: Vec<omp_core::catalog::SessionMeta>,
+        mut sessions: Vec<omp_core::catalog::SessionMeta>,
         cx: &mut Context<SidebarView>,
     ) {
+        // 并行全量测试时，Workbench 的 actor 线程可能在 SidebarView::new 之前写入桌面会话基线，
+        // 令 desktop_filter_active 变真；种子会话必须标记为桌面自有，否则会被过滤掉。
+        for session in &mut sessions {
+            session.owned = true;
+        }
         sidebar.model.state.projects.insert(
             "F:/proj".into(),
             omp_core::sidebar_state::ProjectMeta {

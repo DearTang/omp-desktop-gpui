@@ -4,15 +4,18 @@
 //! 为什么不走 `api/v5/.../releases/latest`：Gitee 匿名调用一律 403（限流），
 //! HTML 列表页匿名可读，与 Tauri 壳的取法一致。
 //!
-//! 已知限制：Tauri 版用 ed25519 校验 `SHA256SUMS.sig`；GPUI 版无 ed25519 依赖，
-//! 只校验 `SHA256SUMS` 里的 SHA-256 摘要（传输层仍为 HTTPS 且主机白名单限定 Gitee）。
+//! 更新包校验：`SHA256SUMS` + ed25519 签名（`SHA256SUMS.sig`）+ 安装包 SHA-256 摘要。
+//! 信任锚是编进二进制的公钥（`omp-core/update_pubkey.txt`，与 Tauri 版同一把）；
+//! 校验顺序固定为先验签名再比哈希，任何一步失败都不留下安装包（fail-closed）。
 
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use futures_util::StreamExt as _;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -31,6 +34,9 @@ const PROGRESS_STEP: u64 = 32 * 1024;
 /// 命中缓存的时间窗：24 小时内不重复出网。
 const CACHE_TTL_SECS: i64 = 24 * 60 * 60;
 const ALLOWED_DOWNLOAD_ROOTS: &[&str] = &["gitee.com", "giteeusercontent.com"];
+/// 发布公钥（base64，32 字节 raw ed25519），与 Tauri 版 `src-tauri/update_pubkey.txt` 同一把。
+/// 换密钥必须同时发新版客户端。
+const UPDATE_PUBLIC_KEY_B64: &str = include_str!("../update_pubkey.txt");
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CheckCache {
@@ -637,6 +643,54 @@ fn sibling_asset_url(asset_url: &str, name: &str) -> Result<String, String> {
     Ok(format!("{base}/{name}"))
 }
 
+/// 校验清单签名：`signature_b64` 是对 `SHA256SUMS` 原文（UTF-8 字节）的 ed25519 签名。
+pub fn verify_manifest_signature(manifest: &str, signature_b64: &str) -> Result<(), String> {
+    verify_signature_with_key(UPDATE_PUBLIC_KEY_B64.trim(), manifest, signature_b64)
+}
+
+/// 独立的签名校验（测试与组合校验共用）。
+pub fn verify_signature_with_key(
+    public_key_b64: &str,
+    manifest: &str,
+    signature_b64: &str,
+) -> Result<(), String> {
+    let key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .map_err(|_| "更新公钥格式无效".to_string())?;
+    if key_bytes.len() != 32 {
+        return Err("更新公钥长度无效".to_string());
+    }
+    let signature_bytes = base64::engine::general_purpose::STANDARD
+        .decode(signature_b64.trim())
+        .map_err(|_| "更新签名格式无效".to_string())?;
+    if signature_bytes.len() != 64 {
+        return Err("更新签名长度无效".to_string());
+    }
+    UnparsedPublicKey::new(&ED25519, &key_bytes)
+        .verify(manifest.as_bytes(), &signature_bytes)
+        .map_err(|_| "更新清单签名无效（签名不匹配或清单被篡改）".to_string())
+}
+
+/// 先验签、再取资产摘要：签名无效时清单本身不可信，不拿它比对哈希。
+fn verified_manifest_hash(
+    manifest: &str,
+    signature: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    verified_manifest_hash_with_key(UPDATE_PUBLIC_KEY_B64.trim(), manifest, signature, asset_name)
+}
+
+fn verified_manifest_hash_with_key(
+    public_key_b64: &str,
+    manifest: &str,
+    signature: &str,
+    asset_name: &str,
+) -> Result<String, String> {
+    verify_signature_with_key(public_key_b64, manifest, signature)?;
+    manifest_hash_for(manifest, asset_name)
+        .ok_or_else(|| format!("校验清单中缺少 {asset_name} 的 SHA256 摘要"))
+}
+
 /// 从 SHA256SUMS 文本中取指定文件名的摘要（64 位十六进制小写）。
 pub fn manifest_hash_for(manifest: &str, asset_name: &str) -> Option<String> {
     for line in manifest.lines() {
@@ -711,8 +765,10 @@ pub fn download_update(
     let manifest_url = sibling_asset_url(asset_url, "SHA256SUMS")?;
     let manifest = fetch_text(&manifest_url, MANIFEST_TIMEOUT)
         .map_err(|error| format!("获取校验清单失败：{error}"))?;
-    let expected_hash = manifest_hash_for(&manifest, &asset_name)
-        .ok_or_else(|| format!("校验清单中缺少 {asset_name} 的 SHA256 摘要"))?;
+    let signature_url = sibling_asset_url(asset_url, "SHA256SUMS.sig")?;
+    let signature = fetch_text(&signature_url, MANIFEST_TIMEOUT)
+        .map_err(|error| format!("获取校验清单签名失败：{error}"))?;
+    let expected_hash = verified_manifest_hash(&manifest, &signature, &asset_name)?;
 
     let config_dir = dirs.config_dir();
     std::fs::create_dir_all(&config_dir)
@@ -902,6 +958,7 @@ pub fn install_update(dirs: &AppDirs, installer: &Path, app_exe: &Path) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::KeyPair as _;
 
     fn release_dirs(root: &Path) -> AppDirs {
         AppDirs::new(
@@ -1071,6 +1128,64 @@ mod tests {
             "OMP Desktop_2.18.0_x64-setup.exe"
         );
         assert_eq!(percent_decode("100%"), "100%");
+    }
+
+    #[test]
+    fn manifest_signature_verifies_and_rejects_tampering() {
+        let seed = [7u8; 32];
+        let keypair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let public_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.public_key().as_ref());
+        let manifest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  OMP.exe\n";
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(keypair.sign(manifest.as_bytes()).as_ref());
+        assert!(verify_signature_with_key(&public_b64, manifest, &signature).is_ok());
+
+        let tampered = format!("{manifest}tampered\n");
+        assert!(verify_signature_with_key(&public_b64, &tampered, &signature).is_err());
+        assert!(verify_signature_with_key(&public_b64, manifest, "not base64!").is_err());
+        assert!(verify_signature_with_key("AAAA", manifest, &signature).is_err());
+
+        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let other_signature = base64::engine::general_purpose::STANDARD
+            .encode(other.sign(manifest.as_bytes()).as_ref());
+        assert!(verify_signature_with_key(&public_b64, manifest, &other_signature).is_err());
+    }
+
+    #[test]
+    fn verified_manifest_hash_checks_signature_before_hash() {
+        let keypair =
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let public_b64 =
+            base64::engine::general_purpose::STANDARD.encode(keypair.public_key().as_ref());
+        let asset = "OMP-Desktop-GPUI-9.9.9-windows-x64-setup.exe";
+        let manifest = format!("{}  {asset}\n", "a".repeat(64));
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(keypair.sign(manifest.as_bytes()).as_ref());
+        assert_eq!(
+            verified_manifest_hash_with_key(&public_b64, &manifest, &signature, asset).unwrap(),
+            "a".repeat(64)
+        );
+        // 攻击者把清单换成自己的哈希：签名还是原来那份，必须先被签名校验拒绝。
+        let forged = format!("{}  {asset}\n", "b".repeat(64));
+        let error =
+            verified_manifest_hash_with_key(&public_b64, &forged, &signature, asset).unwrap_err();
+        assert!(error.contains("签名"), "{error}");
+        // 公钥不对也拒绝。
+        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let other_public =
+            base64::engine::general_purpose::STANDARD.encode(other.public_key().as_ref());
+        assert!(
+            verified_manifest_hash_with_key(&other_public, &manifest, &signature, asset).is_err()
+        );
+    }
+
+    #[test]
+    fn embedded_update_public_key_is_valid_ed25519() {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(UPDATE_PUBLIC_KEY_B64.trim())
+            .expect("更新公钥必须是合法 base64");
+        assert_eq!(bytes.len(), 32, "ed25519 公钥必须是 32 字节");
     }
 
     #[test]

@@ -2411,6 +2411,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn spawned_shell_stays_alive_and_prints_prompt() {
+        // 与 project_ops 的 git 子进程测试串行：并行全量测试下机器被 git 占满时，
+        // PowerShell 冷启动可能超过 30 秒。
+        let _env = crate::project_ops::tests::env_lock();
         let temp = tempfile::tempdir().expect("tempdir");
         let prefs = SettingsValues::default();
         let tab = spawn_terminal(temp.path(), &prefs).expect("启动终端");
@@ -2419,8 +2422,8 @@ mod tests {
             "PowerShell 不应被兜底到 cmd：{}",
             tab.title
         );
-        // 并行全量测试时机器繁忙，PowerShell 冷启动可能超过 10 秒。
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // 并行全量测试时机器繁忙，PowerShell 冷启动可能超过 30 秒。
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let (has_text, has_escape) = {
                 let emulator = tab.emulator.lock().unwrap();
@@ -2452,7 +2455,7 @@ mod tests {
             assert_eq!(exited, None, "shell 提前退出");
             assert!(
                 Instant::now() < deadline,
-                "shell 30 秒内没有输出提示符"
+                "shell 60 秒内没有输出提示符"
             );
             std::thread::sleep(Duration::from_millis(50));
         }

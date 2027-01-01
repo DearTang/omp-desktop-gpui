@@ -8,11 +8,14 @@ pub mod app_ui_actions;
 pub mod app_update;
 pub mod approval_overlay;
 pub mod auto_compact;
+pub mod autostart;
 pub mod capabilities;
 pub mod catalog;
+pub mod checkpoint_store;
 pub mod context_files;
 pub mod control;
 pub mod control_http;
+pub mod control_mcp;
 pub mod control_store;
 pub mod context_guard;
 pub mod cross_session;
@@ -27,6 +30,7 @@ pub mod flow_library;
 pub mod git_ops;
 pub mod guard_injection;
 pub mod host;
+pub mod local_models;
 pub mod lock_util;
 pub mod login_capture;
 pub mod mcp_config;
@@ -77,6 +81,10 @@ pub mod workflow_dag;
 pub mod worktree_owners;
 
 mod telemetry_macros;
+
+#[cfg(test)]
+#[path = "build_env.rs"]
+mod build_env;
 
 pub use host::{quiesce_all, AppDirs, Event, EventSink, RuntimeHost};
 pub use regex;

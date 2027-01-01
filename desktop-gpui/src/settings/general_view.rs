@@ -65,13 +65,13 @@ pub fn render_page(
         }
         "general.startup" => {
             content = content.child(note(
-                "开机自启目前只保存偏好；写入系统启动项尚未接线（降级登记）。",
+                "开机自启写入当前用户启动项（HKCU\\...\\Run）；开发构建与构建目录里的程序不会写入，安装版启动时自动校正失效路径。",
                 p,
             ));
         }
         "general.runtime" => {
             content = content.child(note(
-                "空闲退出与存活会话数上限已生效；存活上限仅在整树工作集超过内存阈值（GB）时触发回收。单会话内的并发闸门由 omp 引擎控制（子智能体 / 任务并发 / workflow 并行）。",
+                "空闲退出与存活会话数上限已生效；存活上限仅在整树工作集超过内存阈值（GB）时触发回收。子智能体并发上限写入 omp config.yml 的 task.maxConcurrency（引擎侧每会话一份，改后新派发即生效；workflow 并行与多会话不共享此上限）。",
                 p,
             ));
         }
@@ -143,7 +143,7 @@ fn shortcuts_panel(
     }
     block
         .child(note(
-            "快捷键由 GPUI 应用固定注册，暂不支持录制自定义（Tauri ShortcutsPanel 录制能力降级）。",
+            "点击上方按键开始录制新快捷键；Esc 取消。录制结果写入设置并在全局生效。",
             p,
         ))
         .into_any_element()

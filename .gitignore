@@ -18,3 +18,6 @@ node_modules
 # 发布令牌（本地文件，不可入库）
 .gitee-token
 .gitee-token.json
+
+# 遥测本地构建配置（含 site key），不可入库
+.env.telemetry.local

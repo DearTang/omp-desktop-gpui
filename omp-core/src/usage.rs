@@ -1335,8 +1335,111 @@ fn label_or(value: &str, unknown: &str) -> String {
     }
 }
 
+/// 供应商 id → 品牌名（omp 内置 / 派生 provider；品牌专有名词不翻译）。
+///
+/// 与 Tauri 版 `provider-name.ts` 同口径：预设表（`OMP_PROVIDER_PRESETS` 的
+/// id→name）与内置品牌表合并，key 全小写，精确匹配后按最长前缀归属。
+const BRAND_NAMES: [(&str, &str); 30] = [
+    ("zhipu", "智谱 GLM"),
+    ("zcode-plan", "ZCode 套餐通道（GLM）"),
+    ("minimax-code-proxy", "MiniMax Code（自建登录通道）"),
+    ("deepseek", "DeepSeek"),
+    ("moonshot", "Kimi（月之暗面）"),
+    ("dashscope", "阿里云百炼（通义千问）"),
+    ("siliconflow", "硅基流动 SiliconFlow"),
+    ("openrouter", "OpenRouter"),
+    ("anthropic", "Anthropic Claude"),
+    ("openai", "OpenAI"),
+    ("gemini", "Google Gemini"),
+    ("xai", "xAI Grok"),
+    ("groq", "Groq"),
+    ("ollama", "Ollama（本地）"),
+    ("local", "OpenAI 兼容网关（自建）"),
+    ("zhipu-coding-plan", "智谱 GLM Coding Plan"),
+    ("zhipu-anthropic", "智谱 GLM"),
+    ("anthropic-oauth", "Anthropic Claude"),
+    ("openai-codex", "OpenAI Codex"),
+    ("openai-responses", "OpenAI"),
+    ("google-vertex", "Google Vertex AI"),
+    ("amazon-bedrock", "Amazon Bedrock"),
+    ("github-copilot", "GitHub Copilot"),
+    ("opencode-zen", "OpenCode Zen"),
+    ("azure-openai", "Azure OpenAI"),
+    ("kimi", "Kimi（月之暗面）"),
+    ("qwen", "阿里云百炼（通义千问）"),
+    ("minimax", "MiniMax"),
+    ("minimax-code", "MiniMax Code"),
+    ("stepfun", "StepFun"),
+];
+
+fn brand_name_exact(lower: &str) -> Option<&'static str> {
+    BRAND_NAMES
+        .iter()
+        .find(|(id, _)| *id == lower)
+        .map(|(_, name)| *name)
+}
+
+/// 品牌名：精确匹配 → 最长前缀归属（`deepseek-v3` → `DeepSeek`）；认不出来返回空串。
+pub fn provider_brand_name(provider: &str) -> &'static str {
+    let id = provider.trim();
+    if id.is_empty() || id.eq_ignore_ascii_case("unknown") {
+        return "";
+    }
+    let lower = id.to_ascii_lowercase();
+    if let Some(name) = brand_name_exact(&lower) {
+        return name;
+    }
+    let mut best: Option<(&str, &str)> = None;
+    for (key, name) in BRAND_NAMES {
+        if lower.len() > key.len()
+            && lower.starts_with(key)
+            && best.is_none_or(|(best_key, _)| key.len() > best_key.len())
+        {
+            best = Some((key, name));
+        }
+    }
+    best.map(|(_, name)| name).unwrap_or("")
+}
+
+/// 供应商展示名（全应用唯一口径）：alias（≠id）→ 品牌名 → 用户自有原样 id → 最长前缀品牌名 → 原样 id。
+///
+/// 两条细则（Tauri 版同口径）：alias 与 id 相同 = 没起别名（Rust 落盘时空 alias 会补成 id）；
+/// 用户自己的供应商（在 aliases 里）没起别名时原样显示 id，不按前缀猜成别家。
+pub fn provider_display_name(provider: &str, aliases: &HashMap<String, String>) -> String {
+    let id = provider.trim();
+    if id.is_empty() || id.eq_ignore_ascii_case("unknown") {
+        return String::new();
+    }
+    if let Some(alias) = aliases.get(id) {
+        let alias = alias.trim();
+        if !alias.is_empty() && alias != id {
+            return alias.to_string();
+        }
+    }
+    let lower = id.to_ascii_lowercase();
+    if let Some(name) = brand_name_exact(&lower) {
+        return name.to_string();
+    }
+    if aliases.contains_key(id) {
+        return id.to_string();
+    }
+    let brand = provider_brand_name(id);
+    if brand.is_empty() {
+        id.to_string()
+    } else {
+        brand.to_string()
+    }
+}
+
 /// 按维度透视，按总量降序。
-pub fn pivot(buckets: &[&UsageBucket], dim: UsageDimension, unknown: &str) -> Vec<UsagePivotRow> {
+pub fn pivot(
+    buckets: &[&UsageBucket],
+    dim: UsageDimension,
+    unknown: &str,
+    aliases: Option<&HashMap<String, String>>,
+) -> Vec<UsagePivotRow> {
+    let empty_aliases: HashMap<String, String> = HashMap::new();
+    let aliases = aliases.unwrap_or(&empty_aliases);
     let mut groups: BTreeMap<String, UsagePivotRow> = BTreeMap::new();
     for bucket in buckets {
         let (key, label, hint) = match dim {
@@ -1349,7 +1452,9 @@ pub fn pivot(buckets: &[&UsageBucket], dim: UsageDimension, unknown: &str) -> Ve
                 bucket.provider.trim().to_string(),
             ),
             UsageDimension::Provider => {
-                (bucket.provider.clone(), label_or(&bucket.provider, unknown), String::new())
+                let name = provider_display_name(&bucket.provider, aliases);
+                let label = if name.is_empty() { unknown.to_string() } else { name };
+                (bucket.provider.clone(), label, String::new())
             }
             UsageDimension::Project => (
                 bucket.project.clone(),
@@ -1389,13 +1494,13 @@ fn finish_pivot(rows: &mut [UsagePivotRow]) {
     }
 }
 
-/// 超过 `limit` 行时把尾部折成一行「其他」。
+/// 超过 `limit + 1` 行时把尾部折成一行「其他」（`limit + 1` 行原样展示，不折）。
 pub fn fold_pivot_rows(
     mut rows: Vec<UsagePivotRow>,
     limit: usize,
     other_label: &str,
 ) -> Vec<UsagePivotRow> {
-    if rows.len() <= limit {
+    if rows.len() <= limit + 1 {
         return rows;
     }
     let mut other = UsagePivotRow {
@@ -2398,20 +2503,80 @@ mod calc_tests {
             bucket("2026-01-02", "", "", "", 0),
         ];
         let scoped = filter_by_range(&buckets, "", "2026-12-31");
-        let models = pivot(&scoped, UsageDimension::Model, "未知模型");
+        let models = pivot(&scoped, UsageDimension::Model, "未知模型", None);
         assert_eq!(models.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(), ["a", "b", "未知模型"]);
         assert_eq!((models[0].tokens.total, models[0].percent), (7, 70.0));
-        let providers = pivot(&scoped, UsageDimension::Provider, "未知供应商");
+        let providers = pivot(&scoped, UsageDimension::Provider, "未知供应商", None);
         assert_eq!(providers[0].label, "p");
-        let projects = pivot(&scoped, UsageDimension::Project, "未知项目");
+        let projects = pivot(&scoped, UsageDimension::Project, "未知项目", None);
         assert_eq!(projects[0].label, "proj");
         assert_eq!(projects[0].hint, "F:\\proj");
-        let folded = fold_pivot_rows(models, 2, "其他");
+        // 3 行（limit + 1）不折叠；4 行才把尾部折成「其他」。
+        let folded = fold_pivot_rows(models.clone(), 2, "其他");
         assert_eq!(folded.len(), 3);
-        assert_eq!((folded[2].key.as_str(), folded[2].tokens.total), (USAGE_OTHER_KEY, 0));
-        let split = pivot(&scoped, UsageDimension::ModelProvider, "?");
+        assert_eq!((folded[2].key.as_str(), folded[2].label.as_str()), ("", "未知模型"));
+        let mut four = models;
+        four.push(UsagePivotRow {
+            key: "z".into(),
+            label: "z".into(),
+            hint: String::new(),
+            tokens: UsageTokens { total: 1, ..UsageTokens::default() },
+            percent: 0.0,
+            archived: false,
+        });
+        let folded = fold_pivot_rows(four, 2, "其他");
+        assert_eq!(folded.len(), 3);
+        assert_eq!((folded[2].key.as_str(), folded[2].tokens.total), (USAGE_OTHER_KEY, 1));
+        let split = pivot(&scoped, UsageDimension::ModelProvider, "?", None);
         assert_eq!((split[0].label.as_str(), split[0].hint.as_str()), ("a", "p"));
         assert_eq!(split.iter().map(|row| row.tokens.total).collect::<Vec<_>>(), [7, 3, 0]);
+    }
+
+    #[test]
+    fn 供应商展示名口径() {
+        let aliases = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let empty = HashMap::new();
+        // alias 优先（用户起的名字）
+        assert_eq!(
+            provider_display_name("minimax-wu", &aliases(&[("minimax-wu", "minimax-code-wu")])),
+            "minimax-code-wu"
+        );
+        // alias == id 视为未起别名，内置供应商走品牌名
+        assert_eq!(
+            provider_display_name("openRouter", &aliases(&[("openRouter", "openRouter")])),
+            "OpenRouter"
+        );
+        // 用户自有供应商没起别名：原样显示 id，不按前缀猜成别家
+        assert_eq!(
+            provider_display_name("zhipu-wu", &aliases(&[("zhipu-wu", "zhipu-wu")])),
+            "zhipu-wu"
+        );
+        assert_eq!(provider_display_name("my-openai-proxy", &empty), "my-openai-proxy");
+        // 内置 id 大小写不统一，忽略大小写匹配
+        assert_eq!(provider_display_name("zhipu-coding-plan", &empty), "智谱 GLM Coding Plan");
+        assert_eq!(provider_display_name("zhipu", &empty), "智谱 GLM");
+        // 前缀归属取最长前缀（minimax-code 不被 minimax 抢走）
+        assert_eq!(provider_display_name("deepseek-v3", &empty), "DeepSeek");
+        assert_eq!(provider_display_name("minimax-code-x", &empty), "MiniMax Code");
+        // 认不出来原样返回；空 / unknown 为空串（pivot 回落 unknown 文案）
+        assert_eq!(provider_display_name("wu-gateway", &empty), "wu-gateway");
+        assert_eq!(provider_display_name("", &empty), "");
+        assert_eq!(provider_display_name("unknown", &empty), "");
+        assert_eq!(provider_display_name("UNKNOWN", &empty), "");
+        // pivot 的供应商维度用别名，空回落 unknown
+        let buckets = vec![
+            bucket("2026-01-01", "a", "minimax-wu", "F:\\proj", 5),
+            bucket("2026-01-01", "b", "", "F:\\proj", 1),
+        ];
+        let scoped = filter_by_range(&buckets, "", "2026-12-31");
+        let alias_map = aliases(&[("minimax-wu", "minimax-code-wu")]);
+        let rows = pivot(&scoped, UsageDimension::Provider, "未知供应商", Some(&alias_map));
+        assert_eq!(
+            rows.iter().map(|row| (row.label.as_str(), row.key.as_str())).collect::<Vec<_>>(),
+            [("minimax-code-wu", "minimax-wu"), ("未知供应商", "")]
+        );
     }
 
     #[test]
