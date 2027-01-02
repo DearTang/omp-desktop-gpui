@@ -32,6 +32,7 @@ fn lock_owners(path: &std::path::Path) -> Arc<Mutex<()>> {
 const MAX_ENTRIES: usize = 200;
 
 /// 与 Web 侧 `normalizeOwnerPath` 一致：去掉 Windows verbatim 前缀、分隔符、尾斜杠、大小写。
+/// Windows 上先把 8.3 短路径展开为长路径，避免 `runner~1` 与 `runneradmin` 比较失配。
 pub fn normalize_owner_path(path: &str) -> String {
     let trimmed = path.trim();
     let stripped = trimmed
@@ -43,12 +44,49 @@ pub fn normalize_owner_path(path: &str) -> String {
                 .unwrap_or(trimmed)
                 .to_string()
         });
-    let mut out = stripped.replace('\\', "/");
+    let expanded = expand_short_path(&stripped);
+    let mut out = expanded.replace('\\', "/");
     while out.len() > 1 && out.ends_with('/') {
         out.pop();
     }
     out = out.to_lowercase();
     out
+}
+
+/// 8.3 短名一定含 `~`；不含则跳过 Win32 查询，避免热路径上的额外系统调用。
+#[cfg(windows)]
+fn expand_short_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let input: Vec<u16> = path
+        .replace('/', "\\")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buffer = vec![0u16; 512];
+    let mut length = unsafe {
+        GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+    } as usize;
+    if length == 0 {
+        return path.to_string();
+    }
+    if length >= buffer.len() {
+        buffer.resize(length, 0);
+        length = unsafe {
+            GetLongPathNameW(input.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        if length == 0 {
+            return path.to_string();
+        }
+    }
+    String::from_utf16_lossy(&buffer[..length])
+}
+
+#[cfg(not(windows))]
+fn expand_short_path(path: &str) -> String {
+    path.to_string()
 }
 
 /// omp 管理的 worktree 目录形态（桌面端与 omp CLI 都落在 ~/.omp/wt 下）。
@@ -367,6 +405,30 @@ mod tests {
 
     fn paths(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_owner_path_expands_8_3_short_names() {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let temp = tempfile::tempdir().unwrap();
+        let long = temp.path().join("long-directory-name");
+        fs::create_dir(&long).unwrap();
+        let wide: Vec<u16> = long
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buffer = vec![0u16; 1024];
+        let length = unsafe {
+            GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32)
+        } as usize;
+        assert!(length > 0 && length < buffer.len());
+        let short = String::from_utf16_lossy(&buffer[..length]);
+        assert_eq!(
+            normalize_owner_path(&short),
+            normalize_owner_path(&long.to_string_lossy())
+        );
     }
 
     #[test]
