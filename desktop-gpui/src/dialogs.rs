@@ -1140,11 +1140,7 @@ impl Dialogs {
                             .on_click(|_, _| {
                                 const ISSUE: &str =
                                     "https://gitee.com/argustang/omp-desktop/issues/new";
-                                #[cfg(windows)]
-                                {
-                                    let _ =
-                                        std::process::Command::new("explorer").arg(ISSUE).spawn();
-                                }
+                                let _ = omp_core::external_open::open_url(ISSUE);
                             }),
                     ),
             )
@@ -1566,7 +1562,7 @@ fn append_output_caps_scrollback_on_utf8_boundary() {
     let prefix = "界".repeat(100_000);
     append_output(&output, &prefix);
     append_output(&output, "a");
-    let text = output.lock().unwrap();
+    let text = omp_core::lock_util::lock(&output);
     assert!(text.len() <= 200_000);
     assert!(text.len() > 200_000 - "界a".len());
     assert_eq!(&text[text.len() - 1..], "a");
@@ -1576,17 +1572,5 @@ fn append_output_caps_scrollback_on_utf8_boundary() {
 }
 
 fn open_directory(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("打开目录失败：{error}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Err("当前平台不支持打开目录".into())
-    }
+    omp_core::external_open::open_path(path)
 }

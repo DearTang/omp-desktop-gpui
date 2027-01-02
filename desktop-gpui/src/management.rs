@@ -445,11 +445,13 @@ pub fn claim_idle_tasks(
                 break;
             }
             let now = now_ms();
-            let item = state
+            let Some(item) = state
                 .idle_tasks
                 .iter_mut()
                 .find(|item| item.id == task.id)
-                .expect("候选任务必须存在");
+            else {
+                continue;
+            };
             match compose_injected_prompt(dirs, &task.prompt) {
                 Ok(prompt) => {
                     item.status = IdleTaskStatus::Running;
@@ -549,7 +551,9 @@ pub fn load_schedules(dirs: &AppDirs) -> Result<SchedulesState, String> {
 pub fn save_schedules(dirs: &AppDirs, state: &SchedulesState) -> Result<(), String> {
     let mut state = state.clone();
     prune_runs(&mut state);
-    write_data(dirs, "schedules", serde_json::to_value(state).unwrap())
+    let value =
+        serde_json::to_value(state).map_err(|error| format!("序列化定时任务失败：{error}"))?;
+    write_data(dirs, "schedules", value)
 }
 
 pub fn list_schedules(dirs: &AppDirs) -> Result<Vec<ScheduleTask>, String> {
@@ -562,7 +566,9 @@ pub fn load_flows(dirs: &AppDirs) -> Result<FlowLibraryState, String> {
 }
 
 pub fn save_flows(dirs: &AppDirs, state: &FlowLibraryState) -> Result<(), String> {
-    write_data(dirs, "flow-library", serde_json::to_value(state).unwrap())
+    let value =
+        serde_json::to_value(state).map_err(|error| format!("序列化流程库失败：{error}"))?;
+    write_data(dirs, "flow-library", value)
 }
 
 pub fn list_flows(dirs: &AppDirs) -> Result<Vec<FlowEntry>, String> {
@@ -1171,7 +1177,10 @@ pub fn reap_interrupted_runs(dirs: &AppDirs) -> Result<usize, String> {
 
 /// 缺失文件按 Web 默认值处理；损坏文件仍为错误。
 pub fn default_flows() -> FlowLibraryState {
-    serde_json::from_value(default_data("flow-library")).expect("默认流程库格式必须有效")
+    serde_json::from_value(default_data("flow-library")).unwrap_or_else(|error| {
+        log::error!("解析默认流程库失败：{error}");
+        FlowLibraryState::default()
+    })
 }
 
 #[cfg(test)]

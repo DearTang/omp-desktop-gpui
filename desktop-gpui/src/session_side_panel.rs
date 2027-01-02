@@ -517,12 +517,9 @@ impl SessionSidePanel {
                                     this.browser_url.clone()
                                 }
                             };
-                            #[cfg(windows)]
-                            {
-                                let _ = std::process::Command::new("explorer").arg(&url).spawn();
+                            if let Err(error) = omp_core::external_open::open_url(&url) {
+                                my_gpui_kit::services::toast_error(cx, error);
                             }
-                            #[cfg(not(windows))]
-                            let _ = &url;
                         }
                     }),
             )
@@ -662,14 +659,9 @@ pub fn changes_list(
                 .accessibility_label("在文件管理器中显示")
                 .tooltip("在文件管理器中显示")
                 .on_click(move |_, _| {
-                    #[cfg(windows)]
-                    {
-                        let _ = std::process::Command::new("explorer")
-                            .arg(format!("/select,{reveal}"))
-                            .spawn();
-                    }
-                    #[cfg(not(windows))]
-                    let _ = &reveal;
+                    let _ = omp_core::external_open::reveal_in_file_manager(
+                        std::path::Path::new(&reveal),
+                    );
                 })
             });
         list = list.child(row);

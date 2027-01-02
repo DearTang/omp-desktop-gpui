@@ -22,16 +22,19 @@ const MAX_MODELS: usize = 500;
 /// 输出长度兜底值（接口未提供 `top_provider.max_completion_tokens` 时）。
 pub const DEFAULT_OUTPUT_LENGTH: u64 = 131_072;
 
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .expect("模型目录运行时")
+        .map_err(|error| format!("创建模型目录运行时失败：{error}"))
 });
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    RUNTIME.block_on(future)
+fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
+    RUNTIME
+        .as_ref()
+        .map_err(|error| error.clone())
+        .map(|runtime| runtime.block_on(future))
 }
 
 fn now_ms() -> i64 {
@@ -191,7 +194,7 @@ pub fn list_provider_models(
     api_key: Option<&str>,
     api: Option<&str>,
 ) -> Result<ProviderModelsResult, String> {
-    block_on(fetch_provider_models(base_url, api_key, api))
+    block_on(fetch_provider_models(base_url, api_key, api))?
 }
 
 /* ---------- OpenRouter 元数据目录 ---------- */
@@ -440,7 +443,7 @@ pub fn lookup_model_metadata(
     ids: &[String],
     refresh: bool,
 ) -> Result<ModelMetadataResult, String> {
-    let catalog = block_on(fetch_catalog(dirs, refresh))?;
+    let catalog = block_on(fetch_catalog(dirs, refresh))??;
     let Some(catalog) = catalog else {
         return Ok(ModelMetadataResult::default());
     };

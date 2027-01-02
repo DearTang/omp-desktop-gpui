@@ -40,6 +40,7 @@ const NEW = [
   'flows.list',
   'flows.save',
   'flows.delete',
+  'apps.open_url',
 ]
 
 function catalog() {

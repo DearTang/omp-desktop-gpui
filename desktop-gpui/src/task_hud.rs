@@ -11,7 +11,7 @@ use my_gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
     Window,
 };
-use omp_core::session_transcript::TranscriptMessage;
+use omp_core::session_transcript::{Transcript, TranscriptMessage};
 use serde_json::Value;
 use omp_core::session_ui_state::SessionUiState;
 
@@ -168,12 +168,6 @@ fn todo_snapshot(messages: &[TranscriptMessage]) -> Option<(Vec<TodoItem>, usize
     None
 }
 
-/// `todo_auto_clear` 清理点（该会话当时的消息数）是否覆盖当前待办：
-/// 最后一条待办消息早于清理点则隐藏，之后新出现的待办不受影响。
-pub(crate) fn todo_cleared_after_clear(summary: &HudSummary, cleared_at: Option<usize>) -> bool {
-    cleared_at.is_some_and(|at| summary.todo_message_index.is_none_or(|index| index < at))
-}
-
 /// HUD 概览：全部由转录、终端坞与子智能体快照推导。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HudSummary {
@@ -188,6 +182,8 @@ pub struct HudSummary {
     /// 本会话全部 shell 工具调用（按时间先后）。
     pub runs: Vec<TerminalRun>,
     pub agents: Vec<AgentEntry>,
+    /// 待办快照可能已过期（引擎权威标记；转录 fallback 时恒为 false）。
+    pub todo_stale: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,10 +204,6 @@ pub struct TaskHud {
     error: Option<String>,
     _sub: Subscription,
     ticking: bool,
-    /// 收到 todo_auto_clear 帧的会话 → 渲染时记下的消息数：只隐藏这之前的待办（按会话维护），
-    /// 之后新出现的待办重新显示；回调里不回读 Workbench，先排队到渲染时再取长度。
-    todos_cleared: std::collections::HashMap<String, usize>,
-    todo_clear_queue: Vec<String>,
     scroll: ScrollHandle,
 }
 
@@ -279,12 +271,6 @@ impl TaskHud {
                 }
             }
             UiEvent::Frame { frame, task_id, .. } => {
-                // omp 判定计划作废并清空待办（无字段帧）：面板同步清掉，不留残影。
-                if frame.get("type").and_then(Value::as_str) == Some("todo_auto_clear") {
-                    this.todo_clear_queue.push(task_id.clone());
-                    cx.notify();
-                    return;
-                }
                 if !matches!(
                     frame.get("type").and_then(Value::as_str),
                     Some("subagent_lifecycle" | "subagent_progress")
@@ -311,8 +297,6 @@ impl TaskHud {
             error: None,
             _sub: sub,
             ticking: false,
-            todos_cleared: Default::default(),
-            todo_clear_queue: Vec::new(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -502,30 +486,17 @@ impl Render for TaskHud {
                 || aliases.contains_key(id)
                 || aliases.values().any(|real| real == id)
         });
-        for task_id in self.todo_clear_queue.drain(..) {
-            if let Some(transcript) = workbench.transcripts.get(&task_id) {
-                self.todos_cleared
-                    .insert(task_id, transcript.messages.len());
-            }
-        }
         let active_id = workbench.active_id.clone();
-        let messages = active_id
-            .as_ref()
-            .and_then(|id| workbench.transcripts.get(id))
-            .map(|transcript| transcript.messages.clone())
-            .unwrap_or_default();
-        let mut summary = summarize(&messages);
-        // omp 判定计划作废（todo_auto_clear）后只隐藏该会话清理点之前的待办，之后新出现的待办重新显示。
-        if let Some(id) = active_id.as_ref() {
-            if let Some(cleared_at) = self.todos_cleared.get(id).copied() {
-                if todo_cleared_after_clear(&summary, Some(cleared_at)) {
-                    summary.todos.clear();
-                    summary.phases.clear();
-                } else {
-                    self.todos_cleared.remove(id);
-                }
+        // 权威待办快照优先（引擎 todo 状态），未收到快照时回退转录推导；全程借用，不再克隆全量消息。
+        let mut summary = {
+            let transcript = active_id
+                .as_ref()
+                .and_then(|id| workbench.transcripts.get(id));
+            match transcript {
+                Some(transcript) => summarize_transcript(transcript),
+                None => HudSummary::default(),
             }
-        }
+        };
         summary.agents = active_id
             .as_ref()
             .and_then(|id| self.agents.get(id.as_str()))
@@ -963,6 +934,41 @@ impl Render for TaskHud {
                             })
                             .cursor_pointer(),
                     )
+                    .when(summary.todo_stale, |this| {
+                        this.child(
+                            div()
+                                .id("task-hud-todo-stale")
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_1()
+                                .py_0p5()
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .text_color(p.warning_text)
+                                        .child("待办可能过期"),
+                                )
+                                .child(
+                                    div()
+                                        .id("task-hud-todo-refresh")
+                                        .test_support()
+                                        .text_color(p.accent)
+                                        .hover(|this| this.underline())
+                                        .child("让 AI 更新待办")
+                                        .on_click({
+                                            let workbench = workbench.clone();
+                                            move |_, _, cx| {
+                                                workbench.update(cx, |wb, cx| {
+                                                    wb.request_todo_refresh(cx);
+                                                });
+                                            }
+                                        }),
+                                ),
+                        )
+                    })
                     .when(todos_open, |this| {
                         let mut groups = Vec::new();
                         let mut todo_index = 0usize;
@@ -1611,6 +1617,25 @@ pub fn run_elapsed_ms(run: &TerminalRun, now_ms: i64) -> i64 {
 /// 待办与终端统计只看当前轮（最后一条 user 之后）；当前轮没有 todo 快照时，
 /// 若全会话最后一条快照仍有未结束项（补充信息场景）则保留它。
 pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
+    summarize_with_todo(messages, None, false)
+}
+
+/// 直接从会话转录投影 HUD 摘要（含权威待办快照与过期标记）。
+pub fn summarize_transcript(transcript: &Transcript) -> HudSummary {
+    summarize_with_todo(
+        &transcript.messages,
+        transcript.todo_state.as_deref(),
+        transcript.todo_stale,
+    )
+}
+
+/// 从转录与会话级权威待办快照投影 HUD 摘要：
+/// 权威快照（Some）优先，None 回退转录里最后一条 todo 工具快照（旧版 omp / 未拉到 get_state 时）。
+pub fn summarize_with_todo(
+    messages: &[TranscriptMessage],
+    todo_state: Option<&[omp_core::session_transcript::TodoPhase]>,
+    todo_stale: bool,
+) -> HudSummary {
     let mut summary = HudSummary::default();
     let turn_start = current_turn_start(messages);
     let current_turn = &messages[turn_start..];
@@ -1687,15 +1712,33 @@ pub fn summarize(messages: &[TranscriptMessage]) -> HudSummary {
             });
         }
     }
-    if let Some((todos, index)) = todo_snapshot(current_turn) {
-        summary.todos = todos;
-        summary.todo_message_index = Some(turn_start + index);
-    } else if let Some((todos, index)) = todo_snapshot(messages) {
-        if todos.iter().any(|todo| !is_closed_todo(todo)) {
-            summary.todos = todos;
-            summary.todo_message_index = Some(index);
+    match todo_state {
+        Some(phases) => {
+            summary.todos = phases
+                .iter()
+                .flat_map(|phase| {
+                    phase.tasks.iter().map(|task| TodoItem {
+                        text: task.content.clone(),
+                        status: task.status.clone(),
+                        phase: phase.name.clone(),
+                        blocker: task.blocker.clone(),
+                    })
+                })
+                .collect();
+        }
+        None => {
+            if let Some((todos, index)) = todo_snapshot(current_turn) {
+                summary.todos = todos;
+                summary.todo_message_index = Some(turn_start + index);
+            } else if let Some((todos, index)) = todo_snapshot(messages) {
+                if todos.iter().any(|todo| !is_closed_todo(todo)) {
+                    summary.todos = todos;
+                    summary.todo_message_index = Some(index);
+                }
+            }
         }
     }
+    summary.todo_stale = todo_stale && !summary.todos.is_empty();
     summary.recent_commands.truncate(5);
     summary.phases = group_phases(&summary.todos);
     summary
@@ -2320,16 +2363,43 @@ mod tests {
     }
 
     #[test]
-    fn todo_clear_only_hides_messages_before_clear_point() {
-        let summary = HudSummary {
-            todo_message_index: Some(2),
-            ..Default::default()
-        };
-        assert!(todo_cleared_after_clear(&summary, Some(3)));
-        assert!(!todo_cleared_after_clear(&summary, Some(2)));
-        assert!(!todo_cleared_after_clear(&summary, None));
-        let empty = HudSummary::default();
-        assert!(todo_cleared_after_clear(&empty, Some(3)));
+    fn 权威待办快照优先于转录推导() {
+        let stale_todo = tool(
+            "TodoWrite",
+            json!({"todos":[{"content":"旧任务","status":"in_progress"}]}),
+            "success",
+            false,
+        );
+        let authority = [omp_core::session_transcript::TodoPhase {
+            name: "阶段2".into(),
+            tasks: vec![omp_core::session_transcript::TodoTask {
+                content: "权威任务".into(),
+                status: "in_progress".into(),
+                blocker: None,
+            }],
+        }];
+        let summary = summarize_with_todo(&[stale_todo.clone()], Some(&authority), false);
+        assert_eq!(summary.todos.len(), 1);
+        assert_eq!(summary.todos[0].text, "权威任务");
+        assert_eq!(summary.todos[0].phase, "阶段2");
+        // 权威空 = 清空（不回退旧转录快照）。
+        let summary = summarize_with_todo(&[stale_todo], Some(&[]), false);
+        assert!(summary.todos.is_empty());
+        assert!(summary.phases.is_empty());
+    }
+
+    #[test]
+    fn 待办过期标记只在有待办时展示() {
+        let todo = tool(
+            "TodoWrite",
+            json!({"todos":[{"content":"任务","status":"pending"}]}),
+            "success",
+            false,
+        );
+        let summary = summarize_with_todo(&[todo.clone()], None, true);
+        assert!(summary.todo_stale);
+        let summary = summarize_with_todo(&[todo], None, false);
+        assert!(!summary.todo_stale);
     }
 
     #[test]

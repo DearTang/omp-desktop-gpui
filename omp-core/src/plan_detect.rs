@@ -78,7 +78,10 @@ fn plan_text_and_id(
         }
         consumed = end;
     }
-    (text, messages[*assistants.last().unwrap()].id.clone())
+    match assistants.last() {
+        Some(last) => (text, messages[*last].id.clone()),
+        None => (text, String::new()),
+    }
 }
 
 pub fn compute_plan_cards(messages: &[TranscriptMessage], live: bool) -> Vec<PlanCard> {
@@ -87,7 +90,9 @@ pub fn compute_plan_cards(messages: &[TranscriptMessage], live: bool) -> Vec<Pla
         if message.role == "user" || turns.is_empty() {
             turns.push(Vec::new());
         }
-        turns.last_mut().expect("turn exists").push(index);
+        if let Some(turn) = turns.last_mut() {
+            turn.push(index);
+        }
     }
     let last_turn = turns.len().saturating_sub(1);
     let mut cards = Vec::new();

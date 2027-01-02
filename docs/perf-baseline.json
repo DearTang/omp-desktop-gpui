@@ -1,14 +1,14 @@
 {
-  "measuredAt": "2027-01-01T12:10:00.608Z",
-  "release_exe_bytes": 72258048,
-  "cli_cold_start_ms": 90,
+  "measuredAt": "2027-01-02T04:09:15.274Z",
+  "release_exe_bytes": 81402880,
+  "cli_cold_start_ms": 102,
   "cli_cold_start_samples_ms": [
-    74,
-    90,
-    93
+    102,
+    108,
+    99
   ],
-  "zip_bytes": 24501507,
+  "zip_bytes": 24694821,
   "setup_bytes": 24545620,
-  "artifact_zip": "OMP-Desktop-GPUI-2.21.1-test-windows-x64.zip",
+  "artifact_zip": "OMP-Desktop-GPUI-2.23.0-test-windows-x64.zip",
   "artifact_setup": "OMP-Desktop-GPUI-2.21.1-test-windows-x64-setup.exe"
 }

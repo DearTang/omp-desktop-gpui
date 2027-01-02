@@ -169,15 +169,9 @@ pub fn default_selection(items: &[AbnormalItem]) -> HashSet<String> {
 }
 
 pub fn open_external(url: &str) {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return;
+    if let Err(error) = omp_core::external_open::open_url(url) {
+        log::warn!("打开外部链接失败 url={url}: {error}");
     }
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,7 +754,8 @@ impl HomeDialogs {
                 crate::workbench::blocking_task(cx, move || {
                     omp_core::app_update::latest_release(&dirs, current, force)
                 })
-                .await;
+                .await
+                .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             match &result {
                 Ok(_) => omp_core::telemetry::record_update(
                     "check", "ok", "unknown", false, None,
@@ -842,7 +837,8 @@ impl HomeDialogs {
                     omp_core::omp_env::update_omp(status.channel.clone(), Some(latest.version)).await
                 })
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.omp_updating = false;
                 match result {
@@ -1017,7 +1013,8 @@ impl HomeDialogs {
                     .map_err(|error| format!("获取当前应用路径失败：{error}"))?;
                 omp_core::app_update::install_update(&dirs, &path, &app_exe).map(|_| ())
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             match &result {
                 Ok(()) => omp_core::telemetry::record_update(
                     "install", "ok", "unknown", false, None,
@@ -1075,7 +1072,7 @@ impl HomeDialogs {
             })
             .await;
             let _ = this.update(cx, |this, cx| {
-                this.perf = Some(snapshot);
+                this.perf = snapshot;
                 cx.notify();
             });
         })
@@ -1122,7 +1119,8 @@ impl HomeDialogs {
                     .map_err(|error| format!("创建异步运行时失败：{error}"))?;
                 runtime.block_on(omp_core::omp_env::install_omp(mode.to_string()))
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             let _ = this.update(cx, |this, cx| {
                 this.installing = false;
                 match result {
@@ -1199,7 +1197,8 @@ impl HomeDialogs {
                 }
                 Ok::<_, String>(entries)
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             let _ = this.update(cx, |this, cx| {
                 if this.dir_picker_request != request {
                     return;
@@ -1253,7 +1252,8 @@ impl HomeDialogs {
                 )?;
                 Ok::<_, String>((key, existed))
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok((key, _)) => {

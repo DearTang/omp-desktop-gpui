@@ -79,5 +79,6 @@
 | `flows.list` | read | 否 | sync | 可用 | cwd:string | {entries, workflows} | 列出流程库与工作流定义 |
 | `flows.save` | write | 否 | sync | 可用 | name:string*, scope:string, cwd:string, definition:object*, expectedRevision:string | {name, path, revision} | 保存工作流定义 |
 | `flows.delete` | admin | 是 | sync | 可用 | name:string*, scope:string, cwd:string, expectedRevision:string | {name, removed, trashId} | 删除工作流定义（进入回收站，可限时恢复） |
+| `apps.open_url` | write | 否 | sync | 可用 | url:string* | {ok, url}；失败返回中文错误信息 | 用系统默认浏览器打开 http/https 链接并回执结果 |
 
 参数列中 `*` 表示必填，`(敏感)` 表示可经 `--stdin-secret` 传入且不会回显或写入明文审计。

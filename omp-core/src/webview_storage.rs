@@ -220,7 +220,10 @@ fn parse_sstable(buf: &[u8], out: &mut Vec<Record>) {
             if key.len() < 8 {
                 continue;
             }
-            let tag = u64::from_le_bytes(key[key.len() - 8..].try_into().unwrap());
+            let Ok(tag_bytes) = key[key.len() - 8..].try_into() else {
+                continue;
+            };
+            let tag = u64::from_le_bytes(tag_bytes);
             out.push(Record {
                 key: key[..key.len() - 8].to_vec(),
                 value,
@@ -235,8 +238,14 @@ fn parse_write_batch(buf: &[u8], out: &mut Vec<Record>) {
     if buf.len() < 12 {
         return;
     }
-    let seq = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-    let count = u32::from_le_bytes(buf[8..12].try_into().unwrap());
+    let Ok(seq_bytes) = buf[0..8].try_into() else {
+        return;
+    };
+    let Ok(count_bytes) = buf[8..12].try_into() else {
+        return;
+    };
+    let seq = u64::from_le_bytes(seq_bytes);
+    let count = u32::from_le_bytes(count_bytes);
     let mut pos = 12usize;
     for index in 0..count {
         if pos >= buf.len() {

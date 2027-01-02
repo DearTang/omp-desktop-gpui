@@ -31,7 +31,7 @@ omp 19.9.0 功能面规模：
 | 输出模式 | 5 | `--mode text/json/rpc/acp/rpc-ui`（桌面用 `rpc-ui`） |
 | 扩展点 | extensions / plugins / skills / MCP / LSP / subagents / settings | `src/`、`~/.omp/agent` |
 
-GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块、设置中心 6 域 35 页 155 字段、应用控制 75 项能力（`docs/app-control/capabilities.json`）、主窗动作 48 个（`app_ui_actions.rs`）。
+GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块、设置中心 6 域 35 页 155 字段、应用控制 76 项能力（`docs/app-control/capabilities.json`）、主窗动作 48 个（`app_ui_actions.rs`）。
 
 ## 3. 会话与消息
 
@@ -79,7 +79,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | --- | --- | --- | --- |
 | 内置工具 16（read/edit/write/bash/grep/glob/find/eval/task/wait/todo/ask/web_search/lsp/ast_edit/debug） | 引擎内建 | 已集成（桌面渲染/审批） | `transcript_view.rs:1860` `tool_category_of`、`approval_overlay.rs`、`ui_request_dialog.rs`、`set_ask_dialog`（`session_actor.rs:1814`） |
 | 可选工具 14（ast_grep/github/gitlab/checkpoint/rewind/context_notes/new_context/retain/recall/reflect/memory_edit/learn/manage_skill/security_scan） | 引擎内建 | 部分集成 | 通用工具卡片渲染；无专用 UI（checkpoint/rewind 无界面）；memory 工具名在 `agent.rs:93` |
-| eval 内 browser / computer | eval prelude | 部分集成 | `session_transcript.rs` `browser_details`；浏览器预览降级（docs/23 §6） |
+| eval 内 browser / computer | eval prelude | 已集成 | `session_transcript.rs` 解析 `browser_details`；`transcript_view_tools.rs` 展示截图缩略图与「在浏览器打开」；外部打开统一走 `omp-core/src/external_open.rs`（仅 http/https）；`apps.open_url` 控制能力；设置-插件页 browser-relay 安装入口（不内嵌网页预览） |
 | 终端 PTY | 桌面自有 | 已集成 | `pty.rs`、`terminal_dock.rs`、`terminal_emulator.rs` |
 | 文件树 / 预览 | 桌面自有 | 已集成 | `file_tree_panel.rs` |
 | Git 面板 | CLI `omp git` / git | 已集成 | `git_ops.rs`、`git_panel.rs`、`git_dialog.rs` |
@@ -88,7 +88,7 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 扩展 UI 六类弹窗 | RPC `extension_ui_request`/`extension_ui_response` | 已集成 | `ui_request.rs`、`ui_request_dialog.rs` |
 | 扩展状态卡 / 挂件 | RPC | 已集成 | `extension_widgets.rs` |
 | 子智能体 | RPC `get_subagents`/`cancel_subagent`/`steer_subagent`/`get_subagent_messages`、事件 `subagent_*` | 已集成 | `agent_panels.rs`、`session_actor.rs` |
-| 后台任务 / `omp ps` | CLI `omp ps`、slash `/jobs` | 部分集成 | `perf.rs:239` 用 `omp ps --all --plain --json` 做性能面板；命令面板「后台任务 / 服务」打开只读 daemon 单元列表（`jobs_panel.rs`，刷新不终止）；`/jobs` 斜杠仍由引擎处理 |
+| 后台任务 / `omp ps` | CLI `omp ps`、slash `/jobs` | 已集成 | `perf.rs` 用 `omp ps --all --plain --json` 做性能面板；命令面板「后台任务 / 服务」打开 daemon 单元列表（`jobs_panel.rs`），逐单元停止/重启/终止（二次确认，project scope 带 `--dir`，`perf::control_daemon_unit`）；`/jobs` 斜杠仍由引擎处理 |
 | 媒体生成 `media.*`（19.9.0） | eval `media.*` | 部分集成 | `transcript_view.rs::tool_category_of` 归 `ToolCategory::Media`（图标/动词/摘要键）；生成能力由引擎 eval 提供 |
 | 听写 `dictation_*` | RPC `dictation_start/stop`、事件 `dictation_*` | 部分集成（降级） | 用系统 Speech（`welcome_view.rs`）；docs/23 §6 降级登记 |
 | TTS / `omp say` | CLI | 未集成 | 无引用 |
@@ -101,9 +101,9 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 功能 | omp 入口 | 状态 | 证据 / 落点 |
 | --- | --- | --- | --- |
 | 插件列表 / 启停 / 市场源 | 桌面读 `~/.omp/plugins` | 已集成 | `plugin_market.rs`、`settings/extensions_view.rs` |
-| 插件安装 / 卸载 / doctor | CLI `omp plugin` | 部分集成 | `extensions_view.rs` PluginsPanel 新增安装输入与逐插件「卸载」（确认后后台 `omp plugin install|uninstall`，经 `omp_env::omp_cli_run_sync`）；doctor 未接 |
+| 插件安装 / 卸载 / doctor | CLI `omp plugin` | 已集成 | `extensions_view.rs` PluginsPanel 安装/卸载（确认后后台 `omp plugin install|uninstall`）；`doctor --json` 展示 + `--fix` 二次确认（不加载扩展代码，`plugin_market::parse_plugin_doctor`） |
 | 技能列表 / 删除 / 市场 | 桌面读 | 已集成 | `skill_market.rs`、`settings/extensions_view.rs` |
-| 技能安装 / 发布 | CLI `omp skill` | 部分集成 | SkillsPanel 新增「从注册表安装」（后台 `omp skill install -g -y <spec>`，`extensions_view.rs`）；发布/搜索未接 |
+| 技能安装 / 发布 | CLI `omp skill` | 已集成 | SkillsPanel「从注册表安装」（后台 `omp skill install -g -y <spec>`）；注册表搜索（`omp skill search --json`，`skill_market::parse_skill_search`）；发布预检（`--dry-run`）→ 二次确认发布，缺 token 明示 |
 | MCP 配置读写 | 桌面读写 `mcp.json` | 已集成 | `mcp_config.rs`、`settings/extensions_view.rs` |
 | MCP 会话级开关 / 热重载 | overlay + `/mcp reload` | 已集成 | `mcp_pending.rs` 待应用表 + 1s 轮询空闲；`workbench.rs::drain_pending_mcp` 按 `liveMcpReloadMinVersion`（19.9.0）判定：满足发 `/mcp reload`，旧版退回 `--resume` 重启 |
 | 扩展 / hooks 发现 | omp 启动加载 | 部分集成 | `capabilities.rs` 读插件/agent 定义；无 hooks 管理 UI |
@@ -133,13 +133,15 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 | 会话同步 pack/unpack | CLI `omp session pack\|unpack` | 部分集成 | `session_sync.rs`；主窗动作 `sessions.sync.configure/remote_list/push_project/pull` 已接通（`app_ui_actions.rs`；`configure` 仅持久化配置、无后台定时推送） |
 | 运行中会话面板 | 桌面自有 | 已集成 | `live_sessions.rs` |
 | `/live` / `omp stream` / `omp collab` / `omp join` / `omp clip` | CLI/slash | 未集成 | 无引用 |
-| 应用控制接口 | 桌面自有 | 已集成 | `control.rs`、`control_http.rs`、`control_store.rs`、`app_control.rs`、`app_control_dialog.rs`；能力 75 项（`docs/app-control/capabilities.json`）；主窗动作 48 个全部接通（`sessions.active.branch/fork` 走 RPC `branch`/`fork` 并刷新状态；`sessions.sync.*` 调 `session_sync`，`configure` 仅持久化自动同步配置、无后台定时推送） |
-| 应用控制 MCP 入口 | 桌面自有 | 已集成 | `omp-core/src/control_mcp.rs` + `desktop-gpui/src/main.rs`（`control mcp [--no-start]`）：75 项能力映射为 `omp_*` 工具，JSON-RPC 2.0 stdio（initialize / ping / tools/list / tools/call），转发到同一控制传输层，权限/确认/审计/作业不变 |
+| 应用控制接口 | 桌面自有 | 已集成 | `control.rs`、`control_http.rs`、`control_store.rs`、`app_control.rs`、`app_control_dialog.rs`；能力 76 项（`docs/app-control/capabilities.json`）；主窗动作 48 个全部接通（`sessions.active.branch/fork` 走 RPC `branch`/`fork` 并刷新状态；`sessions.sync.*` 调 `session_sync`，`configure` 仅持久化自动同步配置、无后台定时推送） |
+| 应用控制 MCP 入口 | 桌面自有 | 已集成 | `omp-core/src/control_mcp.rs` + `desktop-gpui/src/main.rs`（`control mcp [--no-start]`）：76 项能力映射为 `omp_*` 工具，JSON-RPC 2.0 stdio（initialize / ping / tools/list / tools/call），转发到同一控制传输层，权限/确认/审计/作业不变 |
 | 按轮检查点 / 回退 | 桌面自有 | 已集成 | `omp-core/src/checkpoint_store.rs`（每轮发送提示前快照工作区脏文件 + HEAD 基线，回退/统一差异）、`desktop-gpui/src/session_changes_pill.rs`（弹层列检查点：查看本轮 diff / 回退到此处，二次确认）；仅 Git 工作区，bash 间接写入不在账本内的文件不覆盖 |
 | 通知中心 | 桌面自有 | 已集成 | `desktop-gpui/src/notification_center.rs`（完成 / 失败 / 等待确认 / 定时任务分级，Windows WinRT Toast + 既有提示音与窗口闪烁；`done_notice_enabled` 开关，AUMID 未注册时 Toast 可能不显示，失败只记日志） |
 | 全局快捷键录制 | 桌面自有 | 已集成 | `desktop-gpui/src/shortcut_keys.rs`、`settings/{state,view,general_view}.rs`（点击设置项录制、Esc 取消、非法格式拒绝、全局按设置匹配；默认 Ctrl+N / Ctrl+K / Ctrl+= / Ctrl+- / Ctrl+0） |
 | 开机自启动 | 桌面自有 | 已集成 | `omp-core/src/autostart.rs`（`HKCU\...\Run`，标准 `"<exe>" --autostart`，启动自愈，构建目录拒绝写入） |
 | 文件预览外部编辑 | 桌面自有 | 已集成 | `file_tree_panel.rs` 预览头部「用默认程序打开」「用 VS Code 打开」（`code -g <path>`） |
+| 文件预览增强 | 桌面自有 | 已集成 | `file_tree_panel.rs` 文本用 `Editor` 语法高亮（`syntax-rust/typescript/javascript/python/toml/bash/markdown/diff`）；显式编辑模式 + Ctrl+S 保存（`omp-core/src/file_edit.rs` 严格 UTF-8、mtime+size+hash 冲突拒绝、保存前检查点）；选中代码对话（`selection_prompt` → `focus_draft`）；`.diff` 文件用 kit `Diff` 组件渲染 + 行注释槽填草稿；Git 面板评论按会话持久化（`diff_comment::load/save_comments`） |
+| 检查点 hunk 合并 | 桌面自有 | 已集成（核心算法） | `checkpoint_store::hunk_count/apply_selected_hunks/apply_hunks_to_file`（按块取新/旧侧写回，索引越界与路径越界拒绝）；UI 逐块接受/拒绝按钮尚未接线 |
 | 审批档位显性化 | 桌面自有 | 已集成 | `transcript_status_bar.rs` 状态条 `transcript-safety-chip`（逐项确认 / 编辑自动 / 完全访问，完全访问用风险色） |
 | 更新包验签 | 桌面自有 | 已集成 | `omp-core/src/app_update.rs` + `omp-core/update_pubkey.txt`（`SHA256SUMS.sig` ed25519，先验签再比哈希，fail-closed）；发布脚本 `scripts/publish-gitee-release.mjs` 生成 `.sig` |
 
@@ -211,16 +213,24 @@ GPUI 侧已接的面：`omp-core/src` 60+ 模块、`desktop-gpui/src` 80+ 模块
 
 ### P1-B（部分落地 · 2026-12-31）
 
-12. **导出 HTML（已完成）**：命令面板「导出会话 HTML」→ RPC `export_html`（`workbench.rs::export_active_session_html`，成功路径复制到剪贴板）。**分享加密链接**：`/share` 经 omp ACP 内置命令透传可用；独立分享按钮/gist 未做（顶栏「分享」仍只复制会话 jsonl）。
-14. **插件/技能安装卸载（已完成）**：`extensions_view.rs` PluginsPanel 安装输入 + 逐插件卸载（确认后后台 `omp plugin install|uninstall`）；SkillsPanel「从注册表安装」（后台 `omp skill install -g -y`）；CLI 经 `omp-core/src/omp_env.rs::omp_cli_run_sync`（固定子命令 argv，不经 shell）。`plugin doctor`、技能发布/搜索未接。
-16b. **`--from-claude|codex|agy`（不适用，需独立导入 UI）**：omp 该参数触发终端交互式会话选择器（`main.ts::loadSessionPicker({foreign:true})`），RPC/桌面启动无法交互，暂不接入。
-9. omp 听写 `dictation_*` RPC（当前系统语音，降级登记）。
+12. **导出 HTML（已完成）**：命令面板「导出会话 HTML」→ RPC `export_html`（`workbench.rs::export_active_session_html`，成功路径复制到剪贴板）。**分享加密链接（已完成）**：顶栏「分享」先弹确认框（说明上传到 omp 分享服务与持有链接者可访问），确认后后台 `omp share <会话文件>`，`session_files::extract_share_link` 提取链接并复制到剪贴板；失败明确报错、不回退复制 jsonl；`--gist` 不做。
+14. **插件/技能安装卸载（已完成）**：`extensions_view.rs` PluginsPanel 安装输入 + 逐插件卸载（确认后后台 `omp plugin install|uninstall`）；SkillsPanel「从注册表安装」（后台 `omp skill install -g -y`）；CLI 经 `omp-core/src/omp_env.rs::omp_cli_run_sync`（固定子命令 argv，不经 shell）。插件 `doctor --json` 与 `--fix`（二次确认、不加载扩展代码）、技能注册表搜索与发布预检/确认已接。
+16b. **`--from-claude|codex|agy`（Claude 导入已接，codex/agy 降级）**：`--from-*` 触发终端交互式会话选择器，RPC/桌面启动无法交互；设置-数据-配置目录页新增「导入外部会话（Claude Code）」，调用非交互的 `omp session import-claude <jsonl> [--cwd]`（`session_files::import_claude_session_sync`）；`--from-codex`/`--from-agy` 无对应非交互子命令（`--no-session`/`--mode rpc` 实测被拒），保持降级登记。
+9. **语音输入（系统语音，已补强）**：远程会话隐藏麦克风、识别错误内联展示且按钮可重试、切换会话自动停止听写；本地 Whisper 评估见 `docs/32-whisper-evaluation.md`（未接，需实机基准）；无设置开关（默认开启，避免设置字段门禁牵连）。
 13. 远程 relay 接通（docs/23 §6 降级）。
-15. **`omp auth` / `omp secrets`（宿主层已完成，UI 未接）**：`omp_env.rs` 新增 `omp_secrets_list_sync` / `omp_secrets_add_sync`（stdin 传值）/ `omp_secrets_remove_sync`、`omp_auth_export_to_file_sync` / `omp_auth_import_from_file_sync`，以及 `parse_secrets_list` / `parse_auth_export` 解析单测；`run_quiet_streams` 支持 stdin 并分通道返回 stdout/stderr。凭据与密钥弹窗文件写入被 CC Safety Net（`secret.variant.credentials.separator`）拦截，UI 入口与命令面板尚未接线。
+15. **`omp secrets`（已完成 UI）/ `omp auth`（不做）**：设置-数据-应用控制页新增凭据区（`data_view.rs::AppControlPanel`：list 脱敏展示名称/时间与存储位置、add 值经 stdin 提交后清空输入、remove 二次确认、名称字符校验），评审见 `docs/33-credentials-security-review.md`；`omp auth export/import` 产出明文凭据文件，不做。
+
+### P1-C（已落地 · 2027-01-02）
+
+18. **工作流模板库（已完成）**：`flow_library::builtin_workflow_templates`（research / research-summary 带 `topic` 参数）+ `list_workflow_templates`（用户/项目 `workflows/templates/*.json` 覆盖内置）；流程库「从模板新建」按钮预填编辑器。
+19. **运行前参数弹窗（已完成）**：`workflow_dag::plan_workflow_run_with_inputs`；有参数的工作流点运行弹参数框，必填校验后确认运行。
+20. **从会话生成流程草稿（已完成）**：`omp-core/src/flow_compose.rs`（会话摘要、提示词、回答解析）+ `flow_panel.rs` 侧问（btw）生成，只消费开始后新增的侧问记录；workflow 草稿预填编辑器，skill 草稿提示去技能页。
+21. **语音输入补强（已完成）**：远程会话隐藏麦克风、错误内联、切会话自动停；Whisper 评估见 `docs/32-whisper-evaluation.md`。
+22. **凭据安全评审与面板（已完成）**：见 `docs/33-credentials-security-review.md` 与第 15 条。
 
 ### P2（终端专属/低价值，不建议做）
 
-`bench`、`gallery`、`play`、`render`、`spot` 类基准、`omp say`/TTS、`stream`/`clip`/`/live` 直播、`collab`/`join`、`tiny-models`、`browser-relay`（桌面浏览器预览已降级）。
+`bench`、`gallery`、`play`、`render`、`spot` 类基准、`omp say`/TTS、`stream`/`clip`/`/live` 直播、`collab`/`join`、`tiny-models`（`browser-relay` 已在设置-插件页提供安装入口，不内嵌网页预览）。
 
 ## 14. 复核命令
 

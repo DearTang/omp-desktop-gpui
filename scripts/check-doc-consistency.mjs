@@ -3,7 +3,7 @@
  * 文档与仓库事实一致性门禁：版本号、设置字段/页面数、应用控制能力数、真机 QA 统计、功能台账统计。
  * 用法：node scripts/check-doc-consistency.mjs
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -60,9 +60,30 @@ export function collectFacts(root = ROOT) {
   }
 }
 
+export function screenshotRefs(manualQa) {
+  const refs = new Set()
+  for (const item of [...(manualQa?.archived ?? []), ...(manualQa?.pending ?? [])]) {
+    for (const entry of item?.history ?? []) {
+      const text = typeof entry?.evidence === 'string' ? entry.evidence : ''
+      for (const match of text.matchAll(/docs\/screenshots\/[A-Za-z0-9_./-]+\.(?:png|jpe?g|webp)/g)) {
+        refs.add(match[0])
+      }
+    }
+  }
+  return [...refs].sort()
+}
+
 export function checkDocConsistency(root = ROOT) {
   const facts = collectFacts(root)
   const errors = []
+  const manualQaRaw = readText(root, 'docs/manual-qa.json')
+  const manualQa = JSON.parse(manualQaRaw)
+  for (const ref of screenshotRefs(manualQa)) {
+    if (!existsSync(join(root, ref))) errors.push(`manual-qa 截图缺失：${ref}`)
+  }
+  if (/docs\/screenshots\/(?!evidence\/|reference\/|fixtures\/)/.test(manualQaRaw)) {
+    errors.push('manual-qa 截图引用必须位于 docs/screenshots/{evidence,reference,fixtures}/ 下')
+  }
   if (!facts.version) errors.push('desktop-gpui/Cargo.toml 缺少 version')
   if (facts.version !== facts.changelogVersion) {
     errors.push(`Cargo 版本 ${facts.version} 与 CHANGELOG 顶部 ${facts.changelogVersion} 不一致`)

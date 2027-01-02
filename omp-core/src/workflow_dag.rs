@@ -41,16 +41,18 @@ const SCHEMA_TYPES: [&str; 7] = [
     "object", "array", "string", "number", "integer", "boolean", "null",
 ];
 
-fn id_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").expect("步骤 ID 正则必须有效"))
+fn id_pattern() -> Option<&'static Regex> {
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$").ok())
+        .as_ref()
 }
 
-fn template_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").expect("模板占位正则必须有效")
-    })
+fn template_pattern() -> Option<&'static Regex> {
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| Regex::new(r"\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}").ok())
+        .as_ref()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,7 +248,7 @@ pub fn analyze_workflow_definition(value: &Value) -> WorkflowAnalysis {
     let mut by_id: HashMap<String, usize> = HashMap::new();
     for (index, step) in steps.iter().enumerate() {
         let id = step_id_of(step);
-        if !id_pattern().is_match(id) {
+        if !id_pattern().is_some_and(|pattern| pattern.is_match(id)) {
             diagnostics.push(diagnostic(
                 "invalid_id",
                 format!("步骤 ID「{id}」不稳定"),
@@ -782,9 +784,20 @@ pub fn plan_workflow_run(
     cwd: &str,
     stamp: u128,
 ) -> Result<WorkflowRunPlan, String> {
-    let compiled = compile_workflow_to_script(value)?;
     let inputs = default_parameter_inputs(value);
-    let args = parse_workflow_parameters(value, &inputs)?;
+    plan_workflow_run_with_inputs(value, file_name, cwd, stamp, &inputs)
+}
+
+/// 与 [`plan_workflow_run`] 相同，但使用调用方传入的参数输入（运行前参数弹窗）。
+pub fn plan_workflow_run_with_inputs(
+    value: &Value,
+    file_name: &str,
+    cwd: &str,
+    stamp: u128,
+    inputs: &std::collections::BTreeMap<String, String>,
+) -> Result<WorkflowRunPlan, String> {
+    let compiled = compile_workflow_to_script(value)?;
+    let args = parse_workflow_parameters(value, inputs)?;
     let script_name = format!("wf-{}-{}", crate::flow_library::sanitize_step_id(file_name), stamp);
     let script_path = write_pending_script(cwd, &script_name, &compiled.script)?;
     let args_json = if args.is_empty() {
@@ -828,7 +841,10 @@ fn escape_template(text: &str) -> String {
 fn render_template(text: &str) -> String {
     let mut out = String::from("`");
     let mut last = 0;
-    for captures in template_pattern().captures_iter(text) {
+    let Some(pattern) = template_pattern() else {
+        return text.to_string();
+    };
+    for captures in pattern.captures_iter(text) {
         let Some(whole) = captures.get(0) else {
             continue;
         };

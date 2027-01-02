@@ -31,8 +31,8 @@ impl AppDirs {
         }
     }
 
-    pub fn from_env(identifier: impl Into<String>) -> Self {
-        Self::try_from_env(identifier).expect("无法定位应用数据目录")
+    pub fn from_env(identifier: impl Into<String>) -> Result<Self, String> {
+        Self::try_from_env(identifier).map_err(|error| format!("无法定位应用数据目录：{error}"))
     }
 
     pub fn try_from_env(identifier: impl Into<String>) -> std::io::Result<Self> {
@@ -167,7 +167,21 @@ pub fn install(host: RuntimeHost) -> Result<(), String> {
 }
 
 pub fn host() -> &'static RuntimeHost {
-    HOST.get().expect("共享运行时宿主尚未初始化")
+    static FALLBACK: std::sync::LazyLock<RuntimeHost> = std::sync::LazyLock::new(|| {
+        log::error!("共享运行时宿主尚未初始化：回退到临时目录空宿主");
+        let root = std::env::temp_dir().join("ompdesktop-uninitialized");
+        RuntimeHost::new(
+            AppDirs::new(
+                "ompdesktop-uninitialized",
+                root.join("data"),
+                root.join("config"),
+                root.join("local"),
+                None,
+            ),
+            Arc::new(NullEvents),
+        )
+    });
+    HOST.get().unwrap_or_else(|| &*FALLBACK)
 }
 
 pub fn try_host() -> Option<&'static RuntimeHost> {

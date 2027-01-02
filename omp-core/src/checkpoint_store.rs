@@ -593,6 +593,153 @@ pub fn unified_diff(old: &str, new: &str, path: &str) -> String {
     out
 }
 
+/// 行级变更块：`(old_start, old_len, new_lines)`，按 `unified_diff` 的上下文 3 行合并规则分组，
+/// 保证 hunk 索引与 Diff 视图的 hunk 一一对应。
+fn line_change_blocks(
+    old_lines: &[&str],
+    new_lines: &[&str],
+) -> Vec<(usize, usize, Vec<String>)> {
+    let n = old_lines.len();
+    let m = new_lines.len();
+    let mut ops: Vec<(char, &str)> = Vec::with_capacity(n + m);
+    if n.saturating_mul(m) > 1_000_000 {
+        ops.extend(old_lines.iter().map(|line| ('-', *line)));
+        ops.extend(new_lines.iter().map(|line| ('+', *line)));
+    } else {
+        let mut dp = vec![vec![0u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if old_lines[i] == new_lines[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if old_lines[i] == new_lines[j] {
+                ops.push((' ', old_lines[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(('-', old_lines[i]));
+                i += 1;
+            } else {
+                ops.push(('+', new_lines[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(('-', old_lines[i]));
+            i += 1;
+        }
+        while j < m {
+            ops.push(('+', new_lines[j]));
+            j += 1;
+        }
+    }
+    let change_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, (tag, _))| *tag != ' ')
+        .map(|(index, _)| index)
+        .collect();
+    if change_indices.is_empty() {
+        return Vec::new();
+    }
+    // 与 unified_diff 相同：前后各带 3 行上下文，相邻 hunk 合并。
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for index in change_indices {
+        let start = index.saturating_sub(3);
+        let end = (index + 4).min(ops.len());
+        match ranges.last_mut() {
+            Some((_, last_end)) if start <= *last_end => *last_end = (*last_end).max(end),
+            _ => ranges.push((start, end)),
+        }
+    }
+    let mut blocks = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        let old_start = ops[..start].iter().filter(|(tag, _)| *tag != '+').count();
+        let old_len = ops[start..end]
+            .iter()
+            .filter(|(tag, _)| *tag != '+')
+            .count();
+        let new_lines: Vec<String> = ops[start..end]
+            .iter()
+            .filter(|(tag, _)| *tag != '-')
+            .map(|(_, line)| line.to_string())
+            .collect();
+        blocks.push((old_start, old_len, new_lines));
+    }
+    blocks
+}
+
+/// 变更块（hunk）数量；无差异为 0。
+pub fn hunk_count(old: &str, new: &str) -> usize {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    line_change_blocks(&old_lines, &new_lines).len()
+}
+
+/// 按 hunk 选择重建文件：`accepted` 中的块取新侧，其余保留旧侧；不触碰磁盘。
+pub fn apply_selected_hunks(old: &str, new: &str, accepted: &[usize]) -> Result<String, String> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let blocks = line_change_blocks(&old_lines, &new_lines);
+    let mut chosen = vec![false; blocks.len()];
+    for &index in accepted {
+        let Some(flag) = chosen.get_mut(index) else {
+            return Err(format!("hunk 索引越界：{index}（共 {} 个）", blocks.len()));
+        };
+        *flag = true;
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut cursor = 0usize;
+    for (index, (old_start, old_len, new_block)) in blocks.iter().enumerate() {
+        out.extend(&old_lines[cursor..*old_start]);
+        if chosen[index] {
+            out.extend(new_block.iter().map(String::as_str));
+        } else {
+            out.extend(&old_lines[*old_start..*old_start + *old_len]);
+        }
+        cursor = old_start + *old_len;
+    }
+    out.extend(&old_lines[cursor..]);
+    let mut text = out.join("\n");
+    if old.ends_with('\n') && !text.is_empty() {
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+impl CheckpointStore {
+    /// 按 hunk 把检查点快照（旧）与当前文件（新）合并后写回工作区：`accepted` 中的块取当前内容，
+    /// 其余恢复为快照内容。文件不是 UTF-8 或当前与快照无差异时直接返回。
+    pub fn apply_hunks_to_file(
+        &self,
+        workspace: &Path,
+        id: &str,
+        rel_path: &str,
+        accepted: &[usize],
+    ) -> Result<(), String> {
+        let rel = normalize_rel_path(rel_path)?;
+        let meta = self.load(workspace, id)?;
+        let baseline = self.baseline_bytes(workspace, &meta, &rel)?.unwrap_or_default();
+        let target = workspace.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let current =
+            std::fs::read(&target).map_err(|error| format!("读取 {rel} 失败：{error}"))?;
+        let old = String::from_utf8(baseline)
+            .map_err(|_| format!("检查点里的 {rel} 不是 UTF-8，无法按 hunk 合并"))?;
+        let new = String::from_utf8(current)
+            .map_err(|_| format!("{rel} 不是 UTF-8，无法按 hunk 合并"))?;
+        if old == new {
+            return Ok(());
+        }
+        let merged = apply_selected_hunks(&old, &new, accepted)?;
+        crate::file_storage::atomic_write(&target, merged.as_bytes())
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +977,62 @@ mod tests {
         let meta = store.snapshot(&ws, 1).unwrap();
         assert!(store.restore_file(&ws, &meta.id, "../evil.txt").is_err());
         assert!(store.restore_file(&ws, "../bad", "a.txt").is_err());
+    }
+
+    #[test]
+    fn apply_selected_hunks_accepts_and_rejects_blocks() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
+        let new = "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n";
+        assert_eq!(hunk_count(old, new), 2);
+        assert_eq!(hunk_count(old, old), 0);
+        assert_eq!(
+            apply_selected_hunks(old, new, &[0]).unwrap(),
+            "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
+        );
+        assert_eq!(
+            apply_selected_hunks(old, new, &[1]).unwrap(),
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n"
+        );
+        assert_eq!(apply_selected_hunks(old, new, &[0, 1]).unwrap(), new);
+        assert_eq!(apply_selected_hunks(old, new, &[]).unwrap(), old);
+        assert!(apply_selected_hunks(old, new, &[2]).is_err());
+    }
+
+    #[test]
+    fn hunks_merge_with_context_like_unified_diff() {
+        let old = "a\nb\nc\nd\ne\n";
+        let new = "a\nB\nc\nd\nE\n";
+        assert_eq!(hunk_count(old, new), 1);
+        assert_eq!(apply_selected_hunks(old, new, &[0]).unwrap(), new);
+        assert_eq!(apply_selected_hunks(old, new, &[]).unwrap(), old);
+    }
+
+    #[test]
+    fn apply_hunks_to_file_writes_selected_blocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        init_repo(&ws);
+        // 12 行、两处改动相隔超过 3 行上下文，才拆成 2 个 hunk（与 unified_diff 一致）。
+        std::fs::write(
+            ws.join("a.txt"),
+            "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n",
+        )
+        .unwrap();
+        let store = CheckpointStore::from_root(temp.path().join("cp"));
+        let meta = store.snapshot(&ws, 1).unwrap();
+        std::fs::write(
+            ws.join("a.txt"),
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n",
+        )
+        .unwrap();
+        store
+            .apply_hunks_to_file(&ws, &meta.id, "a.txt", &[1])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n"
+        );
+        assert!(store.apply_hunks_to_file(&ws, &meta.id, "../evil", &[]).is_err());
     }
 }

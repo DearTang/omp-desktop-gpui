@@ -225,13 +225,12 @@ impl Render for SessionInfoBar {
                     .small()
                     .on_click({
                         let cwd = cwd.clone();
-                        move |_, _| {
-                            #[cfg(windows)]
+                        move |_, cx| {
+                            if let Err(error) =
+                                omp_core::external_open::open_path(std::path::Path::new(&cwd))
                             {
-                                let _ = std::process::Command::new("explorer").arg(&cwd).spawn();
+                                my_gpui_kit::services::toast_error(cx, error);
                             }
-                            #[cfg(not(windows))]
-                            let _ = &cwd;
                         }
                     }),
             )

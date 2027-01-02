@@ -5,6 +5,15 @@
 > 当前版本：`desktop-gpui 2.24.0`（`desktop-gpui/Cargo.toml` 唯一来源）
 > 本文用途：接续当前 GPUI 开发，区分已完成实现、未完成验收、未提交改动和下一步操作。
 
+## 0. 2027-01-02 结构治理（本轮）
+
+- 4 个巨型文件拆分为 `#[path]` 子模块（workbench 14,471→1,595、sidebar_view 10,869→582、transcript_view 6,732→1,264、session_actor 6,682→1,126，全部 ≤2000 行）；明细见 `docs/31-error-surface-baseline.md` §6。
+- 生产段错误面：P0 路径（进程/PTY/原子写/配置/更新/宿主/RPC 数据边界）清零；新增门禁 `scripts/check-rust-structure.mjs` + `scripts/rust-structure-budget.json`（剩余 9 unwrap / 28 expect / 0 panic，均在 P1/P2 文件）。
+- 平台策略：非 Windows 假成功分支改显式 `Err` + `main` 启动直接报错；决策见 `docs/adr/ADR-0003-platform-windows-only.md`。
+- 文档：新增 `docs/adr/ADR-0001..0005`、`docs/31-error-surface-baseline.md`；截图分 `docs/screenshots/{reference,evidence,fixtures}/`；`docs/28` 的验签描述已校准（已实现）。
+- 依赖：`scripts/gen-sbom.mjs`（`docs/sbom/sbom.cdx.json`，949 组件）、`scripts/verify-offline-build.mjs`、`docs/sbom/README.md`。
+- 未做：Linux `cargo check` CI job（本地无 Linux target 无法验证，未引入）；`my-gpui-kit` GitHub 镜像未创建（需人工建仓，见 `docs/sbom/README.md`）。
+
 ## 1. 当前结论
 
 - 架构与主要功能可用：`cargo check --workspace --locked --offline` 通过；`omp-core` 测试全绿。
@@ -31,7 +40,7 @@
 | `node scripts/check-app-control.mjs` | 通过 |
 | `node scripts/check-rust-warnings.mjs` | 通过（omp-core 25/25，desktop-gpui 162/162） |
 | `cargo fmt --all --check` | 失败：仓库未按默认 rustfmt 格式化（约 3.2 万行差异），暂不作为门禁 |
-| `docs/manual-qa.json` | 17 passed / 27 pending / 8 blocked |
+| `docs/manual-qa.json` | 17 passed / 39 pending / 8 blocked |
 
 ## 3. 本轮改动（2027-01-01，未提交）
 
@@ -59,6 +68,15 @@
 - `desktop-gpui/src/settings/usage_view.rs`：清理并发改动遗留的 2 条编译警告（`series_color` 未用参数 `p` 改 `_p`、未用 `TestQueryExt` 导入）。
 - `desktop-gpui/tests/status_window.rs`：`desktop_session_setting_opens_from_search_and_persists` 去掉依赖页面高度的 -600px 滚动（并发新增 `general.runtime.subagentMaxConcurrency` 字段后页面变长，滚动把 `desktopOnly` 字段滚出视口）。
 - `scripts/gpui-perf-baseline.mjs` + `scripts/gpui-perf-baseline.test.mjs` + `scripts/gpui-perf-budget.json` + `docs/perf-baseline.json` + `docs/30-perf-budget.md` + `package.json`（`perf:baseline` / `perf:check`）+ CI `package-test` job：性能基线与体积门禁（release exe 68.9 MiB、zip/setup 23.4 MiB、CLI 冷启动 90ms 中位数；预算 exe ≤76MB、包 ≤26MB、冷启动 ≤3000ms；`--write` 更新基线、`--check` 超预算失败）。
+
+### P1 补齐（2027-01-02，M0–M4）
+
+- M1A 浏览器验证链路：`omp-core/src/external_open.rs`（URL 校验 + 外部打开/资源管理器收敛，非 Windows 显式报错）；`apps.open_url` 能力（能力 76 项）；`transcript_view_tools.rs` 消费 `browser_details`（URL + 打开按钮 + 截图缩略图，本地图片解码 ≤32MiB 魔数校验）；插件页 browser-relay 安装入口（二次确认）。
+- M1B 日常控制：插件 doctor/`--fix`（不加载扩展）、后台任务 stop/kill/restart（二次确认）、技能搜索/安装/发布预检、Claude 会话导入（`omp session import-claude`；codex/agy 降级）。
+- M2 文件预览与 diff：`omp-core/src/file_edit.rs`（UTF-8 校验、指纹冲突拒绝、选区对话）；文件树文本预览高亮编辑/Ctrl+S/检查点；`.diff` DiffState 标注；`diff_comment` 评论持久化；`checkpoint_store` hunk 级/文件级拒绝与应用（二次确认）。
+- M3 工作流与分享：模板库（内置 + 目录覆盖）、运行前参数弹窗、`flow_compose` 侧问生成草稿、分享确认 + `omp share` 链接复制（`extract_share_link`）。
+- M4 语音与凭据：系统语音补强（远程隐藏、错误内联、切会话自动停）、Whisper 评估（`docs/32`）、凭据安全评审（`docs/33`）与 `omp secrets` 面板（设置-数据-应用控制页）。
+- 文档：`docs/26` 增 P1-C 条目；`docs/manual-qa.json` 新增 QA-092…QA-103（pending 39）；`docs/32-whisper-evaluation.md`、`docs/33-credentials-security-review.md`。
 
 ## 4. 未完成内容
 

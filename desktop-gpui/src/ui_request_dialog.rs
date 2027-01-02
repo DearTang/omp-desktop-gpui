@@ -3451,8 +3451,12 @@ pub(crate) fn parse_ask_questions(raw: Option<&serde_json::Value>) -> (Vec<AskQu
                     };
                     (
                         label.to_string(),
-                        text_field(option.as_object().unwrap(), "description")
-                            .or_else(|| text_field(option.as_object().unwrap(), "hint"))
+                        option
+                            .as_object()
+                            .and_then(|object| {
+                                text_field(object, "description")
+                                    .or_else(|| text_field(object, "hint"))
+                            })
                             .unwrap_or_default(),
                     )
                 };

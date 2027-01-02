@@ -79,8 +79,13 @@ pub struct ServiceInfo {
 /// 完整能力目录：保留既有 48 个主窗动作，并补充模型、定时任务、流程和发现能力。
 /// 唯一数据源为仓库 `docs/app-control/capabilities.json`，由门禁校验并由界面/模型共用。
 pub fn capabilities() -> Vec<Capability> {
-    serde_json::from_str(include_str!("../../docs/app-control/capabilities.json"))
-        .expect("应用控制能力目录 JSON 无效")
+    match serde_json::from_str(include_str!("../../docs/app-control/capabilities.json")) {
+        Ok(list) => list,
+        Err(error) => {
+            log::error!("应用控制能力目录 JSON 无效：{error}");
+            Vec::new()
+        }
+    }
 }
 
 pub fn capability(name: &str) -> Option<Capability> {

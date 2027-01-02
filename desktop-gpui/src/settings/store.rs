@@ -1135,7 +1135,9 @@ pub fn save_autoswitch(dirs: &AppDirs, data: &AutoSwitchData) -> Result<(), Stri
             }
         }
     }
-    let known = known.as_object().expect("自动切换设置必须序列化为对象");
+    let known = known
+        .as_object()
+        .ok_or("自动切换设置序列化结果必须是对象")?;
     for key in ["rules", "logs", "lastFired", "pendingModels"] {
         if let Some(value) = known.get(key) {
             object.insert(key.to_string(), value.clone());
@@ -1172,8 +1174,13 @@ pub fn save(dirs: &AppDirs, values: &SettingsValues) -> Result<(), String> {
         .as_object_mut()
         .ok_or("settings.json 的 gpui 必须是对象")?;
     let known = serde_json::to_value(values).map_err(|error| error.to_string())?;
-    let mut known = known.as_object().expect("设置值必须序列化为对象").clone();
-    let reliability = known.remove("reliability").expect("可靠性设置必须存在");
+    let mut known = known
+        .as_object()
+        .ok_or("设置值序列化结果必须是对象")?
+        .clone();
+    let reliability = known
+        .remove("reliability")
+        .ok_or("设置值缺少 reliability 字段")?;
     gpui.extend(known);
     // Vue persists these at gpui's top level; the canonical object is nested.
     for key in [
@@ -1204,7 +1211,7 @@ pub fn save(dirs: &AppDirs, values: &SettingsValues) -> Result<(), String> {
     target.extend(
         reliability
             .as_object()
-            .expect("可靠性设置必须序列化为对象")
+            .ok_or("可靠性设置序列化结果必须是对象")?
             .clone(),
     );
     if model_changed || thinking_changed {
@@ -1261,29 +1268,35 @@ pub fn update_shared_preferences(
     model_preferences::update(dirs, mutate)
 }
 
-fn runtime() -> &'static Runtime {
-    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("GPUI 设置运行时必须可创建")
-    })
+fn runtime() -> Result<&'static Runtime, String> {
+    static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|error| format!("创建 GPUI 设置运行时失败：{error}"))
+        })
+        .as_ref()
+        .map_err(|error| error.clone())
 }
 
 pub fn install_proxy(dirs: &AppDirs) {
-    let _ = runtime();
+    if let Err(error) = runtime() {
+        log::error!("安装代理前创建运行时失败：{error}");
+        return;
+    }
     proxy::install_config_dir(dirs.config_dir().to_path_buf());
     proxy::install();
 }
 
 pub fn save_proxy(settings: proxy::ProxySettings) -> Result<proxy::ProxySettings, String> {
-    runtime().block_on(proxy::proxy_settings_set(settings))
+    runtime()?.block_on(proxy::proxy_settings_set(settings))
 }
 
 pub fn test_proxy(settings: proxy::ProxySettings) -> Result<proxy::ProxyTestResult, String> {
-    runtime().block_on(proxy::proxy_test_connection(settings))
+    runtime()?.block_on(proxy::proxy_test_connection(settings))
 }
 
 #[cfg(test)]

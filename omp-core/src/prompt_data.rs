@@ -150,18 +150,18 @@ fn list_at(object: &Map<String, Value>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn list_mut<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+fn list_mut<'a>(object: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Vec<Value>> {
     if !object.get(key).is_some_and(Value::is_array) {
         object.insert(key.into(), json!([]));
     }
-    object.get_mut(key).unwrap().as_array_mut().unwrap()
+    object.get_mut(key).and_then(Value::as_array_mut)
 }
 
-fn map_mut<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+fn map_mut<'a>(object: &'a mut Map<String, Value>, key: &str) -> Option<&'a mut Map<String, Value>> {
     if !object.get(key).is_some_and(Value::is_object) {
         object.insert(key.into(), json!({}));
     }
-    object.get_mut(key).unwrap().as_object_mut().unwrap()
+    object.get_mut(key).and_then(Value::as_object_mut)
 }
 
 fn entry_list_mut<'a>(
@@ -169,14 +169,14 @@ fn entry_list_mut<'a>(
     scope: &str,
 ) -> Option<&'a mut Vec<Value>> {
     if scope == "global" {
-        Some(list_mut(state, "global"))
+        list_mut(state, "global")
     } else {
         let field = if project_path_of_scope(scope).is_some() {
             "byProject"
         } else {
             "byType"
         };
-        let entries = map_mut(state, field);
+        let entries = map_mut(state, field)?;
         if !entries.get(scope).is_some_and(Value::is_array) {
             entries.insert(scope.into(), json!([]));
         }
@@ -211,7 +211,9 @@ fn upsert_in_list(list: &mut Vec<Value>, id: &str, fields: Map<String, Value>) -
         .iter_mut()
         .find(|entry| entry["id"].as_str() == Some(id))
     {
-        merge_objects(existing.as_object_mut().unwrap(), fields);
+        if let Some(object) = existing.as_object_mut() {
+            merge_objects(object, fields);
+        }
         true
     } else {
         let mut entry = fields;
@@ -247,28 +249,28 @@ pub fn project_path_of_scope(scope: &str) -> Option<&str> {
 }
 
 fn default_prompts() -> Map<String, Value> {
-    json!({
+    match json!({
         "global": [], "byType": {}, "byProject": {}, "disabledBuiltin": [],
         "builtinOrder": [], "builtinEdits": {}, "businessTypes": DEFAULT_BUSINESS_TYPES,
         "businessTypeNames": {}, "sessionOrder": []
-    })
-    .as_object()
-    .unwrap()
-    .clone()
+    }) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 fn default_personas() -> Map<String, Value> {
-    json!({"personas": [], "activeId": "", "personaBySession": {}})
-        .as_object()
-        .unwrap()
-        .clone()
+    match json!({"personas": [], "activeId": "", "personaBySession": {}}) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 fn default_memories() -> Map<String, Value> {
-    json!({"byProject": {}, "bySession": {}})
-        .as_object()
-        .unwrap()
-        .clone()
+    match json!({"byProject": {}, "bySession": {}}) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
 }
 
 pub fn load_prompts(root: &Path) -> Result<Map<String, Value>, String> {
@@ -379,11 +381,10 @@ pub struct ResolvedPrompt {
 
 impl PromptEntry {
     fn fields(&self) -> Map<String, Value> {
-        serde_json::to_value(self)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone()
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
     }
 
     fn from_value(value: &Value) -> Self {
@@ -404,7 +405,10 @@ pub fn upsert_prompt(
     };
     entry.id = id.clone();
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        upsert_in_list(entry_list_mut(state, scope).unwrap(), &id, entry.fields());
+        let Some(list) = entry_list_mut(state, scope) else {
+            return Err("提示词作用域数据无效".to_string());
+        };
+        upsert_in_list(list, &id, entry.fields());
         Ok(())
     })?;
     Ok(entry)
@@ -412,9 +416,14 @@ pub fn upsert_prompt(
 
 pub fn remove_prompt(root: &Path, scope: &str, id: &str) -> Result<bool, String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let removed = remove_from_list(entry_list_mut(state, scope).unwrap(), id);
+        let Some(list) = entry_list_mut(state, scope) else {
+            return Err("提示词作用域数据无效".to_string());
+        };
+        let removed = remove_from_list(list, id);
         if removed {
-            list_mut(state, "sessionOrder").retain(|value| value.as_str() != Some(id));
+            if let Some(order) = list_mut(state, "sessionOrder") {
+                order.retain(|value| value.as_str() != Some(id));
+            }
         }
         Ok(removed)
     })
@@ -422,17 +431,18 @@ pub fn remove_prompt(root: &Path, scope: &str, id: &str) -> Result<bool, String>
 
 pub fn toggle_prompt(root: &Path, scope: &str, id: &str, enabled: bool) -> Result<bool, String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let list = entry_list_mut(state, scope).unwrap();
+        let Some(list) = entry_list_mut(state, scope) else {
+            return Err("提示词作用域数据无效".to_string());
+        };
         let Some(entry) = list
             .iter_mut()
             .find(|entry| entry["id"].as_str() == Some(id))
         else {
             return Ok(false);
         };
-        entry
-            .as_object_mut()
-            .unwrap()
-            .insert("enabled".into(), json!(enabled));
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("enabled".into(), json!(enabled));
+        }
         Ok(true)
     })
 }
@@ -442,9 +452,13 @@ pub fn reorder_prompts(root: &Path, scope: &str, ids: &[String]) -> Result<(), S
     update(root, PROMPTS_KEY, default_prompts, |state| {
         let scope_ids = entry_list(state, scope)
             .iter()
-            .map(|entry| entry["id"].as_str().unwrap().to_string())
+            .filter_map(|entry| entry["id"].as_str())
+            .map(str::to_string)
             .collect::<BTreeSet<_>>();
-        apply_order(list_mut(state, "sessionOrder"), &scope_ids, ids);
+        let Some(order) = list_mut(state, "sessionOrder") else {
+            return Err("提示词顺序数据无效".to_string());
+        };
+        apply_order(order, &scope_ids, ids);
         Ok(())
     })
 }
@@ -501,7 +515,9 @@ pub fn reorder_all_prompts(root: &Path, ids: &[String]) -> Result<(), String> {
             .cloned()
             .collect::<Vec<_>>();
         let ordered_set = ordered.iter().cloned().collect::<BTreeSet<_>>();
-        let order = list_mut(state, "sessionOrder");
+        let Some(order) = list_mut(state, "sessionOrder") else {
+            return Err("提示词顺序数据无效".to_string());
+        };
         let slots = order
             .iter()
             .enumerate()
@@ -528,7 +544,9 @@ pub fn reorder_all_prompts(root: &Path, ids: &[String]) -> Result<(), String> {
 /// 调整内置提示词顺序（写 `builtinOrder`）；`ids` 应只包含内置 key。
 pub fn reorder_builtins(root: &Path, ids: &[String]) -> Result<(), String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let order = list_mut(state, "builtinOrder");
+        let Some(order) = list_mut(state, "builtinOrder") else {
+            return Err("内置提示词顺序数据无效".to_string());
+        };
         let mut seen = BTreeSet::new();
         let mut next = Vec::new();
         for id in ids {
@@ -565,7 +583,9 @@ pub fn add_business_type(root: &Path, name: &str) -> Result<Option<String>, Stri
         return Ok(None);
     }
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let types = list_mut(state, "businessTypes");
+        let Some(types) = list_mut(state, "businessTypes") else {
+            return Err("业务类型数据无效".to_string());
+        };
         let mut index = 1;
         let code = loop {
             let candidate = format!("type-{index}");
@@ -575,20 +595,25 @@ pub fn add_business_type(root: &Path, name: &str) -> Result<Option<String>, Stri
             index += 1;
         };
         types.push(json!(code));
-        map_mut(state, "businessTypeNames").insert(code.clone(), json!(name));
+        let Some(names) = map_mut(state, "businessTypeNames") else {
+            return Err("业务类型名称数据无效".to_string());
+        };
+        names.insert(code.clone(), json!(name));
         Ok(Some(code))
     })
 }
 
 pub fn set_business_type_name(root: &Path, code: &str, name: &str) -> Result<bool, String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        if !list_mut(state, "businessTypes")
-            .iter()
-            .any(|value| value.as_str() == Some(code))
-        {
+        let Some(types) = list_mut(state, "businessTypes") else {
+            return Err("业务类型数据无效".to_string());
+        };
+        if !types.iter().any(|value| value.as_str() == Some(code)) {
             return Ok(false);
         }
-        let names = map_mut(state, "businessTypeNames");
+        let Some(names) = map_mut(state, "businessTypeNames") else {
+            return Err("业务类型名称数据无效".to_string());
+        };
         let name = name.trim();
         if name.is_empty() {
             names.remove(code);
@@ -601,13 +626,16 @@ pub fn set_business_type_name(root: &Path, code: &str, name: &str) -> Result<boo
 
 pub fn remove_business_type(root: &Path, code: &str) -> Result<bool, String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let types = list_mut(state, "businessTypes");
+        let Some(types) = list_mut(state, "businessTypes") else {
+            return Err("业务类型数据无效".to_string());
+        };
         let before = types.len();
         types.retain(|value| value.as_str() != Some(code));
         if before == types.len() {
             return Ok(false);
         }
         let removed_ids = map_mut(state, "byType")
+            .ok_or_else(|| "业务类型数据无效".to_string())?
             .remove(code)
             .as_ref()
             .and_then(Value::as_array)
@@ -617,24 +645,31 @@ pub fn remove_business_type(root: &Path, code: &str) -> Result<bool, String> {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        map_mut(state, "businessTypeNames").remove(code);
+        if let Some(names) = map_mut(state, "businessTypeNames") {
+            names.remove(code);
+        }
         let prefix = format!("{code}-");
         for field in ["disabledBuiltin", "builtinOrder"] {
-            list_mut(state, field)
-                .retain(|value| !value.as_str().is_some_and(|key| key.starts_with(&prefix)));
+            if let Some(list) = list_mut(state, field) {
+                list.retain(|value| !value.as_str().is_some_and(|key| key.starts_with(&prefix)));
+            }
         }
-        list_mut(state, "sessionOrder").retain(|value| {
-            !value
-                .as_str()
-                .is_some_and(|id| removed_ids.contains(id) || id.starts_with(&prefix))
-        });
+        if let Some(order) = list_mut(state, "sessionOrder") {
+            order.retain(|value| {
+                !value
+                    .as_str()
+                    .is_some_and(|id| removed_ids.contains(id) || id.starts_with(&prefix))
+            });
+        }
         Ok(true)
     })
 }
 
 pub fn toggle_builtin(root: &Path, key: &str, enabled: bool) -> Result<(), String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let disabled = list_mut(state, "disabledBuiltin");
+        let Some(disabled) = list_mut(state, "disabledBuiltin") else {
+            return Err("内置提示词状态数据无效".to_string());
+        };
         disabled.retain(|value| value.as_str() != Some(key));
         if !enabled {
             disabled.push(json!(key));
@@ -651,7 +686,12 @@ pub fn edit_builtin(
     prompt: Option<&str>,
 ) -> Result<(), String> {
     update(root, PROMPTS_KEY, default_prompts, |state| {
-        let edit = map_mut(map_mut(state, "builtinEdits"), key);
+        let Some(edits) = map_mut(state, "builtinEdits") else {
+            return Err("内置提示词覆盖数据无效".to_string());
+        };
+        let Some(edit) = map_mut(edits, key) else {
+            return Err("内置提示词覆盖数据无效".to_string());
+        };
         for (field, value) in [("label", label), ("prompt", prompt)] {
             if let Some(value) = value {
                 let value = value.trim();
@@ -889,11 +929,10 @@ pub struct Persona {
 
 impl Persona {
     fn fields(&self) -> Map<String, Value> {
-        serde_json::to_value(self)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone()
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
     }
     fn from_value(value: &Value) -> Self {
         let mut persona: Self = serde_json::from_value(value.clone()).unwrap_or_default();
@@ -926,11 +965,13 @@ fn find_persona<'a>(state: &'a Map<String, Value>, id: &str) -> Option<Persona> 
         .find(|persona| persona.id == id)
 }
 
-fn detach_persona(state: &mut Map<String, Value>, id: &str) {
+fn detach_persona(state: &mut Map<String, Value>, id: &str) -> Result<(), String> {
     if state["activeId"].as_str() == Some(id) {
         state.insert("activeId".into(), json!(""));
     }
-    let sessions = map_mut(state, "personaBySession");
+    let Some(sessions) = map_mut(state, "personaBySession") else {
+        return Err("人格会话绑定数据无效".to_string());
+    };
     let stale = sessions
         .iter()
         .filter(|(_, value)| value.as_str() == Some(id))
@@ -939,6 +980,7 @@ fn detach_persona(state: &mut Map<String, Value>, id: &str) {
     for session in stale {
         sessions.remove(&session);
     }
+    Ok(())
 }
 
 pub fn upsert_persona(root: &Path, mut persona: Persona) -> Result<Persona, String> {
@@ -950,9 +992,12 @@ pub fn upsert_persona(root: &Path, mut persona: Persona) -> Result<Persona, Stri
     persona.updated_at = now_ms();
     let id = persona.id.clone();
     update(root, PERSONAS_KEY, default_personas, |state| {
-        upsert_in_list(list_mut(state, "personas"), &id, persona.fields());
+        let Some(list) = list_mut(state, "personas") else {
+            return Err("人格数据无效".to_string());
+        };
+        upsert_in_list(list, &id, persona.fields());
         if !persona.enabled {
-            detach_persona(state, &id);
+            detach_persona(state, &id)?;
         }
         Ok(())
     })?;
@@ -961,26 +1006,28 @@ pub fn upsert_persona(root: &Path, mut persona: Persona) -> Result<Persona, Stri
 
 pub fn remove_persona(root: &Path, id: &str) -> Result<bool, String> {
     update(root, PERSONAS_KEY, default_personas, |state| {
-        let removed = remove_from_list(list_mut(state, "personas"), id);
-        detach_persona(state, id);
+        let Some(list) = list_mut(state, "personas") else {
+            return Err("人格数据无效".to_string());
+        };
+        let removed = remove_from_list(list, id);
+        detach_persona(state, id)?;
         Ok(removed)
     })
 }
 
 pub fn set_persona_enabled(root: &Path, id: &str, enabled: bool) -> Result<bool, String> {
     update(root, PERSONAS_KEY, default_personas, |state| {
-        let Some(entry) = list_mut(state, "personas")
-            .iter_mut()
-            .find(|entry| entry["id"].as_str() == Some(id))
-        else {
+        let Some(list) = list_mut(state, "personas") else {
+            return Err("人格数据无效".to_string());
+        };
+        let Some(entry) = list.iter_mut().find(|entry| entry["id"].as_str() == Some(id)) else {
             return Ok(false);
         };
-        entry
-            .as_object_mut()
-            .unwrap()
-            .insert("enabled".into(), json!(enabled));
+        if let Some(object) = entry.as_object_mut() {
+            object.insert("enabled".into(), json!(enabled));
+        }
         if !enabled {
-            detach_persona(state, id);
+            detach_persona(state, id)?;
         }
         Ok(true)
     })
@@ -1003,7 +1050,9 @@ pub fn bind_persona_session(root: &Path, session: &str, persona_id: &str) -> Res
     }
     update(root, PERSONAS_KEY, default_personas, |state| {
         let enabled = find_persona(state, persona_id).is_some_and(|persona| persona.enabled);
-        let sessions = map_mut(state, "personaBySession");
+        let Some(sessions) = map_mut(state, "personaBySession") else {
+            return Err("人格会话绑定数据无效".to_string());
+        };
         if enabled {
             sessions.insert(session.into(), json!(persona_id));
         } else {
@@ -1050,11 +1099,10 @@ pub struct Guardrail {
 
 impl Memory {
     fn fields(&self) -> Map<String, Value> {
-        serde_json::to_value(self)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone()
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
     }
     fn from_value(value: &Value) -> Self {
         serde_json::from_value(value.clone()).unwrap_or_default()
@@ -1063,11 +1111,10 @@ impl Memory {
 
 impl Guardrail {
     fn fields(&self) -> Map<String, Value> {
-        serde_json::to_value(self)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone()
+        match serde_json::to_value(self) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
+        }
     }
     fn from_value(value: &Value) -> Self {
         serde_json::from_value(value.clone()).unwrap_or_default()
@@ -1098,12 +1145,16 @@ fn project_field_mut<'a>(
     state: &'a mut Map<String, Value>,
     project: &str,
     field: &str,
-) -> &'a mut Vec<Value> {
-    let project = map_mut(map_mut(state, "byProject"), project);
+) -> Result<&'a mut Vec<Value>, String> {
+    let by_project = map_mut(state, "byProject").ok_or_else(|| "记忆项目数据无效".to_string())?;
+    let project = map_mut(by_project, project).ok_or_else(|| "记忆项目数据无效".to_string())?;
     if !project.get(field).is_some_and(Value::is_array) {
         project.insert(field.into(), json!([]));
     }
-    project.get_mut(field).unwrap().as_array_mut().unwrap()
+    project
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "记忆项目字段数据无效".to_string())
 }
 
 fn binding_ids(state: &Map<String, Value>, session: &str, field: &str) -> Vec<String> {
@@ -1127,11 +1178,18 @@ fn list_at_empty(value: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn set_binding_ids(state: &mut Map<String, Value>, session: &str, field: &str, ids: &[String]) {
+fn set_binding_ids(
+    state: &mut Map<String, Value>,
+    session: &str,
+    field: &str,
+    ids: &[String],
+) -> Result<(), String> {
     if session.is_empty() {
-        return;
+        return Ok(());
     }
-    let sessions = map_mut(state, "bySession");
+    let Some(sessions) = map_mut(state, "bySession") else {
+        return Err("记忆会话绑定数据无效".to_string());
+    };
     let has_other = ["memories", "guardrails"]
         .iter()
         .any(|key| key != &field && !binding_ids_from(sessions, session, key).is_empty());
@@ -1143,10 +1201,13 @@ fn set_binding_ids(state: &mut Map<String, Value>, session: &str, field: &str, i
         .collect::<Vec<_>>();
     if ids.is_empty() && !has_other {
         sessions.remove(session);
-        return;
+        return Ok(());
     }
-    let binding = map_mut(sessions, session);
+    let Some(binding) = map_mut(sessions, session) else {
+        return Err("记忆会话绑定数据无效".to_string());
+    };
     binding.insert(field.into(), json!(ids));
+    Ok(())
 }
 
 fn binding_ids_from(sessions: &Map<String, Value>, session: &str, field: &str) -> Vec<String> {
@@ -1156,16 +1217,22 @@ fn binding_ids_from(sessions: &Map<String, Value>, session: &str, field: &str) -
         .unwrap_or_default()
 }
 
-fn detach_memory_ids(state: &mut Map<String, Value>, field: &str, id: &str) {
-    let sessions = map_mut(state, "bySession");
+fn detach_memory_ids(state: &mut Map<String, Value>, field: &str, id: &str) -> Result<(), String> {
+    let Some(sessions) = map_mut(state, "bySession") else {
+        return Err("记忆会话绑定数据无效".to_string());
+    };
     let stale = sessions
         .iter()
         .filter(|(_, binding)| list_at_empty(&binding[field]).contains(&id.to_string()))
         .map(|(session, _)| session.clone())
         .collect::<Vec<_>>();
     for session in stale {
-        let binding = map_mut(sessions, &session);
-        list_mut(binding, field).retain(|value| value.as_str() != Some(id));
+        let Some(binding) = map_mut(sessions, &session) else {
+            continue;
+        };
+        if let Some(list) = list_mut(binding, field) {
+            list.retain(|value| value.as_str() != Some(id));
+        }
         if ["memories", "guardrails"]
             .iter()
             .all(|key| list_at_empty(&binding[*key]).is_empty())
@@ -1173,6 +1240,7 @@ fn detach_memory_ids(state: &mut Map<String, Value>, field: &str, id: &str) {
             sessions.remove(&session);
         }
     }
+    Ok(())
 }
 
 pub fn upsert_memory(root: &Path, project: &str, mut memory: Memory) -> Result<Memory, String> {
@@ -1188,7 +1256,7 @@ pub fn upsert_memory(root: &Path, project: &str, mut memory: Memory) -> Result<M
     let id = memory.id.clone();
     update(root, MEMORIES_KEY, default_memories, |state| {
         upsert_in_list(
-            project_field_mut(state, project, "memories"),
+            project_field_mut(state, project, "memories")?,
             &id,
             memory.fields(),
         );
@@ -1199,9 +1267,9 @@ pub fn upsert_memory(root: &Path, project: &str, mut memory: Memory) -> Result<M
 
 pub fn remove_memory(root: &Path, project: &str, id: &str) -> Result<bool, String> {
     update(root, MEMORIES_KEY, default_memories, |state| {
-        let removed = remove_from_list(project_field_mut(state, project, "memories"), id);
+        let removed = remove_from_list(project_field_mut(state, project, "memories")?, id);
         if removed {
-            detach_memory_ids(state, "memories", id);
+            detach_memory_ids(state, "memories", id)?;
         }
         Ok(removed)
     })
@@ -1233,7 +1301,7 @@ pub fn upsert_guardrail(
     let id = guardrail.id.clone();
     update(root, MEMORIES_KEY, default_memories, |state| {
         upsert_in_list(
-            project_field_mut(state, project, "guardrails"),
+            project_field_mut(state, project, "guardrails")?,
             &id,
             guardrail.fields(),
         );
@@ -1244,9 +1312,9 @@ pub fn upsert_guardrail(
 
 pub fn remove_guardrail(root: &Path, project: &str, id: &str) -> Result<bool, String> {
     update(root, MEMORIES_KEY, default_memories, |state| {
-        let removed = remove_from_list(project_field_mut(state, project, "guardrails"), id);
+        let removed = remove_from_list(project_field_mut(state, project, "guardrails")?, id);
         if removed {
-            detach_memory_ids(state, "guardrails", id);
+            detach_memory_ids(state, "guardrails", id)?;
         }
         Ok(removed)
     })
@@ -1254,14 +1322,14 @@ pub fn remove_guardrail(root: &Path, project: &str, id: &str) -> Result<bool, St
 
 pub fn set_session_memories(root: &Path, session: &str, ids: &[String]) -> Result<(), String> {
     update(root, MEMORIES_KEY, default_memories, |state| {
-        set_binding_ids(state, session, "memories", ids);
+        set_binding_ids(state, session, "memories", ids)?;
         Ok(())
     })
 }
 
 pub fn set_session_guardrails(root: &Path, session: &str, ids: &[String]) -> Result<(), String> {
     update(root, MEMORIES_KEY, default_memories, |state| {
-        set_binding_ids(state, session, "guardrails", ids);
+        set_binding_ids(state, session, "guardrails", ids)?;
         Ok(())
     })
 }
@@ -1278,7 +1346,9 @@ pub fn claim_pending(
             binding_ids(state, PENDING_SESSION_ID, "guardrails"),
         );
         if !temporary_session.is_empty() && (!result.0.is_empty() || !result.1.is_empty()) {
-            let sessions = map_mut(state, "bySession");
+            let Some(sessions) = map_mut(state, "bySession") else {
+                return Err("记忆会话绑定数据无效".to_string());
+            };
             if let Some(pending) = sessions.remove(PENDING_SESSION_ID) {
                 sessions
                     .entry(temporary_session.to_string())
@@ -1295,7 +1365,9 @@ pub fn rekey_session(root: &Path, old_id: &str, next_id: &str) -> Result<(), Str
         return Ok(());
     }
     update(root, MEMORIES_KEY, default_memories, |state| {
-        let sessions = map_mut(state, "bySession");
+        let Some(sessions) = map_mut(state, "bySession") else {
+            return Err("记忆会话绑定数据无效".to_string());
+        };
         if let Some(binding) = sessions.remove(old_id) {
             sessions.entry(next_id.to_string()).or_insert(binding);
         }
@@ -1311,7 +1383,9 @@ pub fn rekey_project(root: &Path, old_path: &str, new_path: &str) -> Result<(), 
         return Ok(());
     }
     update(root, MEMORIES_KEY, default_memories, |state| {
-        let projects = map_mut(state, "byProject");
+        let Some(projects) = map_mut(state, "byProject") else {
+            return Err("记忆项目数据无效".to_string());
+        };
         if let Some(items) = projects.remove(from) {
             projects.entry(to.to_string()).or_insert(items);
         }
@@ -1551,7 +1625,7 @@ mod tests {
         .unwrap();
         toggle_builtin(root, &format!("{code}-one"), false).unwrap();
         let mut state = load_prompts(root).unwrap();
-        list_mut(&mut state, "sessionOrder").push(json!("x"));
+        list_mut(&mut state, "sessionOrder").unwrap().push(json!("x"));
         save_prompts(root, state).unwrap();
         assert!(remove_business_type(root, &code).unwrap());
         let state = load_prompts(root).unwrap();

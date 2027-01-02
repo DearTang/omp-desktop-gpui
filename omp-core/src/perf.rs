@@ -772,6 +772,36 @@ fn process_readings() -> Vec<ProcessReading> {
     Vec::new()
 }
 
+/// 构造 `omp ps <stop|kill|restart> <unit-id> [--dir=<project>]` 参数。
+pub fn daemon_control_args(
+    action: &str,
+    unit_id: &str,
+    project_dir: Option<&str>,
+) -> Result<Vec<String>, String> {
+    if !matches!(action, "stop" | "kill" | "restart") {
+        return Err(format!("不支持的后台任务操作：{action}"));
+    }
+    let id = unit_id.trim();
+    if id.is_empty() {
+        return Err("后台任务单元 id 为空".into());
+    }
+    let mut args = vec!["ps".to_string(), action.to_string(), id.to_string()];
+    if let Some(dir) = project_dir.map(str::trim).filter(|value| !value.is_empty()) {
+        args.push(format!("--dir={dir}"));
+    }
+    Ok(args)
+}
+
+/// 停止/终止/重启一个 daemon 单元：project scope 带 `--dir` 定位，其它 scope 直接用单元 id。
+pub fn control_daemon_unit(
+    action: &str,
+    unit: &DaemonUnit,
+) -> Result<crate::omp_env::OmpCliResult, String> {
+    let dir = (unit.scope_kind == "project").then_some(unit.scope_name.as_str());
+    let args = daemon_control_args(action, &unit.id, dir)?;
+    crate::omp_env::omp_cli_run_sync(&args, Duration::from_secs(30), None, "后台任务控制")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,5 +985,19 @@ mod tests {
             fallback.error.as_deref(),
             Some("未找到 omp 可执行文件，无法查询 daemon 单元")
         );
+    }
+
+    #[test]
+    fn daemon_control_args_builds_ps_commands() {
+        assert_eq!(
+            daemon_control_args("stop", "abc", None).unwrap(),
+            vec!["ps", "stop", "abc"]
+        );
+        assert_eq!(
+            daemon_control_args("restart", "abc", Some("F:/demo")).unwrap(),
+            vec!["ps", "restart", "abc", "--dir=F:/demo"]
+        );
+        assert!(daemon_control_args("destroy", "abc", None).is_err());
+        assert!(daemon_control_args("kill", "  ", None).is_err());
     }
 }

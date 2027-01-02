@@ -309,9 +309,10 @@ pub fn default_data(domain: &str) -> Value {
     match domain {
         "schedules" => json!({"tasks": [], "runs": []}),
         "flow-library" => json!({"entries": [], "dismissed": [], "pendingDrafts": []}),
-        "projects" => {
-            serde_json::to_value(ProjectsState::default()).expect("默认项目状态必须可序列化")
-        }
+        "projects" => serde_json::to_value(ProjectsState::default()).unwrap_or_else(|error| {
+            log::error!("序列化默认项目状态失败：{error}");
+            Value::Object(Default::default())
+        }),
         "settings" => Value::Object(Default::default()),
         _ => Value::Null,
     }
@@ -342,10 +343,9 @@ fn read_wrapped(path: &Path) -> Result<Option<Value>, String> {
         .map_err(|error| format!("解析状态失败：{}：{error}", path.display()))?;
     validate_wrapped(&wrapped, path)?;
     if wrapped.get("schemaVersion").is_none() {
-        wrapped
-            .as_object_mut()
-            .unwrap()
-            .insert("schemaVersion".into(), json!(STATE_SCHEMA_VERSION));
+        if let Some(object) = wrapped.as_object_mut() {
+            object.insert("schemaVersion".into(), json!(STATE_SCHEMA_VERSION));
+        }
     }
     Ok(Some(wrapped))
 }
@@ -372,7 +372,9 @@ where
     let target = if value.get("schemaVersion").is_some()
         && value.get("data").is_some_and(Value::is_object)
     {
-        value.get_mut("data").expect("checked data")
+        value
+            .get_mut("data")
+            .ok_or_else(|| format!("状态缺少 data 字段：{}", path.display()))?
     } else {
         &mut value
     };
@@ -403,7 +405,12 @@ fn write_validated(dirs: &AppDirs, domain: &str, data: Value) -> Result<(), Stri
     let path = domain_path(dirs, domain)?;
     let wrapped = match read_wrapped(&path)? {
         Some(mut wrapped) => {
-            wrapped.as_object_mut().unwrap().insert("data".into(), data);
+            {
+                let object = wrapped
+                    .as_object_mut()
+                    .ok_or_else(|| format!("状态根节点必须是对象：{}", path.display()))?;
+                object.insert("data".into(), data);
+            }
             wrapped
         }
         None => json!({"schemaVersion": STATE_SCHEMA_VERSION, "data": data}),
@@ -434,7 +441,10 @@ where
         Some(wrapped) => wrapped,
         None => json!({"schemaVersion": STATE_SCHEMA_VERSION, "data": default_data(domain)}),
     };
-    mutate(wrapped.get_mut("data").unwrap())?;
+    let data = wrapped
+        .get_mut("data")
+        .ok_or_else(|| format!("状态缺少 data 字段：{}", path.display()))?;
+    mutate(data)?;
     if !wrapped["data"].is_object() {
         return Err("状态数据必须是 JSON 对象".into());
     }

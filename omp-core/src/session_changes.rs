@@ -16,13 +16,13 @@ pub const MAX_FILE_CHANGE_RECORDS: usize = 2048;
 
 /// 文件修改工具名单；会话变更清单与转录账本共用，避免两处分类漂移。
 pub fn is_file_change_tool(name: &str) -> bool {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
     PATTERN
         .get_or_init(|| {
-            Regex::new(r"(?i)^(?:write|write_file|edit|edit_file|apply_patch|str_replace|str_replace_editor|replace)$")
-                .expect("文件修改工具正则合法")
+            Regex::new(r"(?i)^(?:write|write_file|edit|edit_file|apply_patch|str_replace|str_replace_editor|replace)$").ok()
         })
-        .is_match(name)
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(name))
 }
 
 /// 相对所属根目录的路径；根目录见 `root`。
@@ -210,10 +210,11 @@ fn hashline_header_path(line: &str) -> Option<String> {
 }
 
 fn hashline_op(line: &str) -> bool {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    static PATTERN: OnceLock<Option<Regex>> = OnceLock::new();
     PATTERN
-        .get_or_init(|| Regex::new(r"^(?:(?:PUT|CUT)\s+\d+|REM$|MV\s+\S)").expect("hashline 操作行正则合法"))
-        .is_match(line.trim())
+        .get_or_init(|| Regex::new(r"^(?:(?:PUT|CUT)\s+\d+|REM$|MV\s+\S)").ok())
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(line.trim()))
 }
 
 fn detect_edit_input_dialect(input: &str) -> Option<EditInputDialect> {

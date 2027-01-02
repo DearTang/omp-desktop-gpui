@@ -313,7 +313,9 @@ pub fn save_server(
     if !root.is_object() {
         root = JsonValue::Object(Map::new());
     }
-    let object = root.as_object_mut().expect("根节点为对象");
+    let Some(object) = root.as_object_mut() else {
+        return Err("MCP 配置根节点必须是对象".into());
+    };
     let servers = object
         .entry("mcpServers")
         .or_insert_with(|| JsonValue::Object(Map::new()));
@@ -362,10 +364,10 @@ pub fn save_server(
         entry.remove("args");
         entry.remove("env");
     }
-    servers
-        .as_object_mut()
-        .expect("mcpServers 为对象")
-        .insert(draft.name.trim().to_string(), JsonValue::Object(entry));
+    let Some(servers) = servers.as_object_mut() else {
+        return Err("MCP 配置 mcpServers 必须是对象".into());
+    };
+    servers.insert(draft.name.trim().to_string(), JsonValue::Object(entry));
     write_root(&path, &root)
 }
 

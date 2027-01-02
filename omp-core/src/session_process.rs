@@ -367,24 +367,45 @@ pub fn spawn_session_command(
 
     let job = SessionJob::new()?;
     #[cfg(windows)]
-    job.attach(guard.0.as_ref().expect("刚 spawn，必然存在"))
-        .map_err(|error| format!("把 omp 会话挂入 Job 失败：{error}"))?;
+    {
+        let child = guard
+            .0
+            .as_ref()
+            .ok_or_else(|| format!("启动{label}后子进程句柄缺失"))?;
+        job.attach(child)
+            .map_err(|error| format!("把 omp 会话挂入 Job 失败：{error}"))?;
+    }
     let (id, stdin, stdout, stderr) = {
-        let child = guard.0.as_mut().expect("刚 spawn，必然存在");
+        let child = guard
+            .0
+            .as_mut()
+            .ok_or_else(|| format!("启动{label}后子进程句柄缺失"))?;
         let id = child.id();
         let stdin = SessionChildStdin {
-            inner: child.stdin.take().expect("stdin 已 piped"),
+            inner: child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("启动{label}后 stdin 管道缺失"))?,
         };
         let stdout = SessionChildOutput {
-            inner: child.stdout.take().expect("stdout 已 piped"),
+            inner: child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("启动{label}后 stdout 管道缺失"))?,
         };
         let stderr = SessionChildError {
-            inner: child.stderr.take().expect("stderr 已 piped"),
+            inner: child
+                .stderr
+                .take()
+                .ok_or_else(|| format!("启动{label}后 stderr 管道缺失"))?,
         };
         (id, stdin, stdout, stderr)
     };
     // 所有权交接给 SessionProcess：守卫里已无子进程，析构不会再杀
-    let child = guard.0.take().expect("刚 spawn，必然存在");
+    let child = guard
+        .0
+        .take()
+        .ok_or_else(|| format!("启动{label}后子进程句柄缺失"))?;
     Ok(SessionSpawn {
         process: SessionProcess { child, id },
         job,

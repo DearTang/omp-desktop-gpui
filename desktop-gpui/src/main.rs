@@ -29,7 +29,10 @@ fn set_secret_path(root: &mut serde_json::Value, path: &str, secret: String) -> 
         if !current.get(*part).is_some_and(serde_json::Value::is_object) {
             current[*part] = serde_json::json!({});
         }
-        current = current.get_mut(*part).expect("刚写入的对象");
+        let Some(next) = current.get_mut(*part) else {
+            return Err(format!("密钥路径无法写入：{part}"));
+        };
+        current = next;
     }
     current[parts[parts.len() - 1]] = serde_json::Value::String(secret);
     Ok(())
@@ -137,7 +140,13 @@ fn wait_for_job(
 fn run_control_mcp(extra: &[String]) -> i32 {
     use std::io::{BufRead as _, Write as _};
     let auto_start = !extra.iter().any(|arg| arg == "--no-start");
-    let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
+    let dirs = match omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            eprintln!("{error}");
+            return 2;
+        }
+    };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -312,7 +321,13 @@ fn run_control_cli() -> Option<i32> {
             return Some(2);
         }
     }
-    let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
+    let dirs = match omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            println!("{}", serde_json::json!({"ok": false, "error": error}));
+            return Some(2);
+        }
+    };
     let request = omp_core::control_http::CallRequest {
         action,
         args: payload,
@@ -354,6 +369,11 @@ fn suppress_child_error_dialogs() {
 fn suppress_child_error_dialogs() {}
 
 fn main() {
+    #[cfg(not(windows))]
+    {
+        eprintln!("当前平台不支持：OMP Desktop GPUI 仅支持 Windows（x86_64-pc-windows-msvc）");
+        std::process::exit(1);
+    }
     suppress_child_error_dialogs();
     if let Some(code) = run_control_cli() {
         std::process::exit(code);
@@ -362,7 +382,13 @@ fn main() {
     let Some(_instance_guard) = desktop_gpui::single_instance::acquire() else {
         return;
     };
-    let dirs = omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER);
+    let dirs = match omp_core::host::AppDirs::from_env(desktop_gpui::APP_IDENTIFIER) {
+        Ok(dirs) => dirs,
+        Err(error) => {
+            eprintln!("启动失败：{error}");
+            std::process::exit(1);
+        }
+    };
     // 日志必须先于 install_runtime：否则启动链里的同步/代理/桥接日志在 logger 安装前全部丢失。
     let log_t0 = std::time::Instant::now();
     desktop_gpui::logging::init(dirs.clone());

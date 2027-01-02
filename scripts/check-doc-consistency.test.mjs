@@ -76,6 +76,50 @@ test('checkDocConsistency 不把数字前缀漂移当成命中', () => {
   }
 })
 
+test('checkDocConsistency 校验 manual-qa 截图引用存在且位于分类目录', () => {
+  const root = mkdtempSync(join(tmpdir(), 'omp-doc-check-'))
+  try {
+    const manualQa = (ref) =>
+      JSON.stringify({
+        archived: [
+          {
+            status: 'passed',
+            history: [
+              {
+                result: 'passed',
+                testedAt: '2027-01-01',
+                testedVersion: '2.23.0',
+                evidence: `截图：${ref}`,
+              },
+            ],
+          },
+          { status: 'passed' },
+        ],
+        pending: [{ status: 'pending' }, { status: 'pending' }, { status: 'blocked' }],
+      })
+    writeFixture(root, { 'docs/manual-qa.json': manualQa('docs/screenshots/evidence/ok.png') })
+    mkdirSync(join(root, 'docs', 'screenshots', 'evidence'), { recursive: true })
+    writeFileSync(join(root, 'docs', 'screenshots', 'evidence', 'ok.png'), 'png')
+    assert.deepEqual(checkDocConsistency(root).errors, [])
+
+    writeFixture(root, { 'docs/manual-qa.json': manualQa('docs/screenshots/evidence/missing.png') })
+    assert.ok(
+      checkDocConsistency(root).errors.some((error) =>
+        error.includes('manual-qa 截图缺失：docs/screenshots/evidence/missing.png'),
+      ),
+    )
+
+    writeFixture(root, { 'docs/manual-qa.json': manualQa('docs/screenshots/old.png') })
+    assert.ok(
+      checkDocConsistency(root).errors.some((error) =>
+        error.includes('docs/screenshots/{evidence,reference,fixtures}/'),
+      ),
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('checkDocConsistency 报告版本、字段数、能力数与 QA 统计漂移', () => {
   const root = mkdtempSync(join(tmpdir(), 'omp-doc-check-'))
   try {

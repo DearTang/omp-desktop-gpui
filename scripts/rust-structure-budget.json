@@ -1,0 +1,28 @@
+{
+  "maxFileLines": 2000,
+  "grandfathered": {
+    "desktop-gpui/src/agent_panels.rs": 2058,
+    "desktop-gpui/src/app.rs": 2591,
+    "desktop-gpui/src/file_tree_panel.rs": 2775,
+    "desktop-gpui/src/float_ball.rs": 2253,
+    "desktop-gpui/src/flow_panel.rs": 3210,
+    "desktop-gpui/src/home_dialogs.rs": 2953,
+    "desktop-gpui/src/settings/extensions_view.rs": 3428,
+    "desktop-gpui/src/settings/models_view.rs": 4611,
+    "desktop-gpui/src/settings/prompts_view.rs": 2066,
+    "desktop-gpui/src/settings/state.rs": 2817,
+    "desktop-gpui/src/settings/usage_view.rs": 2265,
+    "desktop-gpui/src/task_hud.rs": 2716,
+    "desktop-gpui/src/terminal_dock.rs": 2463,
+    "desktop-gpui/src/ui_request_dialog.rs": 4232,
+    "desktop-gpui/src/welcome_view.rs": 3722,
+    "omp-core/src/agent.rs": 2327,
+    "omp-core/src/approval_overlay.rs": 2050,
+    "omp-core/src/git_ops.rs": 2865,
+    "omp-core/src/omp_env.rs": 5074,
+    "omp-core/src/remote_host.rs": 2030,
+    "omp-core/src/session_transcript.rs": 4898,
+    "omp-core/src/usage.rs": 2624
+  },
+  "errorSurface": {}
+}

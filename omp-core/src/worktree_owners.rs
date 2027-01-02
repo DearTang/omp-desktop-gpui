@@ -259,7 +259,9 @@ fn insert_limited(
     }
     entries.insert(worktree.to_string(), source.to_string());
     while entries.len() > MAX_ENTRIES {
-        entries.shift_remove_index(0).expect("条目数超过上限");
+        if entries.shift_remove_index(0).is_none() {
+            break;
+        }
     }
     true
 }

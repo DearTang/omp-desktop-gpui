@@ -901,6 +901,10 @@ fn execute_action(
             let cwd = workbench.read(cx).active_cwd.clone().unwrap_or_default();
             execute_data(&dirs, action, args, &cwd)
         }
+        "apps.open_url" => {
+            let url = require_string(args, "url")?;
+            omp_core::external_open::open_url(&url).map(|url| json!({ "ok": true, "url": url }))
+        }
         "schedules.run" => {
             let dirs = workbench.read(cx).dirs.clone();
             let id = require_string(args, "id")?;
@@ -1428,5 +1432,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("版本已冲突"), "{error}");
+    }
+
+    #[test]
+    fn 打开链接能力校验协议并记录为写权限() {
+        let capability = omp_core::control::capability("apps.open_url").unwrap();
+        assert_eq!(capability.access, omp_core::control::Access::Write);
+        assert!(!capability.confirmation);
+        assert!(omp_core::external_open::open_url("file:///C:/x").is_err());
+        assert!(omp_core::external_open::validate_url("https://example.com").is_ok());
     }
 }

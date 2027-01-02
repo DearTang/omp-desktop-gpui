@@ -2,6 +2,264 @@
   "schemaVersion": 1,
   "pending": [
     {
+      "id": "QA-099",
+      "feature": "GPUI 工作流模板与参数弹窗",
+      "testPoint": "核对流程库内置模板（research / research-summary）、运行前参数弹窗与确认运行。",
+      "recordedAt": "2027-01-02T06:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "已打开流程库面板（命令面板进入）"
+      ],
+      "steps": [
+        "流程库点击「research」模板按钮，确认编辑器预填内置模板定义",
+        "对带参数（topic）的模板点击「运行」，确认弹出参数框且必填校验生效",
+        "填写参数并确认，核对生成的运行参数传入 workflow_dag 且参数缺失时拒绝运行"
+      ],
+      "expected": "模板可覆盖（用户/项目 workflows/templates/*.json 优先）；参数弹窗校验必填项；确认后按参数运行。",
+      "status": "pending",
+      "sources": ["gpui-new｜M3 工作流模板与参数｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-100",
+      "feature": "GPUI 从会话生成流程草稿",
+      "testPoint": "核对流程库「生成草稿」走侧问（btw）不进入主转录，回答解析为流程 JSON 并预填编辑器。",
+      "recordedAt": "2027-01-02T06:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "当前为本地会话且已有若干消息"
+      ],
+      "steps": [
+        "流程库输入用途说明后点击「生成草稿」",
+        "等待侧问记录出现，确认主转录未插入用户/助手消息",
+        "确认生成的流程 JSON 预填到编辑器，解析失败时显示内联错误"
+      ],
+      "expected": "生成草稿使用侧问通道；仅消费开始后新增的侧问记录；解析成功预填编辑器，失败提示不静默。",
+      "status": "pending",
+      "sources": ["gpui-new｜M3 flow_compose｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-101",
+      "feature": "GPUI 分享会话加密链接",
+      "testPoint": "核对分享按钮先弹确认，确认后调用 omp share 提取链接并复制，失败明确报错不回退复制文件。",
+      "recordedAt": "2027-01-02T06:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "本机 omp CLI 可用且已登录分享服务"
+      ],
+      "steps": [
+        "顶栏点击「分享」，确认出现上传说明与确认框，取消不执行",
+        "确认后核对后台执行 omp share <会话文件>，成功时提示并复制加密链接",
+        "断网或未登录时确认显示失败原因（不回退复制 jsonl）"
+      ],
+      "expected": "分享需二次确认；链接提取正确并复制到剪贴板；失败明确报错。",
+      "status": "pending",
+      "sources": ["gpui-new｜M3 分享链接｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-102",
+      "feature": "GPUI 语音输入补强",
+      "testPoint": "核对远程会话隐藏麦克风、识别错误内联展示与可重试、切换会话自动停止听写。",
+      "recordedAt": "2027-01-02T06:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "系统已安装中文语音识别包（Windows 语音包或 macOS）"
+      ],
+      "steps": [
+        "打开远程会话，确认工具栏不显示麦克风按钮",
+        "在本地会话开启语音输入后切换会话，确认听写自动停止",
+        "制造识别错误（拒绝麦克风权限或断开设备），确认错误内联显示且再次点击可重试"
+      ],
+      "expected": "远程会话不提供语音；错误内联展示（红色）且按钮可重试；切会话停止引擎并清空预览。",
+      "status": "pending",
+      "sources": ["gpui-new｜M4 语音补强｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-103",
+      "feature": "GPUI 凭据（omp secrets）面板",
+      "testPoint": "核对凭据列表脱敏展示、值经 stdin 添加、删除二次确认与名称校验。",
+      "recordedAt": "2027-01-02T06:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "本机 omp CLI 可用"
+      ],
+      "steps": [
+        "设置-数据-应用控制页查看凭据区，确认展示存储位置与名称/时间（不显示值）",
+        "输入非法名称提交，确认内联报错；合法名称+值提交后值输入框清空且列表刷新",
+        "点击删除出现确认条，取消不执行，确认后执行 omp secrets remove 并刷新"
+      ],
+      "expected": "列表不展示密钥值；值经 stdin 提交；删除需二次确认；不提供导出/导入凭据。",
+      "status": "pending",
+      "sources": ["gpui-new｜M4 omp secrets 面板｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-093",
+      "feature": "GPUI 后台任务停止/重启/终止",
+      "testPoint": "核对后台任务面板逐单元停止、重启、终止的二次确认、scope 定位与结果回显。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "存在至少一个 omp daemon 单元（如 agent mesh 或项目后台服务）"
+      ],
+      "steps": [
+        "打开命令面板「后台任务 / 服务」，确认列出单元及其状态与操作按钮",
+        "点击「停止」确认出现「确认停止后台任务…？」确认条，点取消后不执行",
+        "点确认后确认执行 omp ps stop <unit-id>（project scope 带 --dir）并回显结果，面板自动刷新",
+        "对重启/终止重复确认流程，核对失败时显示中文错误"
+      ],
+      "expected": "操作前必须二次确认；按 unit.id 与 scope 正确调用 omp ps；结果与错误可见且面板刷新。",
+      "status": "pending",
+      "sources": ["gpui-new｜M1B 后台任务控制｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-092",
+      "feature": "GPUI 技能搜索与发布",
+      "testPoint": "核对注册表搜索（omp skill search --json）、安装按钮与发布预检/确认/缺 token 报错。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "可访问 Skillshare 注册表"
+      ],
+      "steps": [
+        "设置-扩展-技能页输入关键词点击「搜索注册表」，确认结果列表显示名称/版本/描述/下载数",
+        "点击某条结果的「安装」，确认走 omp skill install -g -y <spec> 并刷新本地技能",
+        "填写本地技能目录点击「发布预检」，确认显示 --dry-run 输出并出现确认条",
+        "取消确认后不发布；无 registry token 时点确认发布应显示明确错误"
+      ],
+      "expected": "搜索/安装/预检/确认发布流程完整，失败信息明示不静默。",
+      "status": "pending",
+      "sources": ["gpui-new｜M1B 技能搜索与发布｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-098",
+      "feature": "GPUI 插件 doctor 与修复",
+      "testPoint": "核对插件 doctor 诊断结果展示与 --fix 二次确认（不加载扩展代码）。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "本机 ~/.omp/plugins 至少存在一个已安装插件"
+      ],
+      "steps": [
+        "设置-扩展-插件页点击「运行 doctor」，确认逐项展示 name/status/message 与正常/异常标签",
+        "存在异常项时点击「尝试修复」确认出现二次确认条，取消后不执行",
+        "确认后核对执行 omp plugin doctor --fix --json（不带 --load-extensions）并刷新结果"
+      ],
+      "expected": "doctor 结果正确解析展示；修复需二次确认且不加载扩展代码；失败信息明示。",
+      "status": "pending",
+      "sources": ["gpui-new｜M1B 插件 doctor｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-097",
+      "feature": "GPUI 文件预览高亮与行内编辑",
+      "testPoint": "核对文本预览高亮、编辑保存、外部修改冲突、保存前检查点与选中代码对话。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "打开一个 Git 工作区项目并选中 UTF-8 文本文件"
+      ],
+      "steps": [
+        "在文件树打开 .rs/.ts/.py/.toml/.md 等文件，确认预览显示语法高亮",
+        "点击「编辑」进入编辑模式，修改内容后按 Ctrl+S 或点「保存」，确认写入磁盘并显示「已保存」",
+        "在外部修改同一文件后再点保存，确认提示「文件已被外部修改，请重新加载后再保存」且不覆盖",
+        "编辑模式下选中若干行点击「选中代码对话」，确认输入框填入文件与行范围及选中代码",
+        "打开非 UTF-8 或二进制文件，确认只能只读预览且无法进入编辑"
+      ],
+      "expected": "高亮、编辑保存、冲突拒绝、检查点与选区对话均可用；非 UTF-8 只读。",
+      "status": "pending",
+      "sources": ["gpui-new｜M2 文件预览增强｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-096",
+      "feature": "GPUI Diff 组件渲染与评论",
+      "testPoint": "核对检查点 .diff 文件用 Diff 组件渲染、行评论槽填入草稿与 Git 面板评论持久化。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "存在带变更的 Git 工作区会话与至少一个按轮检查点"
+      ],
+      "steps": [
+        "在变更胶囊弹层点击「查看本轮 diff」，确认用 Diff 组件渲染（增删着色/行号）",
+        "在 Diff 行上触发添加注释，确认输入框填入文件与行范围评论模板",
+        "在 Git 面板选中 diff 行添加评论并「添加到会话」，确认评论持久化到数据目录并在重开面板后恢复"
+      ],
+      "expected": "diff 组件化渲染与评论注入可用；评论按会话持久化。",
+      "status": "pending",
+      "sources": ["gpui-new｜M2 diff 组件与评论｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-095",
+      "feature": "GPUI 浏览器验证链路（外部打开与工具截图）",
+      "testPoint": "核对所有外链统一走系统浏览器、协议校验、apps.open_url 控制能力、browser 工具结果截图与 browser-relay 入口。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "本机安装 Chrome 并可通过控制接口调用桌面能力"
+      ],
+      "steps": [
+        "在会话消息中点击 https 外链，确认用系统默认浏览器打开；非 http/https 链接被拒绝并提示",
+        "通过应用控制调用 apps.open_url（合法 https 链接、非法 file 链接），确认分别返回 {ok,url} 与中文错误且进审计",
+        "在会话中让 agent 使用 browser 工具截图（需已安装 relay 扩展），确认工具卡展示截图缩略图并可放大、「在浏览器打开」按钮可用",
+        "打开设置-插件页点击「安装浏览器扩展」，确认出现二次确认条，取消后不执行"
+      ],
+      "expected": "外链打开统一校验且可观测失败；apps.open_url 行为与审计正确；browser_details 截图与链接可交互；browser-relay 安装有二次确认。",
+      "status": "pending",
+      "sources": ["gpui-new｜M1A 浏览器验证链路｜2027-01-02"],
+      "history": []
+    },
+    {
+      "id": "QA-094",
+      "feature": "GPUI Claude 会话导入 UI",
+      "testPoint": "核对设置-数据页导入 Claude Code 会话 JSONL 的校验、执行与结果回显。",
+      "recordedAt": "2027-01-02T03:00:00.000Z",
+      "version": "2.24.0",
+      "regression": true,
+      "preconditions": [
+        "运行 GPUI 版本桌面窗口",
+        "准备一个 Claude Code 会话 JSONL 文件"
+      ],
+      "steps": [
+        "打开设置-数据-配置目录页，确认显示「导入外部会话（Claude Code）」区域与路径/工作目录输入框",
+        "不填路径点击导入，确认提示「请填写 Claude 会话 JSONL 路径」",
+        "填写有效 JSONL 与可选 --cwd 目录后点击导入，确认调用 omp session import-claude 并回显输出路径",
+        "填写不存在的文件，确认显示中文错误且不静默"
+      ],
+      "expected": "Claude 会话导入可用且错误明示；Codex / Antigravity 仍为降级登记。",
+      "status": "pending",
+      "sources": ["gpui-new｜M1B 导入 UI｜2027-01-02"],
+      "history": []
+    },
+    {
       "id": "QA-081",
       "feature": "GPUI 定时任务卡片与编辑器",
       "testPoint": "核对 860px 弹窗内三列等宽等高卡片、卡片状态与图标操作、触发规则预设与 5 次预览、执行记录与中断收尾。",
@@ -527,7 +785,7 @@
           "testedAt": "2026-12-19T13:50:35.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "已实测 cargo run 原生 GPUI 窗口（非安装包）：正常态显示 omp 19.8.3、C:\\Users\\argus\\.bun\\bin\\omp.exe、真实数据与日志目录；隔离 HOME/PATH 后显示 omp 未安装。UIA 核对主题切换、最小化、最大化/还原、关闭；标题栏拖动精确移动 120×70，修复 WindowControlArea::Drag 后日志不再出现 RefCell already borrowed。截图：docs/screenshots/gpui-status-ready.png、gpui-status-missing.png、gpui-status-missing-light.png。关闭后确认 desktop-gpui.exe 进程退出。未完成托盘菜单实测与安装包内验收；托盘菜单点击会移动真实指针并影响用户桌面，未强求。证据：F:/tmp/gpui-validation/。",
+          "evidence": "已实测 cargo run 原生 GPUI 窗口（非安装包）：正常态显示 omp 19.8.3、C:\\Users\\argus\\.bun\\bin\\omp.exe、真实数据与日志目录；隔离 HOME/PATH 后显示 omp 未安装。UIA 核对主题切换、最小化、最大化/还原、关闭；标题栏拖动精确移动 120×70，修复 WindowControlArea::Drag 后日志不再出现 RefCell already borrowed。截图：docs/screenshots/evidence/gpui-status-ready.png、gpui-status-missing.png、gpui-status-missing-light.png。关闭后确认 desktop-gpui.exe 进程退出。未完成托盘菜单实测与安装包内验收；托盘菜单点击会移动真实指针并影响用户桌面，未强求。证据：F:/tmp/gpui-validation/。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo run -p desktop-gpui（2.15.3，debug，PID 36680）"
         },
@@ -535,7 +793,7 @@
           "testedAt": "2026-12-20T00:51:43.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "最终 debug 构建复验：正常态主窗口与诊断抽屉可打开，omp 版本、数据目录、日志目录及运行环境均来自真实探测；隔离 HOME/PATH 下诊断抽屉明确显示 omp 未安装及隔离目录。修复顶部诊断按钮此前只展开侧栏、无法打开抽屉的问题，并新增 missing_omp_diagnostics_open_from_the_header 回归测试。截图：docs/screenshots/gpui-final-diagnostics.png、gpui-final-missing-diagnostics.png。托盘菜单因 Windows 合并同名托盘图标，未能可靠区分 GPUI 与已安装旧版，未实测菜单点击；退出清场仍待托盘菜单验收。安装包内回归未做。",
+          "evidence": "最终 debug 构建复验：正常态主窗口与诊断抽屉可打开，omp 版本、数据目录、日志目录及运行环境均来自真实探测；隔离 HOME/PATH 下诊断抽屉明确显示 omp 未安装及隔离目录。修复顶部诊断按钮此前只展开侧栏、无法打开抽屉的问题，并新增 missing_omp_diagnostics_open_from_the_header 回归测试。截图：docs/screenshots/evidence/gpui-final-diagnostics.png、gpui-final-missing-diagnostics.png。托盘菜单因 Windows 合并同名托盘图标，未能可靠区分 GPUI 与已安装旧版，未实测菜单点击；退出清场仍待托盘菜单验收。安装包内回归未做。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui --bin desktop-gpui（2.15.3，debug，正常态 PID 16180，缺失态 PID 34536，隔离 HOME/PATH）"
         }
@@ -567,7 +825,7 @@
           "testedAt": "2026-12-19T19:14:30.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "开发构建实测：一次短周期任务按本地时区触发，约 12 秒结束，运行记录 succeeded，回写真实会话 ID 01a28fb0-cfd8-754d-8348-9a442ee22a4b，进程树仅一个会话且未重复触发。光标常亮并跳过无变化目录刷新后，稳定段 CPU 约 0.94%–2.50%，工作集约 162 MB。截图：docs/screenshots/gpui-final-accept.png。尚未完成安装包内完整工作台回归。",
+          "evidence": "开发构建实测：一次短周期任务按本地时区触发，约 12 秒结束，运行记录 succeeded，回写真实会话 ID 01a28fb0-cfd8-754d-8348-9a442ee22a4b，进程树仅一个会话且未重复触发。光标常亮并跳过无变化目录刷新后，稳定段 CPU 约 0.94%–2.50%，工作集约 162 MB。截图：docs/screenshots/evidence/gpui-final-accept.png。尚未完成安装包内完整工作台回归。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo run -p desktop-gpui（2.15.3，debug，PID 97228）"
         },
@@ -575,7 +833,7 @@
           "testedAt": "2026-12-19T20:49:27.056Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "最终 release 构建（2.15.3，PID 116008）在隔离 USERPROFILE 下复验：默认模型定时任务与无效模型定时任务均未创建运行记录；手动点击「立即检查并运行」后状态仍无变化。此前开发构建已验证真实发送、草稿清空、审批取消和一次定时任务成功，证据见上一条。新增 missing_model_finishes_management_run_as_failed 回归测试通过（9 项 actor + 3 项 app 测试），但错误收尾修复尚未在最终窗口实测。本轮未标记通过。截图：docs/screenshots/gpui-release-workbench.png。",
+          "evidence": "最终 release 构建（2.15.3，PID 116008）在隔离 USERPROFILE 下复验：默认模型定时任务与无效模型定时任务均未创建运行记录；手动点击「立即检查并运行」后状态仍无变化。此前开发构建已验证真实发送、草稿清空、审批取消和一次定时任务成功，证据见上一条。新增 missing_model_finishes_management_run_as_failed 回归测试通过（9 项 actor + 3 项 app 测试），但错误收尾修复尚未在最终窗口实测。本轮未标记通过。截图：docs/screenshots/evidence/gpui-release-workbench.png。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo build -p desktop-gpui --release（2.15.3，PID 116008，隔离 USERPROFILE=F:/tmp/gpui-release-qa/home）"
         },
@@ -583,7 +841,7 @@
           "testedAt": "2026-12-20T05:08:00.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "最终 release 复验（PID 122956，2.15.3）：前次未触发源于隔离夹具缺少 schemaVersion=1，并非调度失效。补齐后两个同周期任务各触发一次，运行记录 ID 唯一；无效模型任务在发送前失败并收尾，默认模型任务因隔离环境无默认模型由 omp 明确报错后收尾。跨 65 秒复核运行记录保持 2 条，未重复触发。此前开发构建的真实发送、草稿清空、审批取消及定时成功证据仍有效。定向测试 13 项 management、5 项 sidebar、9 项 session_actor、3 项 app 全部通过，release 构建成功。截图：docs/screenshots/gpui-release-workbench.png。按项目规则，登记版本 2.15.3 与正式运行版本相同，不可标记 passed，仍待 X.Y.Z-test 包或更高版本验收。",
+          "evidence": "最终 release 复验（PID 122956，2.15.3）：前次未触发源于隔离夹具缺少 schemaVersion=1，并非调度失效。补齐后两个同周期任务各触发一次，运行记录 ID 唯一；无效模型任务在发送前失败并收尾，默认模型任务因隔离环境无默认模型由 omp 明确报错后收尾。跨 65 秒复核运行记录保持 2 条，未重复触发。此前开发构建的真实发送、草稿清空、审批取消及定时成功证据仍有效。定向测试 13 项 management、5 项 sidebar、9 项 session_actor、3 项 app 全部通过，release 构建成功。截图：docs/screenshots/evidence/gpui-release-workbench.png。按项目规则，登记版本 2.15.3 与正式运行版本相同，不可标记 passed，仍待 X.Y.Z-test 包或更高版本验收。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo build -p desktop-gpui --bin desktop-gpui --release（2.15.3，复验 PID 122956，最终界面 PID 125892，隔离 USERPROFILE=F:/tmp/gpui-release-qa/home）"
         }
@@ -616,7 +874,7 @@
           "testedAt": "2026-12-20T02:23:25.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "真实 GPUI 窗口实测：设置中心导航、字段搜索跳转与代理字段渲染正常；隔离配置保存保留 unknown/future 字段；点击测试连接后，日志确认进入测试态、后台结果返回并完成轮询，PrintWindow 截图确认页面显示「经代理请求失败: error sending request for url (https://www.gstatic.com/generate_204)」。定向组件测试覆盖点击、失败结果与持久化。截图：docs/screenshots/gpui-settings-network.png。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按项目规则不标 passed。",
+          "evidence": "真实 GPUI 窗口实测：设置中心导航、字段搜索跳转与代理字段渲染正常；隔离配置保存保留 unknown/future 字段；点击测试连接后，日志确认进入测试态、后台结果返回并完成轮询，PrintWindow 截图确认页面显示「经代理请求失败: error sending request for url (https://www.gstatic.com/generate_204)」。定向组件测试覆盖点击、失败结果与持久化。截图：docs/screenshots/evidence/gpui-settings-network.png。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按项目规则不标 passed。",
           "ompVersion": "19.8.3",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui（2.15.3，debug，PID 29100，隔离 HOME/APPDATA/LOCALAPPDATA）"
         },
@@ -624,7 +882,7 @@
           "testedAt": "2026-12-20T03:00:00.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "桌面会话过滤已接通：真实 GPUI 窗口中开启时仅显示夹具桌面会话，关闭后桌面与外部会话同时显示；重启后保持关闭。projects.json 的 onlyDesktopSessions 真实变更，futureProjectField、projectOrder 与 projects 均保留。截图：docs/screenshots/gpui-desktop-filter-on.png、gpui-desktop-filter-off.png、gpui-desktop-filter-restart.png。定向设置测试 13 项、侧栏过滤 1 项、来源登记 1 项、缺文件容错 1 项、真实窗口搜索跳转与保存 1 项全部通过。真实新会话验收未完成：隔离夹具项目最初不存在，修正后 omp 子进程仍立即退出（诊断显示 omp 19.8.4 可探测），因此未把 sessionFile 运行期登记或新会话可见性标为真窗口通过；该链路由 session_created_registers_its_real_file_as_desktop_owned 确定性测试覆盖。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
+          "evidence": "桌面会话过滤已接通：真实 GPUI 窗口中开启时仅显示夹具桌面会话，关闭后桌面与外部会话同时显示；重启后保持关闭。projects.json 的 onlyDesktopSessions 真实变更，futureProjectField、projectOrder 与 projects 均保留。截图：docs/screenshots/evidence/gpui-desktop-filter-on.png、gpui-desktop-filter-off.png、gpui-desktop-filter-restart.png。定向设置测试 13 项、侧栏过滤 1 项、来源登记 1 项、缺文件容错 1 项、真实窗口搜索跳转与保存 1 项全部通过。真实新会话验收未完成：隔离夹具项目最初不存在，修正后 omp 子进程仍立即退出（诊断显示 omp 19.8.4 可探测），因此未把 sessionFile 运行期登记或新会话可见性标为真窗口通过；该链路由 session_created_registers_its_real_file_as_desktop_owned 确定性测试覆盖。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui --bin desktop-gpui --offline（2.15.3，debug，过滤验收 PID 28752，重启 PID 31240，新会话尝试 PID 34948，隔离 HOME/APPDATA/LOCALAPPDATA）"
         },
@@ -632,7 +890,7 @@
           "testedAt": "2026-12-20T03:20:46.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "补齐上一条未完成的真实新会话验收。此前 omp 退出的根因是隔离 HOME 未配置默认模型；本次仅在隔离环境写入 models.yml（回环地址、非真实密钥）和 config.yml 的 modelRoles.default，没有复制或读取真实凭据。真实 GPUI 窗口点击「项目新建会话」后 omp 19.8.4 启动成功，白名单自动新增真实文件 sessions/--f--tmp-gpui-desktop-filter-qa-project--/2026-12-20T03-17-28-968Z_01a29174-5108-75b7-8e77-acf2ebf55a85.jsonl，侧栏显示「新会话」且外部会话仍被隐藏。截图：docs/screenshots/gpui-desktop-source-live.png。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
+          "evidence": "补齐上一条未完成的真实新会话验收。此前 omp 退出的根因是隔离 HOME 未配置默认模型；本次仅在隔离环境写入 models.yml（回环地址、非真实密钥）和 config.yml 的 modelRoles.default，没有复制或读取真实凭据。真实 GPUI 窗口点击「项目新建会话」后 omp 19.8.4 启动成功，白名单自动新增真实文件 sessions/--f--tmp-gpui-desktop-filter-qa-project--/2026-12-20T03-17-28-968Z_01a29174-5108-75b7-8e77-acf2ebf55a85.jsonl，侧栏显示「新会话」且外部会话仍被隐藏。截图：docs/screenshots/evidence/gpui-desktop-source-live.png。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui --bin desktop-gpui --offline（2.15.3，debug，PID 35548，隔离 HOME/APPDATA/LOCALAPPDATA）"
         },
@@ -640,7 +898,7 @@
           "testedAt": "2026-12-20T04:27:30.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "完成提醒真实窗口验收：隔离 HOME 使用回环 OpenAI 兼容测试模型与真实 omp 19.8.4，不复制真实凭据。关闭设置完成真实回合，completion-event=1、sound=0、attention=0；开启设置且窗口在前台完成真实回合，completion-event=2、sound=0、attention=0；随后 Edge 置前（原生 GetForegroundWindow 返回 PID 35668，目标 GPUI PID 21668），延迟模型回合完成后 sound=1、attention=1，且仅该失焦回合产生反馈。requests 共 4 条。设置页搜索跳转、开关与 settings.json doneNoticeEnabled=true 已核对。截图：docs/screenshots/gpui-done-notice-closed.png、gpui-done-notice-foreground.png、gpui-done-notice-background.png、gpui-done-notice-setting.png。确定性测试覆盖默认关闭、持久化、真实终态去重、非终态、历史恢复、canonical ID、两路反馈各一次及窗口设置搜索保存。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
+          "evidence": "完成提醒真实窗口验收：隔离 HOME 使用回环 OpenAI 兼容测试模型与真实 omp 19.8.4，不复制真实凭据。关闭设置完成真实回合，completion-event=1、sound=0、attention=0；开启设置且窗口在前台完成真实回合，completion-event=2、sound=0、attention=0；随后 Edge 置前（原生 GetForegroundWindow 返回 PID 35668，目标 GPUI PID 21668），延迟模型回合完成后 sound=1、attention=1，且仅该失焦回合产生反馈。requests 共 4 条。设置页搜索跳转、开关与 settings.json doneNoticeEnabled=true 已核对。截图：docs/screenshots/evidence/gpui-done-notice-closed.png、gpui-done-notice-foreground.png、gpui-done-notice-background.png、gpui-done-notice-setting.png。确定性测试覆盖默认关闭、持久化、真实终态去重、非终态、历史恢复、canonical ID、两路反馈各一次及窗口设置搜索保存。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui --bin desktop-gpui --offline（2.15.3，debug，PID 21668，隔离 HOME/APPDATA/LOCALAPPDATA，回环测试端口 18991）"
         },
@@ -648,7 +906,7 @@
           "testedAt": "2026-12-20T07:10:00.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "默认值页真实窗口验收：三个控件均渲染；智能计划与极速模式功能经真实点击保存，重启后保持关闭/开启；settings.json 保留 future 与 gpui.unknown 字段。对话模式的下拉菜单可见，但测试工具无法观察 MySelect 浮层选项，实际选择与重启保持未验证；存储往返、旧 agent 值迁移、非法值拒绝和消息组装已有定向测试。截图：docs/screenshots/gpui-settings-defaults.png。未做安装包验收；登记版本与运行版本同为 2.15.3，按规则不标 passed。",
+          "evidence": "默认值页真实窗口验收：三个控件均渲染；智能计划与极速模式功能经真实点击保存，重启后保持关闭/开启；settings.json 保留 future 与 gpui.unknown 字段。对话模式的下拉菜单可见，但测试工具无法观察 MySelect 浮层选项，实际选择与重启保持未验证；存储往返、旧 agent 值迁移、非法值拒绝和消息组装已有定向测试。截图：docs/screenshots/evidence/gpui-settings-defaults.png。未做安装包验收；登记版本与运行版本同为 2.15.3，按规则不标 passed。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；cargo build --manifest-path desktop-gpui/Cargo.toml --bin desktop-gpui --offline（2.15.3，debug，保存 PID 28596，重启 PID 34804，项目内隔离 HOME/APPDATA/LOCALAPPDATA）"
         }
@@ -685,7 +943,7 @@
           "testedAt": "2026-12-20T12:00:00.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "最终 debug 构建自动验证：desktop-gpui 131 项单元测试、10 项窗口测试及 omp-core 287 项测试通过，cargo build 成功。真实隔离窗口已完成四页渲染：可靠性开关真实点击并保存 retryEnabled=true；用户 AGENTS.md 正文通过界面保存并自动维护 @AGENTS.evolved.md；人格保存后出现在列表；QA 项目记忆保存后出现在列表并写入 memories.json。提示词、人格、记忆与护栏页签均实际切换。保存函数回归测试覆盖无 Change 事件时读取当前控件并写入 @pending 绑定，但真实 UIA 输入后 bySession 仍为空，绑定 UI 端到端验证未通过，故不标 passed。截图：docs/screenshots/gpui-settings-reliability.png、gpui-settings-context.png、gpui-settings-personas.png、gpui-settings-memories.png。未做安装包验收。",
+          "evidence": "最终 debug 构建自动验证：desktop-gpui 131 项单元测试、10 项窗口测试及 omp-core 287 项测试通过，cargo build 成功。真实隔离窗口已完成四页渲染：可靠性开关真实点击并保存 retryEnabled=true；用户 AGENTS.md 正文通过界面保存并自动维护 @AGENTS.evolved.md；人格保存后出现在列表；QA 项目记忆保存后出现在列表并写入 memories.json。提示词、人格、记忆与护栏页签均实际切换。保存函数回归测试覆盖无 Change 事件时读取当前控件并写入 @pending 绑定，但真实 UIA 输入后 bySession 仍为空，绑定 UI 端到端验证未通过，故不标 passed。截图：docs/screenshots/evidence/gpui-settings-reliability.png、gpui-settings-context.png、gpui-settings-personas.png、gpui-settings-memories.png。未做安装包验收。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；CARGO_TARGET_DIR=G:/tmp/gpui-check-target cargo build -p desktop-gpui --offline（2.15.3，debug，最终验收 PID 30888，项目内隔离 HOME/APPDATA/LOCALAPPDATA）"
         },
@@ -693,7 +951,7 @@
           "testedAt": "2026-12-20T14:40:00.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "补齐 @pending 真实 UI 绑定验收：固定单实例 PID，使用 UIA ValuePattern 写入并回读 @pending 与记忆 ID，点击保存后日志和 ompdesktop-session-memories.json 同时确认落盘。此前 SendKeys 将 @pending 输成 @ 并破坏记忆 ID；相同输入在记事本中同样损坏，根因为自动化键入链路而非 GPUI。真实 omp 19.8.6 使用隔离 HOME 与回环 OpenAI 兼容模型启动，@pending 迁移到正式会话 01a293e2-30c4-740b-95fa-b2cc4ae278cf，模型请求系统提示词包含 QA 记忆正文。四页最终截图已更新并查看，无重复占位字段。自动验证：desktop-gpui 131 项单元测试、10 项窗口测试、omp-core 287 项通过（8 项忽略），cargo build 成功。仍未完成安装包验收、可靠性真实失败重试/降级/恢复逐项验证及对话模式实际选择；登记与运行版本同为 2.15.3，按规则不标 passed。截图：docs/screenshots/gpui-settings-reliability.png、gpui-settings-context.png、gpui-settings-personas.png、gpui-settings-memories.png、gpui-settings-binding.png。",
+          "evidence": "补齐 @pending 真实 UI 绑定验收：固定单实例 PID，使用 UIA ValuePattern 写入并回读 @pending 与记忆 ID，点击保存后日志和 ompdesktop-session-memories.json 同时确认落盘。此前 SendKeys 将 @pending 输成 @ 并破坏记忆 ID；相同输入在记事本中同样损坏，根因为自动化键入链路而非 GPUI。真实 omp 19.8.6 使用隔离 HOME 与回环 OpenAI 兼容模型启动，@pending 迁移到正式会话 01a293e2-30c4-740b-95fa-b2cc4ae278cf，模型请求系统提示词包含 QA 记忆正文。四页最终截图已更新并查看，无重复占位字段。自动验证：desktop-gpui 131 项单元测试、10 项窗口测试、omp-core 287 项通过（8 项忽略），cargo build 成功。仍未完成安装包验收、可靠性真实失败重试/降级/恢复逐项验证及对话模式实际选择；登记与运行版本同为 2.15.3，按规则不标 passed。截图：docs/screenshots/evidence/gpui-settings-reliability.png、gpui-settings-context.png、gpui-settings-personas.png、gpui-settings-memories.png、gpui-settings-binding.png。",
           "ompVersion": "19.8.6",
           "environment": "Windows 11 10.0.26300 x64；CARGO_TARGET_DIR=G:/tmp/gpui-check-target cargo build -p desktop-gpui --offline（2.15.3，debug，PID 29788，项目内隔离 HOME/APPDATA/LOCALAPPDATA，回环测试模型 127.0.0.1:18992）"
         }
@@ -728,7 +986,7 @@
           "testedAt": "2026-12-20T06:06:45.000Z",
           "testedVersion": "2.15.3",
           "result": "blocked",
-          "evidence": "真实 GPUI 窗口与 omp 19.8.4 完整验证：00:51 倒计时截图后到期自动提交，引擎收到 qa-database=PostgreSQL、qa-capabilities=[\"队列\"]；另一轮点击「我自己选」显示「已停止自动作答，等你选择」且未自动提交，随后手动确认被引擎接受并显示 ask · success。修复单选状态 0/1 基冲突导致的空值与数组提交；新会话目录刷新、canonical ID 审批映射、form 订阅重入缺陷也均有回归测试。截图：docs/screenshots/gpui-ask-timeout-countdown.png、docs/screenshots/gpui-ask-timeout-stopped.png、docs/screenshots/gpui-ask-timeout-manual-confirm.png。定向测试覆盖默认关闭、1–30 分钟校验、严格推荐答案、form 默认答案、文本表单不自动提交、停表、到期仅提交一次、表单重渲染、canonical ID、单选字符串/多选数组与新会话目录合并，全部通过。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
+          "evidence": "真实 GPUI 窗口与 omp 19.8.4 完整验证：00:51 倒计时截图后到期自动提交，引擎收到 qa-database=PostgreSQL、qa-capabilities=[\"队列\"]；另一轮点击「我自己选」显示「已停止自动作答，等你选择」且未自动提交，随后手动确认被引擎接受并显示 ask · success。修复单选状态 0/1 基冲突导致的空值与数组提交；新会话目录刷新、canonical ID 审批映射、form 订阅重入缺陷也均有回归测试。截图：docs/screenshots/evidence/gpui-ask-timeout-countdown.png、docs/screenshots/evidence/gpui-ask-timeout-stopped.png、docs/screenshots/evidence/gpui-ask-timeout-manual-confirm.png。定向测试覆盖默认关闭、1–30 分钟校验、严格推荐答案、form 默认答案、文本表单不自动提交、停表、到期仅提交一次、表单重渲染、canonical ID、单选字符串/多选数组与新会话目录合并，全部通过。安装包内验收未做，且登记版本与运行版本同为 2.15.3，按规则不标 passed。",
           "ompVersion": "19.8.4",
           "environment": "Windows 11 10.0.26300 x64；cargo build --locked -p desktop-gpui --bin desktop-gpui --offline（2.15.3，debug，自动提交 PID 31564，手动确认 PID 17060，隔离 HOME/APPDATA/LOCALAPPDATA，回环测试端口 18992）"
         }
@@ -2007,7 +2265,7 @@
           "testedAt": "2026-12-16T07:11:09.721Z",
           "testedVersion": "2.11.1-test",
           "result": "passed",
-          "evidence": "通过（新测试包 2.11.1-test，build 2.11.1-1797398668，真实桌面端 PID 43792）：① 在 ompDesktop 项目会话中点击「查看文件: ompDesktop」打开副窗口「项目」文件树，筛选并双击展开 docs→screenshots，双击 workbench.png：文件预览切换为 Window「文件预览：docs/screenshots/workbench.png」，头部显示路径与 220.2 KB，正文渲染 Image「docs/screenshots/workbench.png」830x519（视觉截图确认完整显示为工作台截图，非二进制文件提示、无行号/分段条）；代码路径为 FileViewPane imagePreview 分支通过 readImageFile 读取后拼 data:image/png;base64（image-src.ts）。② Ctrl+点击验证：模型消息输出绝对路径 F:/personalProject/ompDesktop/docs/screenshots/workbench.png，按住 Ctrl 单击链接后，系统默认文件管理器（rustyfiles）打开新窗口「screenshots - rustyfiles」，UIA 文件列表存在 workbench.png 且 SelectionItemPattern.IsSelected=True（文件已定位选中）；窗口位于 docs/screenshots 目录。相对路径 docs/screenshots/workbench.png 单击/Ctrl 单击不触发打开（符合 markdown.ts 仅识别绝对路径锚点的实现）。③ 点击「返回文件列表」恢复文件树面板；点击「关闭详情窗口」后副窗口关闭，布局恢复（主输入框宽度回到 1334）。证据：QA-017/2.11.1-test/qa-uia-file-tree-opened.txt、qa-uia-image-preview.txt、qa017-preview.png、qa-uia-back-to-tree.txt、qa-uia-details-closed.txt、qa-uia-abs-path-message.txt、qa-uia-file-manager-window.txt、qa017-selected.txt。",
+          "evidence": "通过（新测试包 2.11.1-test，build 2.11.1-1797398668，真实桌面端 PID 43792）：① 在 ompDesktop 项目会话中点击「查看文件: ompDesktop」打开副窗口「项目」文件树，筛选并双击展开 docs→screenshots，双击 workbench.png：文件预览切换为 Window「文件预览：docs/screenshots/reference/workbench.png」，头部显示路径与 220.2 KB，正文渲染 Image「docs/screenshots/reference/workbench.png」830x519（视觉截图确认完整显示为工作台截图，非二进制文件提示、无行号/分段条）；代码路径为 FileViewPane imagePreview 分支通过 readImageFile 读取后拼 data:image/png;base64（image-src.ts）。② Ctrl+点击验证：模型消息输出绝对路径 F:/personalProject/ompDesktop/docs/screenshots/reference/workbench.png，按住 Ctrl 单击链接后，系统默认文件管理器（rustyfiles）打开新窗口「screenshots - rustyfiles」，UIA 文件列表存在 workbench.png 且 SelectionItemPattern.IsSelected=True（文件已定位选中）；窗口位于 docs/screenshots 目录。相对路径 docs/screenshots/reference/workbench.png 单击/Ctrl 单击不触发打开（符合 markdown.ts 仅识别绝对路径锚点的实现）。③ 点击「返回文件列表」恢复文件树面板；点击「关闭详情窗口」后副窗口关闭，布局恢复（主输入框宽度回到 1334）。证据：QA-017/2.11.1-test/qa-uia-file-tree-opened.txt、qa-uia-image-preview.txt、qa017-preview.png、qa-uia-back-to-tree.txt、qa-uia-details-closed.txt、qa-uia-abs-path-message.txt、qa-uia-file-manager-window.txt、qa017-selected.txt。",
           "ompVersion": "19.7.0",
           "environment": "Windows 11 10.0.26300 x64；OMP Desktop Test 2.11.1-test（build 2.11.1-1797398668，PID 43792）"
         }

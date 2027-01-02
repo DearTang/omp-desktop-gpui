@@ -95,8 +95,9 @@ fn claim(identifier: &str) -> Option<InstanceGuard> {
 
 #[cfg(not(windows))]
 fn claim(_identifier: &str) -> Option<InstanceGuard> {
-    // 本仓工具链固定 Windows MSVC；非 Windows 暂不做单实例限制。
-    Some(InstanceGuard {})
+    // 本仓工具链固定 Windows MSVC；非 Windows 不做单实例限制，直接报错拒绝启动。
+    log::error!("当前平台不支持：单实例互斥仅支持 Windows");
+    None
 }
 
 #[cfg(windows)]

@@ -16,15 +16,18 @@ use crate::model_catalog::{self, ModelEntry, ProviderEntry};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_MODELS: usize = 500;
 
-static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("本地模型探测运行时")
+        .map_err(|error| format!("创建本地模型探测运行时失败：{error}"))
 });
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    RUNTIME.block_on(future)
+fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
+    RUNTIME
+        .as_ref()
+        .map_err(|error| error.clone())
+        .map(|runtime| runtime.block_on(future))
 }
 
 /// 内置本地推理服务预设。
@@ -187,7 +190,7 @@ async fn fetch_models(preset: LocalPreset, url: &str) -> Result<Vec<String>, Str
 
 /// 探测指定预设并返回模型 id 清单（同步）。
 pub fn probe(preset: LocalPreset) -> Result<Vec<String>, String> {
-    block_on(fetch_models(preset, &preset.models_url()))
+    block_on(fetch_models(preset, &preset.models_url()))?
 }
 
 fn merge_models(provider: &mut ProviderEntry, models: &[String]) -> usize {
@@ -203,7 +206,7 @@ fn merge_models(provider: &mut ProviderEntry, models: &[String]) -> usize {
 }
 
 fn import_with(dirs: &AppDirs, preset: LocalPreset, url: &str) -> Result<ImportOutcome, String> {
-    let models = block_on(fetch_models(preset, url))?;
+    let models = block_on(fetch_models(preset, url))??;
     if models.is_empty() {
         return Err(format!(
             "{} 已响应但没有可用模型（{url}）",
@@ -317,11 +320,15 @@ mod tests {
     #[test]
     fn probe_reads_ollama_tags_and_lmstudio_models() {
         let ollama = Stub::start(r#"{"models":[{"name":"qwen2.5:7b"},{"name":"llama3:latest"}]}"#);
-        let models = block_on(fetch_models(LocalPreset::Ollama, &ollama.url)).unwrap();
+        let models = block_on(fetch_models(LocalPreset::Ollama, &ollama.url))
+            .unwrap()
+            .unwrap();
         assert_eq!(models, vec!["llama3:latest", "qwen2.5:7b"]);
 
         let lm = Stub::start(r#"{"data":[{"id":"local-model"}]}"#);
-        let models = block_on(fetch_models(LocalPreset::LmStudio, &lm.url)).unwrap();
+        let models = block_on(fetch_models(LocalPreset::LmStudio, &lm.url))
+            .unwrap()
+            .unwrap();
         assert_eq!(models, vec!["local-model"]);
     }
 
@@ -330,7 +337,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        let error = block_on(fetch_models(LocalPreset::Ollama, &url)).unwrap_err();
+        let error = block_on(fetch_models(LocalPreset::Ollama, &url))
+            .unwrap()
+            .unwrap_err();
         assert!(error.contains("未检测到 Ollama"), "{error}");
         assert!(error.contains(&url), "{error}");
     }

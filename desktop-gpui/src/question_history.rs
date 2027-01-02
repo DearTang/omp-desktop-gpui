@@ -89,7 +89,8 @@ impl QuestionHistoryDialog {
             let result = crate::workbench::blocking_task(cx, move || {
                 omp_core::catalog::user_questions(&file, 2000)
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             let _ = this.update(cx, |dialog, cx| {
                 if dialog.load_generation != generation {
                     return;

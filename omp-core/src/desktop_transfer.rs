@@ -293,18 +293,24 @@ fn record_imported_ids(dirs: &AppDirs, payload: &Value, imported: &[&str]) {
     }
 }
 
-fn ensure_object<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
+fn ensure_object<'a>(
+    object: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Map<String, Value>> {
     if !object.get(key).is_some_and(Value::is_object) {
         object.insert(key.into(), json!({}));
     }
-    object.get_mut(key).unwrap().as_object_mut().unwrap()
+    object.get_mut(key).and_then(Value::as_object_mut)
 }
 
-fn ensure_array<'a>(object: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+fn ensure_array<'a>(
+    object: &'a mut Map<String, Value>,
+    key: &str,
+) -> Option<&'a mut Vec<Value>> {
     if !object.get(key).is_some_and(Value::is_array) {
         object.insert(key.into(), json!([]));
     }
-    object.get_mut(key).unwrap().as_array_mut().unwrap()
+    object.get_mut(key).and_then(Value::as_array_mut)
 }
 
 fn prompt_entries(source: &Map<String, Value>) -> Vec<&Value> {
@@ -341,7 +347,9 @@ fn merge_id_list(
     let Some(items) = source.and_then(Value::as_array) else {
         return 0;
     };
-    let target_list = ensure_array(target, field);
+    let Some(target_list) = ensure_array(target, field) else {
+        return 0;
+    };
     let mut existing: BTreeSet<String> = target_list
         .iter()
         .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_string))
@@ -380,13 +388,21 @@ fn merge_entries(
         return 0;
     };
     let target_list: &mut Vec<Value> = match (field, scope) {
-        (None, None) => ensure_array(target, "global"),
+        (None, None) => match ensure_array(target, "global") {
+            Some(list) => list,
+            None => return 0,
+        },
         (Some(field), Some(scope)) => {
-            let map = ensure_object(target, field);
+            let Some(map) = ensure_object(target, field) else {
+                return 0;
+            };
             if !map.get(scope).is_some_and(Value::is_array) {
                 map.insert(scope.into(), json!([]));
             }
-            map.get_mut(scope).unwrap().as_array_mut().unwrap()
+            match map.get_mut(scope).and_then(Value::as_array_mut) {
+                Some(list) => list,
+                None => return 0,
+            }
         }
         _ => return 0,
     };
@@ -485,7 +501,9 @@ fn merge_personas(
         }
     }
     if let Some(sessions) = source.get("personaBySession").and_then(Value::as_object) {
-        let target_sessions = ensure_object(target, "personaBySession");
+        let Some(target_sessions) = ensure_object(target, "personaBySession") else {
+            return added;
+        };
         for (session, persona) in sessions {
             if !target_sessions.contains_key(session) {
                 target_sessions.insert(session.clone(), persona.clone());
@@ -504,7 +522,9 @@ fn merge_memories(
 ) -> usize {
     let mut added = 0;
     if let Some(projects) = source.get("byProject").and_then(Value::as_object) {
-        let target_projects = ensure_object(target, "byProject");
+        let Some(target_projects) = ensure_object(target, "byProject") else {
+            return added;
+        };
         for (project, value) in projects {
             match target_projects.get_mut(project) {
                 None => {
@@ -528,7 +548,9 @@ fn merge_memories(
         }
     }
     if let Some(sessions) = source.get("bySession").and_then(Value::as_object) {
-        let target_sessions = ensure_object(target, "bySession");
+        let Some(target_sessions) = ensure_object(target, "bySession") else {
+            return added;
+        };
         for (session, value) in sessions {
             if !target_sessions.contains_key(session) {
                 target_sessions.insert(session.clone(), value.clone());

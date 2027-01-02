@@ -150,8 +150,12 @@ fn day_label(date: &str) -> String {
 
 /// 某一年整年、周一起算对齐的每日用量（年初前补零到所在周的周一）。
 fn heatmap_values(buckets: &[&UsageBucket], year: i32) -> Vec<u32> {
-    let start = chrono::NaiveDate::from_ymd_opt(year, 1, 1).expect("1 月 1 日必然合法");
-    let end = chrono::NaiveDate::from_ymd_opt(year, 12, 31).expect("12 月 31 日必然合法");
+    let Some(start) = chrono::NaiveDate::from_ymd_opt(year, 1, 1) else {
+        return Vec::new();
+    };
+    let Some(end) = chrono::NaiveDate::from_ymd_opt(year, 12, 31) else {
+        return Vec::new();
+    };
     let dates = usage::day_keys(&start.to_string(), &end.to_string());
     let mut values = vec![0u32; start.weekday().num_days_from_monday() as usize];
     values.extend(

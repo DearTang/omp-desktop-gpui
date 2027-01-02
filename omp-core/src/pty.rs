@@ -316,7 +316,11 @@ fn pty_start_impl(
         }
     });
 
-    let watch_child = Arc::new(Mutex::new(guard.0.take().expect("子进程已 spawn")));
+    let child = guard
+        .0
+        .take()
+        .ok_or_else(|| "终端子进程句柄缺失".to_string())?;
+    let watch_child = Arc::new(Mutex::new(child));
 
     // 先注册进表，再启动 watcher。watcher 的第一次 try_wait 就在线程入口执行
     // （没有先 sleep），若这段时间里 shell 已经退出，它那次 remove 会扑空，

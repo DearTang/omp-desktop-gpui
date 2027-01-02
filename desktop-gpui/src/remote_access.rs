@@ -82,10 +82,7 @@ pub fn render_panel(dirs: &AppDirs, cx: &App) -> impl IntoElement {
                 .label("查看远程访问说明")
                 .variant(my_gpui_kit::MyButtonVariant::Ghost)
                 .on_click(|_, _| {
-                    #[cfg(windows)]
-                    {
-                        let _ = std::process::Command::new("explorer").arg(DOC_URL).spawn();
-                    }
+                    let _ = omp_core::external_open::open_url(DOC_URL);
                 }),
         )
 }

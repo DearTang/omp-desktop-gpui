@@ -205,7 +205,8 @@ impl CommandPalette {
             let result = crate::workbench::blocking_task(cx, move || {
                 omp_core::prompt_index::list_prompts(&dirs)
             })
-            .await;
+            .await
+            .unwrap_or_else(|| Err("后台任务异常终止".to_string()));
             if let Some(entity) = weak.upgrade() {
                 let _ = entity.update(cx, |this, cx| {
                     this.prompts_loading = false;

@@ -40,6 +40,9 @@ pnpm doc:sync                                     # 发版文档同步（当前�
 pnpm control:check                                # 应用控制能力门禁
 pnpm ui-scroll:check                              # UI 滚动/浮层门禁
 pnpm rust-warnings:check                          # Rust 警告预算门禁
+pnpm rust-structure:check                         # 文件行数（≤2000）与生产段错误面预算门禁
+pnpm sbom:check                                   # SBOM 与 Cargo.lock 一致性（sbom:gen 重新生成）
+pnpm offline:check                                # 离线构建验证（fetch --locked + check --offline）
 pnpm test:manual -- --json                       # 列出真机测试项
 pnpm test:manual -- record ...                   # 记录结果（需 OMP_DESKTOP_RUNTIME_FILE 或 --runtime）
 pnpm test:manual:sync                            # 由 docs/manual-qa.json 生成 docs/15-manual-qa.md
@@ -85,14 +88,16 @@ pnpm gpui:build:test                             # 测试包 → artifacts/gpui-
 - `docs/17-logging-telemetry.md` — 日志与遥测（本地日志、脱敏、遥测契约、编译期配置）。
 - `docs/20-gpui-feature-inventory.md` + `docs/gpui-inventory.json` — 自动生成功能台账（8 主题：主页/新建会话/侧栏/会话/设置中心/独立窗口/业务服务与配置/壳层与移动端；411 文件、1434 交互点、451 v-model、3683 i18n 键、333 注册命令）；生成/校验脚本 `scripts/gen-gpui-feature-inventory.mjs`（测试 `scripts/gen-gpui-feature-inventory.test.mjs`）。
 - `docs/gpui-feature-status.json` — 人工维护特性状态（`migrated|partial|todo|degraded|not-applicable` + gpui 落点）；`docs/gpui-session-handoff.md` — 会话交接记录（当前分支 `main`，版本 2.24.0；QA 统计 17 passed / 27 pending / 8 blocked，以 `pnpm doc:check` 输出为准）。
-- `docs/manual-qa.json` — 真机测试唯一真相源；`docs/15-manual-qa.md` 由 `pnpm test:manual:sync` 生成，**勿手改**。`docs/screenshots/` 存真机证据。
+- `docs/manual-qa.json` — 真机测试唯一真相源；`docs/15-manual-qa.md` 由 `pnpm test:manual:sync` 生成，**勿手改**。`docs/screenshots/{reference,evidence,fixtures}/` 分三类存图（约定见 `docs/screenshots/README.md`）。
+- `docs/adr/` — 架构决策记录（ADR-0001 core/UI 边界、ADR-0002 actor、ADR-0003 平台策略、ADR-0004 更新验签、ADR-0005 远程范围）；`docs/29-platform-policy.md` 只留指针。
+- `docs/31-error-surface-baseline.md` — 生产段错误面与文件行数基线（口径脚本 `scripts/check-rust-structure.mjs`，预算 `scripts/rust-structure-budget.json`）。
 - 注意：`RELEASE_NOTES_STAGING.md` 存在（发布流程待发布条目，发布后清空）；`pnpm test:typecheck` 在本仓不存在。
 
 ## Runtime/Tooling Preferences
 
 - Rust：`rust-toolchain.toml` 固定 `1.101.0-x86_64-pc-windows-msvc`，`profile = "minimal"`（仅 Windows MSVC）。
 - Node：`package.json` engines `^22.12.0 || ^24.0.0 || >=26.0.0`；无 dependencies、无 JS lockfile，脚本只用 Node 内置模块；文档用 `pnpm`，npm 亦可。仅 `Cargo.lock` 入库。
-- 依赖来源：`my-gpui-kit`（features `syntax`/`speech`/`test-support`）与 `my-gpui-shell` 均为 `git = https://gitee.com/argustang/my-gpui-kit, tag = "v0.13.0"`；`gpui` 实为 `gpui-kit =1.2.0`（features `gpui-pre`，dev 加 `test-support`）。
+- 依赖来源：`my-gpui-kit`（features `syntax`/`speech`/`test-support`）与 `my-gpui-shell` 均为 `git = https://gitee.com/argustang/my-gpui-kit, tag = "v0.14.0"`；`gpui` 实为 `gpui-kit =1.2.0`（features `gpui-pre`，dev 加 `test-support`）。
 - `build.rs` 注入 `OMP_APP_VERSION`/`OMP_APP_IDENTIFIER`/`OMP_APP_TITLE`；`OMP_BUILD_CHANNEL=test` 时版本加 `-test`、标识切 `com.argustang.ompdesktop.test`、标题 `OMP Desktop Test`，其他非空值直接 panic。
 - Workspace profile：dev/test `debug-assertions = false`、dev `incremental = true`；release `lto = "thin"`、`codegen-units = 16`、`strip = true`、`panic = "unwind"`。
 - `.gitignore`：`/target`、`/omp-core/target`、`/desktop-gpui/target`、`node_modules`、`/artifacts`、`/.tmp/`、`*.log`、`.DS_Store`。

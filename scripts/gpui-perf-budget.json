@@ -1,5 +1,5 @@
 {
-  "release_exe_bytes": 76000000,
+  "release_exe_bytes": 85500000,
   "zip_bytes": 26000000,
   "setup_bytes": 26000000,
   "cli_cold_start_ms": 3000

@@ -782,6 +782,68 @@ pub fn save_skill(
         .map_err(|error| format!("写入 SKILL.md 失败：{error}"))
 }
 
+/// 注册表搜索（`omp skill search --json`）的单条结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RegistrySkillHit {
+    pub name: String,
+    pub spec: String,
+    pub version: String,
+    pub description: String,
+    pub owner: String,
+    pub downloads: u64,
+}
+
+/// 解析 `omp skill search <q> --json`：`{total, page, perPage, hits: [...]}`。
+/// 字段名在不同版本可能变化，按多个候选键取值，缺失时留空。
+pub fn parse_skill_search(output: &str) -> Result<Vec<RegistrySkillHit>, String> {
+    let root: JsonValue = serde_json::from_str(output.trim())
+        .map_err(|error| format!("解析技能搜索输出失败：{error}"))?;
+    let hits = root
+        .get("hits")
+        .and_then(JsonValue::as_array)
+        .ok_or("技能搜索输出缺少 hits 数组")?;
+    let text = |value: &JsonValue, keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(JsonValue::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(hits
+        .iter()
+        .map(|hit| {
+            let name = text(hit, &["name", "package", "packageName", "fullName"]);
+            let owner = text(hit, &["owner", "scope", "author"]);
+            let explicit = text(hit, &["spec", "id"]);
+            let spec = if !explicit.is_empty() {
+                explicit
+            } else if name.is_empty() {
+                String::new()
+            } else if name.starts_with('@') {
+                name.clone()
+            } else if !owner.is_empty() {
+                format!("@{owner}/{name}")
+            } else {
+                name.clone()
+            };
+            RegistrySkillHit {
+                name,
+                spec,
+                version: text(hit, &["version", "latestVersion"]),
+                description: text(hit, &["description", "summary"]),
+                owner,
+                downloads: hit
+                    .get("downloads")
+                    .or_else(|| hit.get("downloadCount"))
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0),
+            }
+        })
+        .filter(|hit| !hit.name.is_empty() || !hit.spec.is_empty())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1023,5 +1085,20 @@ mod tests {
         assert!(delete_skill(&dirs, None, "user", "alpha").is_err());
         delete_skill(&dirs, None, "managed", "learned").unwrap();
         assert!(!managed.exists());
+    }
+
+    #[test]
+    fn parse_skill_search_reads_hits_and_builds_spec() {
+        let hits = parse_skill_search(
+            r#"{"total":2,"hits":[{"name":"pdf-tools","owner":"alice","version":"1.2.0","description":"PDF","downloads":42},{"package":"@bob/git-helper"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].spec, "@alice/pdf-tools");
+        assert_eq!(hits[0].version, "1.2.0");
+        assert_eq!(hits[0].downloads, 42);
+        assert_eq!(hits[1].spec, "@bob/git-helper");
+        assert!(parse_skill_search("not json").is_err());
+        assert!(parse_skill_search(r#"{"total":0}"#).is_err());
     }
 }

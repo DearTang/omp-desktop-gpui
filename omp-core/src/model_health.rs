@@ -73,9 +73,13 @@ fn resolve_env(value: &str, env: &Regex) -> Result<String, String> {
     let mut result = String::with_capacity(value.len());
     let mut end = 0;
     for captures in env.captures_iter(value) {
-        let whole = captures.get(0).expect("regex capture");
+        let Some(whole) = captures.get(0) else {
+            continue;
+        };
         result.push_str(&value[end..whole.start()]);
-        let name = captures.get(1).expect("named regex capture").as_str();
+        let Some(name) = captures.get(1).map(|capture| capture.as_str()) else {
+            continue;
+        };
         let resolved = std::env::var(name).map_err(|_| format!("环境变量 {name} 未设置"))?;
         if resolved.trim().is_empty() {
             return Err(format!("环境变量 {name} 为空"));

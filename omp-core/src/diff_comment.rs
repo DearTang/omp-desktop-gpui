@@ -1,5 +1,11 @@
 //! Diff 评论范围归一化与提示词拼装（对应 Tauri `diff-comment.ts`）。
 
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::host::AppDirs;
+
 pub struct DiffCommentInput<'a> {
     pub path: &'a str,
     pub start_line: f64,
@@ -60,6 +66,58 @@ pub fn build_diff_comment_prompt(input: &DiffCommentInput<'_>) -> String {
     format!("请评审 {path} 的{range}改动：{excerpt}\n修改意见：{comment}\n")
 }
 
+/// 持久化的 diff 行评论。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredDiffComment {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub text: String,
+    pub comment: String,
+    pub created_at: i64,
+}
+
+fn comments_file(dirs: &AppDirs, session_id: &str) -> Result<PathBuf, String> {
+    let id = session_id.trim();
+    if id.is_empty()
+        || id.len() > 80
+        || !id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(format!("会话 id 无效：{session_id}"));
+    }
+    Ok(dirs
+        .data_dir()
+        .join("diff-comments")
+        .join(format!("{id}.json")))
+}
+
+/// 读取会话的 diff 评论（文件缺失或损坏时返回空列表）。
+pub fn load_comments(dirs: &AppDirs, session_id: &str) -> Vec<StoredDiffComment> {
+    let Ok(path) = comments_file(dirs, session_id) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// 保存会话的 diff 评论（原子写入）。
+pub fn save_comments(
+    dirs: &AppDirs,
+    session_id: &str,
+    comments: &[StoredDiffComment],
+) -> Result<(), String> {
+    let path = comments_file(dirs, session_id)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建评论目录失败：{error}"))?;
+    }
+    let json = serde_json::to_string_pretty(comments)
+        .map_err(|error| format!("序列化评论失败：{error}"))?;
+    crate::file_storage::atomic_write(&path, json.as_bytes())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +176,30 @@ mod tests {
             comment: "y",
         };
         assert!(build_diff_comment_prompt(&empty_path).is_empty());
+    }
+
+    #[test]
+    fn stored_comments_roundtrip_and_reject_bad_session_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::new(
+            "t",
+            temp.path().join("data"),
+            temp.path().join("config"),
+            temp.path().join("local"),
+            Some(temp.path().to_path_buf()),
+        );
+        let comment = StoredDiffComment {
+            path: "a.rs".into(),
+            start_line: 1,
+            end_line: 2,
+            text: "+x".into(),
+            comment: "改一下".into(),
+            created_at: 5,
+        };
+        save_comments(&dirs, "s1", &[comment.clone()]).unwrap();
+        assert_eq!(load_comments(&dirs, "s1"), vec![comment]);
+        assert!(load_comments(&dirs, "missing").is_empty());
+        assert!(save_comments(&dirs, "../evil", &[]).is_err());
+        assert!(save_comments(&dirs, "", &[]).is_err());
     }
 }

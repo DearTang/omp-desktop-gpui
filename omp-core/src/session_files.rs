@@ -645,6 +645,49 @@ pub fn delete_sessions(
     Ok(deleted)
 }
 
+/// 构造 `omp session import-claude <jsonl> [--cwd <dir>]` 参数。
+pub fn import_claude_args(jsonl_path: &str, cwd: Option<&str>) -> Result<Vec<String>, String> {
+    let path = jsonl_path.trim();
+    if path.is_empty() {
+        return Err("会话文件路径不能为空".into());
+    }
+    let mut args = vec![
+        "session".to_string(),
+        "import-claude".to_string(),
+        path.to_string(),
+    ];
+    if let Some(cwd) = cwd.map(str::trim).filter(|value| !value.is_empty()) {
+        args.push("--cwd".to_string());
+        args.push(cwd.to_string());
+    }
+    Ok(args)
+}
+
+/// 导入 Claude Code 会话 JSONL（`omp session import-claude`）；返回 CLI 输出（含导入后的会话路径）。
+pub fn import_claude_session_sync(
+    jsonl_path: &str,
+    cwd: Option<&str>,
+) -> Result<crate::omp_env::OmpCliResult, String> {
+    let args = import_claude_args(jsonl_path, cwd)?;
+    crate::omp_env::omp_cli_run_sync(&args, Duration::from_secs(60), None, "导入 Claude 会话")
+}
+
+/// 从 `omp share` 输出中提取第一个 http/https 链接（去掉引号、括号与中文标点）。
+pub fn extract_share_link(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let trimmed = token.trim_matches(|ch| {
+            matches!(
+                ch,
+                '"' | '\'' | '(' | ')' | '[' | ']' | ',' | '。' | '，' | '：' | ':'
+            )
+        });
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -832,5 +875,35 @@ mod tests {
         );
         assert!(parse_lease_output("not json").is_err());
         assert!(parse_lease_output(r#"{"unknown":["a"]}"#).is_err());
+    }
+
+    #[test]
+    fn import_claude_args_validates_path_and_optional_cwd() {
+        assert_eq!(
+            import_claude_args(" C:/sessions/a.jsonl ", None).unwrap(),
+            vec!["session", "import-claude", "C:/sessions/a.jsonl"]
+        );
+        assert_eq!(
+            import_claude_args("a.jsonl", Some(" F:/demo ")).unwrap(),
+            vec!["session", "import-claude", "a.jsonl", "--cwd", "F:/demo"]
+        );
+        assert!(import_claude_args("  ", Some("F:/demo")).is_err());
+        assert_eq!(
+            import_claude_args("a.jsonl", Some(" ")).unwrap(),
+            vec!["session", "import-claude", "a.jsonl"]
+        );
+    }
+
+    #[test]
+    fn extract_share_link_reads_first_http_url() {
+        assert_eq!(
+            extract_share_link("Shared! https://share.omp.sh/s/abc123\n"),
+            Some("https://share.omp.sh/s/abc123".into())
+        );
+        assert_eq!(
+            extract_share_link("link: \"http://localhost:8080/x\" done"),
+            Some("http://localhost:8080/x".into())
+        );
+        assert!(extract_share_link("Session not found.").is_none());
     }
 }

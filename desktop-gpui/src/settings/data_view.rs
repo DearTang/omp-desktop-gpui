@@ -518,6 +518,9 @@ pub struct ConfigDirPanel {
     error: Option<String>,
     notice: Option<String>,
     loaded: bool,
+    form: FormState,
+    import_busy: bool,
+    import_output: Option<String>,
 }
 
 impl ConfigDirPanel {
@@ -529,6 +532,9 @@ impl ConfigDirPanel {
             error: None,
             notice: None,
             loaded: false,
+            form: FormState::default(),
+            import_busy: false,
+            import_output: None,
         }
     }
 
@@ -563,6 +569,57 @@ impl ConfigDirPanel {
         cx.notify();
     }
 
+    /// 导入 Claude Code 会话 JSONL：后台跑 `omp session import-claude <path> [--cwd <dir>]`。
+    fn import_claude(&mut self, cx: &mut Context<Self>) {
+        let path = self.form.input_value(cx, "import-claude-path");
+        let cwd = self.form.input_value(cx, "import-claude-cwd");
+        let cwd = cwd.trim().to_string();
+        let cwd = (!cwd.is_empty()).then_some(cwd);
+        if path.trim().is_empty() {
+            self.error = Some("请填写 Claude 会话 JSONL 路径".into());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if self.import_busy {
+            return;
+        }
+        self.import_busy = true;
+        self.error = None;
+        self.notice = None;
+        self.import_output = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::session_files::import_claude_session_sync(path.trim(), cwd.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.import_busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.import_output = Some(out.output.trim().to_string());
+                        panel.notice = Some("已导入 Claude 会话".into());
+                        panel.error = None;
+                    }
+                    Ok(out) => {
+                        panel.import_output = Some(out.output.trim().to_string());
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn migrate(&mut self, target: String, cx: &mut Context<Self>) {
         self.error = None;
         self.notice = None;
@@ -590,7 +647,7 @@ impl ConfigDirPanel {
 }
 
 impl Render for ConfigDirPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.loaded {
             self.load();
         }
@@ -685,7 +742,7 @@ impl Render for ConfigDirPanel {
                 }),
         );
         root = root.child(actions);
-        root.child(
+        root = root.child(
             my_gpui_kit::MyButton::new("config-dir-open")
                 .label("打开配置目录")
                 .on_click(move |_, _| {
@@ -693,8 +750,83 @@ impl Render for ConfigDirPanel {
                         let _ = crate::app::open_path(path);
                     }
                 }),
-        )
+        );
+        let path_input = self.form.input(
+            window,
+            cx,
+            "import-claude-path",
+            "",
+            "Claude Code 会话 JSONL 路径（如 ~/.claude/projects/.../xxx.jsonl）",
+        );
+        let cwd_input = self.form.input(
+            window,
+            cx,
+            "import-claude-cwd",
+            "",
+            "目标项目目录（可选，对应 --cwd）",
+        );
+        let weak = cx.weak_entity();
+        root = root
+            .child(
+                div()
+                    .id("config-dir-import")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                            .child("导入外部会话（Claude Code）"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .whitespace_normal()
+                            .child("调用 omp session import-claude 导入 Claude Code 会话 JSONL；Codex / Antigravity 仅支持交互式启动导入，暂未接入（降级登记）。"),
+                    )
+                    .child(my_gpui_kit::MyInput::new(&path_input))
+                    .child(my_gpui_kit::MyInput::new(&cwd_input))
+                    .child(
+                        my_gpui_kit::MyButton::new("import-claude-run")
+                            .label(if self.import_busy { "导入中…" } else { "导入 Claude 会话" })
+                            .small()
+                            .on_click(move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.import_claude(cx));
+                                }
+                            }),
+                    ),
+            )
+            .when_some(self.import_output.clone(), |root, output| {
+                root.child(
+                    div()
+                        .id("import-claude-output")
+                        .test_support()
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_base)
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .whitespace_normal()
+                        .child(output),
+                )
+            });
+        root
     }
+}
+
+/// 凭据名仅允许字母、数字、点、下划线与连字符（防参数注入与路径穿越）。
+fn valid_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
 /// 应用控制与状态审计。
@@ -707,6 +839,12 @@ pub struct AppControlPanel {
     error: Option<String>,
     notice: Option<String>,
     loaded: bool,
+    /// 凭据（omp secrets）：列表快照、输入与确认删除。
+    secrets: omp_core::omp_env::SecretsSnapshot,
+    secrets_loaded: bool,
+    secrets_busy: bool,
+    secrets_confirm_remove: Option<String>,
+    secrets_form: FormState,
 }
 
 impl AppControlPanel {
@@ -720,6 +858,11 @@ impl AppControlPanel {
             error: None,
             notice: None,
             loaded: false,
+            secrets: omp_core::omp_env::SecretsSnapshot::default(),
+            secrets_loaded: false,
+            secrets_busy: false,
+            secrets_confirm_remove: None,
+            secrets_form: FormState::default(),
         }
     }
 
@@ -802,12 +945,141 @@ impl AppControlPanel {
         }
         cx.notify();
     }
+
+    fn load_secrets(&mut self, cx: &mut Context<Self>) {
+        if self.secrets_busy {
+            return;
+        }
+        self.secrets_busy = true;
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { omp_core::omp_env::omp_secrets_list_sync() })
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.secrets_busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        panel.secrets = snapshot;
+                        panel.error = None;
+                    }
+                    Err(error) => panel.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.secrets_form.input_value(cx, "secrets-name");
+        let value = self.secrets_form.input_value(cx, "secrets-value");
+        let name = name.trim().to_string();
+        if !valid_secret_name(&name) {
+            self.error = Some("密钥名仅允许字母、数字、点、下划线和连字符".into());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if value.is_empty() {
+            self.error = Some("密钥值不能为空".into());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if self.secrets_busy {
+            return;
+        }
+        self.secrets_busy = true;
+        self.error = None;
+        self.notice = None;
+        // 提交后立刻清空值输入，界面不保留明文。
+        self.secrets_form
+            .set_input(window, cx, "secrets-value", "");
+        let name_for_spawn = name.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_secrets_add_sync(&name_for_spawn, &value)
+                })
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.secrets_busy = false;
+                match result {
+                    Ok(_) => {
+                        panel.notice = Some(format!("已保存密钥：{name}"));
+                        panel.error = None;
+                        panel.load_secrets(cx);
+                    }
+                    Err(error) => {
+                        panel.error = Some(error);
+                        panel.notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn request_remove_secret(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.secrets_confirm_remove = Some(name.to_string());
+        cx.notify();
+    }
+
+    fn cancel_remove_secret(&mut self, cx: &mut Context<Self>) {
+        self.secrets_confirm_remove = None;
+        cx.notify();
+    }
+
+    fn confirm_remove_secret(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.secrets_confirm_remove.take() else {
+            return;
+        };
+        if self.secrets_busy {
+            return;
+        }
+        self.secrets_busy = true;
+        self.error = None;
+        self.notice = None;
+        let name_for_spawn = name.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { omp_core::omp_env::omp_secrets_remove_sync(&name_for_spawn) })
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.secrets_busy = false;
+                match result {
+                    Ok(_) => {
+                        panel.notice = Some(format!("已删除密钥：{name}"));
+                        panel.error = None;
+                        panel.load_secrets(cx);
+                    }
+                    Err(error) => {
+                        panel.error = Some(error);
+                        panel.notice = None;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
 }
 
 impl Render for AppControlPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
+        if !self.secrets_loaded {
+            self.secrets_loaded = true;
+            self.load_secrets(cx);
+        }
         let mut root = div()
             .id("settings-app-control-panel")
             .test_support()
@@ -905,6 +1177,181 @@ impl Render for AppControlPanel {
                     div().text_xs().text_color(p.text_secondary).child(line)
                 })),
         );
+        let name_input = self.secrets_form.input(
+            window,
+            cx,
+            "secrets-name",
+            "",
+            "密钥名称（如 OPENAI_API_KEY）",
+        );
+        let value_input = self.secrets_form.input(
+            window,
+            cx,
+            "secrets-value",
+            "",
+            "密钥值（经 stdin 提交，不回显）",
+        );
+        let mut secrets_rows = div().flex().flex_col().gap_1();
+        if self.secrets.secrets.is_empty() {
+            secrets_rows = secrets_rows.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(if self.secrets_busy {
+                        "正在读取凭据…"
+                    } else {
+                        "暂无已保存的密钥"
+                    }),
+            );
+        }
+        for meta in self.secrets.secrets.clone() {
+            let name_for_remove = meta.name.clone();
+            let weak_remove = weak.clone();
+            secrets_rows = secrets_rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().text_xs().child(meta.name.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child(meta.updated_at.clone()),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new(format!("secrets-remove-{}", meta.name))
+                            .label("删除")
+                            .small()
+                            .danger()
+                            .on_click(move |_, cx| {
+                                if let Some(panel) = weak_remove.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.request_remove_secret(&name_for_remove, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+        let weak_add = weak.clone();
+        let weak_refresh = weak.clone();
+        let mut secrets_card = div()
+            .id("settings-secrets-panel")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.border_subtle)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(my_gpui_kit::FontWeight::SEMIBOLD)
+                    .child("凭据（omp secrets）"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .whitespace_normal()
+                    .child("值经标准输入交给 omp secrets 加密保存，界面不展示值；不提供导出/导入凭据。"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "存储：{}（{}）",
+                        if self.secrets.storage.is_empty() {
+                            "未知"
+                        } else {
+                            self.secrets.storage.as_str()
+                        },
+                        if self.secrets.encrypted {
+                            "已加密"
+                        } else {
+                            "未启用系统密钥库"
+                        }
+                    )),
+            )
+            .child(secrets_rows)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(my_gpui_kit::MyInput::new(&name_input)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(my_gpui_kit::MyInput::new(&value_input).masked(true)),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("secrets-add-run")
+                            .label(if self.secrets_busy { "处理中…" } else { "保存密钥" })
+                            .small()
+                            .on_click(move |window, cx| {
+                                if let Some(panel) = weak_add.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.add_secret(window, cx));
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("secrets-refresh")
+                            .label("刷新")
+                            .small()
+                            .on_click(move |_, cx| {
+                                if let Some(panel) = weak_refresh.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.load_secrets(cx));
+                                }
+                            }),
+                    ),
+            );
+        if let Some(name) = self.secrets_confirm_remove.clone() {
+            let weak_cancel = weak.clone();
+            let weak_confirm = weak.clone();
+            secrets_card = secrets_card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.danger_text)
+                            .child(format!("确认删除密钥 {name}？此操作不可撤销。")),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("secrets-remove-cancel")
+                            .label("取消")
+                            .small()
+                            .on_click(move |_, cx| {
+                                if let Some(panel) = weak_cancel.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.cancel_remove_secret(cx));
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("secrets-remove-confirm")
+                            .label("确认删除")
+                            .small()
+                            .danger()
+                            .on_click(move |_, cx| {
+                                if let Some(panel) = weak_confirm.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.confirm_remove_secret(cx));
+                                }
+                            }),
+                    ),
+            );
+        }
+        root = root.child(secrets_card);
         root = root.when_some(self.error.clone(), |root, error| {
             root.child(
                 my_gpui_kit::MyAlert::new("app-control-error", error)
@@ -1328,5 +1775,57 @@ mod tests {
         assert_eq!(flags.len(), GC_FLAGS.len() - 1);
         assert!(!flags.contains(&"--strip"));
         assert!(flags.contains(&"--blobs"));
+    }
+
+    #[my_gpui_kit::test]
+    fn config_dir_panel_renders_import_entry(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(&temp);
+        cx.update(|app| my_gpui_kit::init(app));
+        let panel = cx.new(|_| ConfigDirPanel::new(&dirs));
+        let window = cx
+            .open_window(
+                my_gpui_kit::size(my_gpui_kit::px(900.0), my_gpui_kit::px(900.0)),
+                |window, cx| my_gpui_kit::component::Root::new(panel.clone(), window, cx),
+            )
+            .into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("config-dir-import").is_some());
+            assert!(window.try_find("import-claude-run").is_some());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn valid_secret_name_allows_common_chars_only() {
+        assert!(valid_secret_name("OPENAI_API_KEY"));
+        assert!(valid_secret_name("my.secret-1"));
+        assert!(!valid_secret_name(""));
+        assert!(!valid_secret_name("bad name"));
+        assert!(!valid_secret_name("bad;name"));
+        assert!(!valid_secret_name("bad/name"));
+    }
+
+    #[my_gpui_kit::test]
+    fn app_control_panel_renders_secrets_section(cx: &mut my_gpui_kit::TestAppContext) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(&temp);
+        cx.update(|app| my_gpui_kit::init(app));
+        let panel = cx.new(|_| AppControlPanel::new(&dirs));
+        let window = cx
+            .open_window(
+                my_gpui_kit::size(my_gpui_kit::px(900.0), my_gpui_kit::px(900.0)),
+                |window, cx| my_gpui_kit::component::Root::new(panel.clone(), window, cx),
+            )
+            .into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-secrets-panel").is_some());
+            assert!(window.try_find("secrets-add-run").is_some());
+        })
+        .unwrap();
     }
 }

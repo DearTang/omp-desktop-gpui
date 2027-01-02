@@ -447,6 +447,16 @@ pub struct Transcript {
     /// 本会话可用的斜杠命令（`available_commands_update` 帧）。
     #[serde(default)]
     pub available_commands: Vec<AvailableCommand>,
+    /// 会话级权威待办（get_state.todoPhases / todo_updated / todo 工具结果）：
+    /// None = 尚未收到权威快照（界面回退转录推导）；Some(空) = 引擎已清空。
+    #[serde(default, skip)]
+    pub todo_state: Option<Vec<TodoPhase>>,
+    /// 待办快照后连续变更工具（omp MUTATING_TOOLS 口径）而待办未更新的次数。
+    #[serde(default, skip)]
+    pub todo_mutations_since_touch: u32,
+    /// 待办快照可能已过期（长时间未更新或引擎发出 mid-run 提醒）。
+    #[serde(default, skip)]
+    pub todo_stale: bool,
 }
 
 impl Transcript {
@@ -707,7 +717,6 @@ impl Transcript {
             "advisor_yielded"
             | "ttsr_triggered"
             | "config_warnings_changed"
-            | "todo_auto_clear"
             | "retry_fallback_applied"
             | "retry_fallback_succeeded" => {
                 // 仅记录帧类型，不再静默丢弃；界面文案由展示层发布。
@@ -752,6 +761,14 @@ impl Transcript {
                     self.push_skill_prompt_user(text, id, timestamp(frame).unwrap_or_else(now_ms));
                     return true;
                 }
+                if string_field(frame, &["customType", "custom_type"]) == Some("mid-run-todo-nudge") {
+                    // omp 的待办提醒：模型长时间没更新待办，标记快照可能过期（不入转录）。
+                    self.todo_stale = self
+                        .todo_state
+                        .as_ref()
+                        .is_some_and(|phases| !phases.is_empty());
+                    return false;
+                }
                 if frame.get("display").and_then(Value::as_bool) == Some(false) {
                     return false;
                 }
@@ -777,9 +794,63 @@ impl Transcript {
                     self.messages[index].custom_type = custom_type;
                 }
             }
+            "todo_updated" => {
+                let Some(phases) = frame.get("phases") else {
+                    return false;
+                };
+                let changed = self.apply_todo_snapshot(phases);
+                return changed || self.clear_todo_stale();
+            }
+            "todo_auto_clear" => {
+                // omp 判定计划作废并清空：权威空状态，界面不再回退显示旧转录快照。
+                let changed = self.todo_state.as_ref() != Some(&Vec::new());
+                self.todo_state = Some(Vec::new());
+                self.last_frame_kind = Some(kind.into());
+                return changed || self.clear_todo_stale();
+            }
             _ => return false,
         }
         true
+    }
+
+    /// 应用权威待办快照（`get_state.todoPhases` / `todo_updated.phases`）：
+    /// 数组才生效（空数组 = 引擎已清空）；键缺失由调用方跳过，不覆盖现值。
+    pub fn apply_todo_snapshot(&mut self, value: &Value) -> bool {
+        let Some(phases) = value.as_array() else {
+            return false;
+        };
+        let parsed = parse_todo_phase_snapshot(phases);
+        if self.todo_state.as_ref() == Some(&parsed) {
+            return false;
+        }
+        self.todo_state = Some(parsed);
+        self.bump_revision();
+        true
+    }
+
+    /// 待办快照已更新：清掉过期标记与变更计数；返回是否有变化。
+    pub fn clear_todo_stale(&mut self) -> bool {
+        self.todo_mutations_since_touch = 0;
+        if !self.todo_stale {
+            return false;
+        }
+        self.todo_stale = false;
+        true
+    }
+
+    /// 连续变更工具推进而待办未更新：达到阈值标记可能过期（对齐 omp nudge 阈值 12）。
+    fn note_todo_mutation(&mut self) {
+        if self
+            .todo_state
+            .as_ref()
+            .is_none_or(|phases| phases.is_empty())
+        {
+            return;
+        }
+        self.todo_mutations_since_touch += 1;
+        if self.todo_mutations_since_touch >= TODO_STALE_MUTATION_THRESHOLD {
+            self.todo_stale = true;
+        }
     }
 
     /// 会话恢复阶段（idle / recovering / failed）；有变化时递增 revision 并返回 true。
@@ -1692,7 +1763,9 @@ impl Transcript {
                 created_at.unwrap_or_default(),
             ));
         }
-        let index = target.expect("助手消息已创建");
+        let Some(index) = target else {
+            return false;
+        };
         let has_content = message.get("content").is_some();
         if kind == "message_start" && role == "assistant" {
             self.live_output_tokens = None;
@@ -1847,6 +1920,8 @@ impl Transcript {
     }
 
     fn apply_tool_frame(&mut self, kind: &str, frame: &Value) -> bool {
+        // end 帧里抓出的权威 todo 快照：等 tool 借用结束后再同步会话级状态。
+        let mut pending_todo_snapshot: Option<Value> = None;
         if kind == "tool_execution_start" {
             self.upsert_tool(frame);
             self.awaiting_response = false;
@@ -1948,6 +2023,10 @@ impl Transcript {
             tool.file_output = frame.get("fileOutput").and_then(parse_file_output);
             apply_background_job_state(tool, details);
             tool.todo_phases = todo_phases_of(details);
+            let todo_tool_frame = is_todo_tool(tool.tool_name.as_deref());
+            if todo_tool_frame {
+                pending_todo_snapshot = tool.todo_phases.clone();
+            }
             tool.completed_at = timestamp(frame).or_else(|| Some(now));
             tool.streaming = false;
             tool.ended_at = Some(now);
@@ -2002,6 +2081,17 @@ impl Transcript {
                 &mut self.file_changes_revision,
                 tool,
             );
+            let frame_tool_name = string_field(frame, &["toolName", "tool_name", "name"]);
+            drop(tool);
+            // 原生 todo 工具结果即权威阶段快照：同步会话级状态，无需等 get_state 回包。
+            if todo_tool_frame {
+                if let Some(phases) = pending_todo_snapshot {
+                    self.apply_todo_snapshot(&phases);
+                }
+                self.clear_todo_stale();
+            } else if is_mutating_tool(frame_tool_name) && status != "error" {
+                self.note_todo_mutation();
+            }
         }
         true
     }
@@ -2364,6 +2454,85 @@ fn apply_background_job_state(tool: &mut TranscriptMessage, details: Option<&Val
         }
         _ => {}
     }
+}
+
+/// 待办快照可能过期前允许的连续变更工具次数（对齐 omp nudge 阈值 12）。
+const TODO_STALE_MUTATION_THRESHOLD: u32 = 12;
+
+/// 一条待办任务（`todoPhases` 快照条目；`blocked` 状态已废弃，读入时归一为 `pending`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoTask {
+    pub content: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub blocker: Option<String>,
+}
+
+/// 一个待办阶段分组（`get_state.todoPhases` 条目）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoPhase {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tasks: Vec<TodoTask>,
+}
+
+/// todo 类工具的精确名单（对齐 Tauri isTodoFrame）。
+pub fn is_todo_tool(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("todo" | "todos" | "todowrite" | "todo_write" | "tasks")
+    )
+}
+
+/// omp 口径的会变更工作区的工具（todo-tracker MUTATING_TOOLS）：用于待办过期计数。
+pub fn is_mutating_tool(name: Option<&str>) -> bool {
+    matches!(name, Some("bash" | "eval" | "edit" | "write" | "ast_edit"))
+}
+
+/// `todoPhases` 数组 → 结构化快照：非法条目跳过，`blocked` 归一为 `pending`（对齐 omp withoutBlocked）。
+fn parse_todo_phase_snapshot(phases: &[Value]) -> Vec<TodoPhase> {
+    phases
+        .iter()
+        .filter_map(|phase| {
+            let name = phase
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let tasks = phase
+                .get("tasks")
+                .and_then(Value::as_array)
+                .map(|tasks| {
+                    tasks
+                        .iter()
+                        .filter_map(|task| {
+                            let content = task.get("content").and_then(Value::as_str)?;
+                            let status = task
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("pending");
+                            Some(TodoTask {
+                                content: content.to_owned(),
+                                status: if status == "blocked" {
+                                    "pending".into()
+                                } else {
+                                    status.to_owned()
+                                },
+                                blocker: task
+                                    .get("blocker")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.is_empty())
+                                    .map(str::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(TodoPhase { name, tasks })
+        })
+        .collect()
 }
 
 /// `details.phases`（todo 工具的阶段快照）原样取出；不是数组就当没有。
@@ -4352,6 +4521,97 @@ mod tests {
             tool.todo_phases.as_ref().and_then(|p| p.get(0)).and_then(|p| p.get("tasks")).and_then(Value::as_array).map(|t| t.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn todo_updated帧写入会话级权威待办() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"todo_updated",
+            "phases":[{"name":"阶段0","tasks":[{"content":"a","status":"in_progress"},{"content":"b","status":"pending"}]}]
+        }));
+        assert_eq!(transcript.todo_state.as_ref().map(|p| p.len()), Some(1));
+        assert_eq!(
+            transcript
+                .todo_state
+                .as_ref()
+                .and_then(|p| p.first())
+                .map(|p| p.tasks.len()),
+            Some(2)
+        );
+        // 相同快照不递增 revision。
+        let revision = transcript.revision;
+        transcript.apply_frame(&json!({
+            "type":"todo_updated",
+            "phases":[{"name":"阶段0","tasks":[{"content":"a","status":"in_progress"},{"content":"b","status":"pending"}]}]
+        }));
+        assert_eq!(transcript.revision, revision);
+        // blocked 归一为 pending。
+        transcript.apply_frame(&json!({
+            "type":"todo_updated",
+            "phases":[{"name":"P","tasks":[{"content":"c","status":"blocked"}]}]
+        }));
+        assert_eq!(
+            transcript
+                .todo_state
+                .as_ref()
+                .and_then(|p| p.first())
+                .and_then(|p| p.tasks.first())
+                .map(|t| t.status.as_str()),
+            Some("pending")
+        );
+    }
+
+    #[test]
+    fn todo_auto_clear帧清空会话级待办() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"todo_updated",
+            "phases":[{"name":"P","tasks":[{"content":"a","status":"pending"}]}]
+        }));
+        transcript.apply_frame(&json!({"type":"todo_auto_clear"}));
+        assert_eq!(transcript.todo_state, Some(Vec::new()));
+    }
+
+    #[test]
+    fn todo工具终态同步会话级快照并清过期标记() {
+        let mut transcript = Transcript::default();
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_start","toolCallId":"t1","toolName":"todo"
+        }));
+        transcript.apply_frame(&json!({
+            "type":"tool_execution_end","toolCallId":"t1","toolName":"todo","success":true,
+            "result":{"details":{"op":"done","phases":[{"name":"P","tasks":[{"content":"a","status":"completed"}]}]}}
+        }));
+        assert_eq!(
+            transcript
+                .todo_state
+                .as_ref()
+                .and_then(|p| p.first())
+                .and_then(|p| p.tasks.first())
+                .map(|t| t.status.as_str()),
+            Some("completed")
+        );
+        // 非 todo 变更工具推进计数：达到阈值标记过期。
+        for i in 0..12 {
+            transcript.apply_frame(&json!({
+                "type":"tool_execution_start","toolCallId":format!("b{i}"),"toolName":"bash"
+            }));
+            transcript.apply_frame(&json!({
+                "type":"tool_execution_end","toolCallId":format!("b{i}"),"toolName":"bash","success":true
+            }));
+        }
+        assert!(transcript.todo_stale);
+    }
+
+    #[test]
+    fn 待办权威快照接口接受数组并拒绝其他值() {
+        let mut transcript = Transcript::default();
+        assert!(transcript.apply_todo_snapshot(&json!([
+            {"name":"P","tasks":[{"content":"a","status":"completed"}]}
+        ])));
+        assert_eq!(transcript.todo_state.as_ref().map(|p| p.len()), Some(1));
+        assert!(!transcript.apply_todo_snapshot(&json!({"x":1})));
     }
 
     #[test]

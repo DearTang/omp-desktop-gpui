@@ -557,12 +557,7 @@ fn is_network_error(text: &str) -> bool {
 fn local_time_at(timestamp: i64) -> NaiveDateTime {
     chrono::DateTime::from_timestamp(timestamp, 0)
         .map(|time| time.with_timezone(&chrono::Local).naive_local())
-        .unwrap_or_else(|| {
-            NaiveDate::from_ymd_opt(1970, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-        })
+        .unwrap_or_else(|| chrono::DateTime::UNIX_EPOCH.naive_utc())
 }
 
 pub fn due_rules(data: &AutoSwitchData, now: NaiveDateTime, app_started: bool) -> Vec<String> {
@@ -985,7 +980,7 @@ pub fn frame_system_line(
 
 /// 上游 max_tokens 上限的报错解析（对齐 Tauri error-explain.ts）。
 pub fn parse_max_tokens_ceiling(detail: &str) -> Option<u64> {
-    let re = Regex::new(r"(?i)invalid\s+max_?tokens?\s+value[^\[\]]*\[\s*(\d+)\s*,\s*(\d+)\s*\]").unwrap();
+    let re = Regex::new(r"(?i)invalid\s+max_?tokens?\s+value[^\[\]]*\[\s*(\d+)\s*,\s*(\d+)\s*\]").ok()?;
     let caps = re.captures(detail)?;
     let upper = caps.get(2)?.as_str().parse::<u64>().ok()?;
     (upper > 0).then_some(upper)

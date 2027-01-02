@@ -70,6 +70,7 @@
 - 界面写操作（模型供应商、定时任务、流程定义、会话 max_tokens 修复等）必须走 `execute_data` / `execute_sync`，不得在界面模块直接调用受管控的底层写 API；`scripts/check-app-control.mjs` 会扫描并拦截。
 - 会话来源按请求 `tabId` 路由，非活动会话会切换目标后发送，目标不存在报错。
 - 模型提示与技能：`omp-core/src/control.rs::install_skill` 写入 `~/.omp/agent/skills/omp-desktop-control/SKILL.md`；会话启动时注入控制提示，指向隐藏子命令与 `docs/25-app-control-contract.md`。
+- 外部打开：所有系统浏览器/默认程序打开统一走 `omp-core/src/external_open.rs`（URL 仅允许 http/https、拒绝控制字符与空主机，允许 localhost/私网）；`apps.open_url` 为写权限、无需确认、进审计，返回 `{ok, url}` 或中文错误。
 
 ## 8. 能力目录与验收门禁
 

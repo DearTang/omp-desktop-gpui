@@ -80,14 +80,8 @@ fn resolve_path(raw: &str, cwd: Option<&str>) -> PathBuf {
 
 /// 用系统默认程序打开（html 用浏览器、图片用看图程序）。
 fn open_with_default_app(path: &PathBuf, cx: &mut App) {
-    #[cfg(windows)]
-    let result = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(path).spawn();
-    if let Err(error) = result {
-        toast_error(cx, format!("打开文件失败：{error}"));
+    if let Err(error) = omp_core::external_open::open_path(path) {
+        toast_error(cx, error);
     }
 }
 
@@ -116,35 +110,14 @@ fn toast_error(cx: &mut App, message: String) {
 }
 
 fn open_external(url: &str, cx: &mut App) {
-    #[cfg(windows)]
-    let result = std::process::Command::new("explorer").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(url).spawn();
-    if let Err(error) = result {
-        toast_error(cx, format!("打开链接失败：{error}"));
+    if let Err(error) = omp_core::external_open::open_url(url) {
+        toast_error(cx, error);
     }
 }
 
 fn reveal_in_explorer(path: &PathBuf, cx: &mut App) {
-    #[cfg(windows)]
-    let result = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = if let Some(parent) = path.parent() {
-        std::process::Command::new("xdg-open").arg(parent).spawn()
-    } else {
-        std::process::Command::new("xdg-open").arg(path).spawn()
-    };
-    if let Err(error) = result {
-        toast_error(cx, format!("打开资源管理器失败：{error}"));
+    if let Err(error) = omp_core::external_open::reveal_in_file_manager(path) {
+        toast_error(cx, error);
     }
 }
 

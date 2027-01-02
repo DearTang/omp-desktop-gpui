@@ -597,7 +597,7 @@ impl McpPanel {
 }
 
 impl Render for McpPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let mut root = section_card("MCP 服务器", p)
@@ -813,7 +813,7 @@ impl Render for McpPanel {
         root = root.when_some(self.notice.clone(), |root, notice| {
             root.child(notice_tag(&notice))
         });
-        root
+        root.into_any_element()
     }
 }
 
@@ -839,6 +839,16 @@ pub struct SkillsPanel {
     install_input: Option<Entity<InputState>>,
     install_subscription: Option<Subscription>,
     busy: bool,
+    /// 注册表搜索结果（`omp skill search --json`）。
+    registry_hits: Vec<skill_market::RegistrySkillHit>,
+    registry_busy: bool,
+    /// 发布输入（技能目录）与预检/发布状态。
+    publish_dir: String,
+    publish_input: Option<Entity<InputState>>,
+    publish_subscription: Option<Subscription>,
+    publish_busy: bool,
+    publish_preview: Option<String>,
+    publish_confirm: bool,
 }
 
 impl SkillsPanel {
@@ -862,6 +872,14 @@ impl SkillsPanel {
             install_input: None,
             install_subscription: None,
             busy: false,
+            registry_hits: Vec::new(),
+            registry_busy: false,
+            publish_dir: String::new(),
+            publish_input: None,
+            publish_subscription: None,
+            publish_busy: false,
+            publish_preview: None,
+            publish_confirm: false,
         }
     }
 
@@ -1036,6 +1054,185 @@ impl SkillsPanel {
         cx.notify();
     }
 
+    /// 后台跑 `omp skill search <query> --json`，结果写入注册表列表。
+    fn search_registry(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.trim().to_string();
+        if query.is_empty() {
+            self.error = Some("请输入搜索关键词".into());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if self.registry_busy {
+            return;
+        }
+        self.registry_busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec![
+                "skill".to_string(),
+                "search".to_string(),
+                query,
+                "--json".to_string(),
+            ];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(60),
+                        None,
+                        "搜索技能注册表",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.registry_busy = false;
+                match result {
+                    Ok(out) if out.ok => match skill_market::parse_skill_search(&out.output) {
+                        Ok(hits) => {
+                            panel.registry_hits = hits;
+                            panel.error = None;
+                            if panel.registry_hits.is_empty() {
+                                panel.notice = Some("注册表没有匹配的技能".into());
+                            }
+                        }
+                        Err(error) => panel.error = Some(error),
+                    },
+                    Ok(out) => {
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_hit(&mut self, spec: String, cx: &mut Context<Self>) {
+        self.install_spec = spec;
+        self.start_install(cx);
+    }
+
+    /// 发布预检：后台跑 `omp skill publish <dir> --dry-run`，成功后进入确认态。
+    fn precheck_publish(&mut self, cx: &mut Context<Self>) {
+        let dir = self.publish_dir.trim().to_string();
+        if dir.is_empty() {
+            self.error = Some("请填写要发布的技能目录".into());
+            self.notice = None;
+            cx.notify();
+            return;
+        }
+        if self.publish_busy {
+            return;
+        }
+        self.publish_busy = true;
+        self.publish_preview = None;
+        self.publish_confirm = false;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec![
+                "skill".to_string(),
+                "publish".to_string(),
+                dir,
+                "--dry-run".to_string(),
+            ];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(120),
+                        None,
+                        "技能发布预检",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.publish_busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.publish_preview = Some(out.output.trim().to_string());
+                        panel.publish_confirm = true;
+                        panel.error = None;
+                    }
+                    Ok(out) => {
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_publish(&mut self, cx: &mut Context<Self>) {
+        self.publish_confirm = false;
+        cx.notify();
+    }
+
+    /// 确认后后台跑 `omp skill publish <dir>`；缺 registry token 时错误明示。
+    fn confirm_publish(&mut self, cx: &mut Context<Self>) {
+        let dir = self.publish_dir.trim().to_string();
+        if dir.is_empty() || self.publish_busy {
+            return;
+        }
+        self.publish_confirm = false;
+        self.publish_busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec!["skill".to_string(), "publish".to_string(), dir];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(300),
+                        None,
+                        "技能发布",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.publish_busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.publish_preview = Some(out.output.trim().to_string());
+                        panel.notice = Some("技能已发布".into());
+                        panel.error = None;
+                    }
+                    Ok(out) => {
+                        panel.publish_preview = Some(out.output.trim().to_string());
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn source_label(skill: &skill_market::SkillEntry) -> String {
         match skill.source.as_str() {
             "project" => "项目".into(),
@@ -1064,7 +1261,7 @@ fn visibility_label(source: &str) -> String {
 }
 
 impl Render for SkillsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         if self.search.is_none() {
@@ -1080,7 +1277,9 @@ impl Render for SkillsPanel {
             self.search = Some(search);
             self.search_subscription = Some(subscription);
         }
-        let search_input = self.search.clone().expect("搜索框已创建");
+        let Some(search_input) = self.search.clone() else {
+            return div().into_any_element();
+        };
         let mut root = section_card("已安装技能", p)
             .id("settings-skills-panel")
             .test_support();
@@ -1131,7 +1330,9 @@ impl Render for SkillsPanel {
             self.install_input = Some(input);
             self.install_subscription = Some(subscription);
         }
-        let install_input = self.install_input.clone().expect("技能安装输入框已创建");
+        let Some(install_input) = self.install_input.clone() else {
+            return div().into_any_element();
+        };
         root = root.child(
             div()
                 .flex()
@@ -1151,6 +1352,194 @@ impl Render for SkillsPanel {
                         }),
                 ),
         );
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    my_gpui_kit::MyButton::new("skill-registry-search")
+                        .label(if self.registry_busy { "搜索中…" } else { "搜索注册表" })
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.search_registry(cx));
+                                }
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_tertiary)
+                        .child("用上方关键词调用 omp skill search --json"),
+                ),
+        );
+        for hit in self.registry_hits.clone() {
+            let spec = hit.spec.clone();
+            root = root.child(
+                div()
+                    .id(format!("skill-registry-row-{}", hit.spec))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .p_2()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(format!(
+                                        "{} {}",
+                                        hit.name,
+                                        if hit.version.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!("v{}", hit.version)
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_tertiary)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} · 下载 {}",
+                                        hit.description, hit.downloads
+                                    )),
+                            ),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new(format!(
+                            "skill-registry-install-{}",
+                            hit.spec
+                        ))
+                        .label("安装")
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            let spec = spec.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.install_hit(spec.clone(), cx)
+                                    });
+                                }
+                            }
+                        }),
+                    ),
+            );
+        }
+        if self.publish_input.is_none() {
+            let input = input_state::input(
+                window,
+                cx,
+                &self.publish_dir,
+                "要发布的技能目录（含 SKILL.md）",
+            );
+            let subscription =
+                cx.subscribe(&input, |this: &mut Self, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    this.publish_dir = input_state::value(&input, cx);
+                    this.publish_confirm = false;
+                    cx.notify();
+                });
+            self.publish_input = Some(input);
+            self.publish_subscription = Some(subscription);
+        }
+        let Some(publish_input) = self.publish_input.clone() else {
+            return div().into_any_element();
+        };
+        root = root.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(my_gpui_kit::MyInput::new(&publish_input)))
+                .child(
+                    my_gpui_kit::MyButton::new("skill-publish-precheck")
+                        .label(if self.publish_busy { "处理中…" } else { "发布预检" })
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.precheck_publish(cx));
+                                }
+                            }
+                        }),
+                ),
+        );
+        if let Some(preview) = &self.publish_preview {
+            root = root.child(
+                div()
+                    .id("skill-publish-preview")
+                    .test_support()
+                    .w_full()
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(p.bg_base)
+                    .font_family("Consolas")
+                    .text_xs()
+                    .text_color(p.text_primary)
+                    .whitespace_normal()
+                    .child(preview.clone()),
+            );
+        }
+        if self.publish_confirm {
+            root = root.child(
+                div()
+                    .id("skill-publish-confirm-bar")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child("预检通过，确认发布到 Skillshare 注册表？")
+                    .child(
+                        my_gpui_kit::MyButton::new("skill-publish-confirm")
+                            .label("确认发布")
+                            .small()
+                            .primary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.confirm_publish(cx));
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("skill-publish-cancel")
+                            .label("取消")
+                            .small()
+                            .ghost()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.cancel_publish(cx));
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        }
         if self.form_open {
             let name_input = self
                 .form
@@ -1403,7 +1792,7 @@ impl Render for SkillsPanel {
         root = root.when_some(self.notice.clone(), |root, notice| {
             root.child(notice_tag(&notice))
         });
-        root
+        root.into_any_element()
     }
 }
 
@@ -1426,6 +1815,15 @@ pub struct PluginsPanel {
     busy: bool,
     /// 待确认卸载的插件名。
     confirm_uninstall: Option<String>,
+    /// 浏览器扩展（omp browser-relay）安装确认与输出。
+    relay_confirm: bool,
+    relay_busy: bool,
+    relay_output: String,
+    /// 插件 doctor 诊断结果与修复确认。
+    doctor: Vec<plugin_market::PluginDoctorItem>,
+    doctor_busy: bool,
+    doctor_confirm_fix: bool,
+    doctor_output: String,
 }
 
 impl PluginsPanel {
@@ -1445,6 +1843,13 @@ impl PluginsPanel {
             install_subscription: None,
             busy: false,
             confirm_uninstall: None,
+            relay_confirm: false,
+            relay_busy: false,
+            relay_output: String::new(),
+            doctor: Vec::new(),
+            doctor_busy: false,
+            doctor_confirm_fix: false,
+            doctor_output: String::new(),
         }
     }
 
@@ -1618,6 +2023,188 @@ impl PluginsPanel {
         cx.notify();
     }
 
+    /// 后台跑 `omp plugin doctor --json` 并展示结果。
+    fn run_doctor(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_busy = true;
+        self.doctor_confirm_fix = false;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec![
+                "plugin".to_string(),
+                "doctor".to_string(),
+                "--json".to_string(),
+            ];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(120),
+                        None,
+                        "插件 doctor",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.doctor_busy = false;
+                match result {
+                    Ok(out) if out.ok => match plugin_market::parse_plugin_doctor(&out.output) {
+                        Ok(items) => {
+                            panel.doctor = items;
+                            panel.doctor_output = out.output.trim().to_string();
+                            panel.error = None;
+                        }
+                        Err(error) => {
+                            panel.doctor = Vec::new();
+                            panel.doctor_output = out.output.trim().to_string();
+                            panel.error = Some(error);
+                        }
+                    },
+                    Ok(out) => {
+                        panel.doctor = Vec::new();
+                        panel.doctor_output = out.output.trim().to_string();
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn request_doctor_fix(&mut self, cx: &mut Context<Self>) {
+        self.doctor_confirm_fix = true;
+        cx.notify();
+    }
+
+    fn cancel_doctor_fix(&mut self, cx: &mut Context<Self>) {
+        self.doctor_confirm_fix = false;
+        cx.notify();
+    }
+
+    /// 确认后跑 `omp plugin doctor --fix --json`（不加载扩展代码，避免执行插件），再刷新结果。
+    fn confirm_doctor_fix(&mut self, cx: &mut Context<Self>) {
+        if self.doctor_busy {
+            return;
+        }
+        self.doctor_confirm_fix = false;
+        self.doctor_busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec![
+                "plugin".to_string(),
+                "doctor".to_string(),
+                "--fix".to_string(),
+                "--json".to_string(),
+            ];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(120),
+                        None,
+                        "插件 doctor 修复",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.doctor_busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.doctor_output = out.output.trim().to_string();
+                        if let Ok(items) = plugin_market::parse_plugin_doctor(&out.output) {
+                            panel.doctor = items;
+                        }
+                        panel.notice = Some("插件修复已执行".into());
+                        panel.error = None;
+                    }
+                    Ok(out) => {
+                        panel.doctor_output = out.output.trim().to_string();
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 请求安装浏览器扩展：先进入二次确认态。
+    fn request_browser_relay(&mut self, cx: &mut Context<Self>) {
+        self.relay_confirm = true;
+        cx.notify();
+    }
+
+    fn cancel_browser_relay(&mut self, cx: &mut Context<Self>) {
+        self.relay_confirm = false;
+        cx.notify();
+    }
+
+    /// 确认后后台跑 `omp browser-relay install`，回显输出；会修改用户 Chrome 配置。
+    fn confirm_browser_relay(&mut self, cx: &mut Context<Self>) {
+        if self.relay_busy {
+            return;
+        }
+        self.relay_confirm = false;
+        self.relay_busy = true;
+        self.error = None;
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let args = vec!["browser-relay".to_string(), "install".to_string()];
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    omp_core::omp_env::omp_cli_run_sync(
+                        &args,
+                        std::time::Duration::from_secs(120),
+                        None,
+                        "安装浏览器扩展",
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.relay_busy = false;
+                match result {
+                    Ok(out) if out.ok => {
+                        panel.relay_output = out.output.trim().to_string();
+                        panel.error = None;
+                        panel.notice = Some("浏览器扩展已安装".into());
+                    }
+                    Ok(out) => {
+                        panel.relay_output = out.output.trim().to_string();
+                        panel.notice = None;
+                        panel.error = Some(out.error);
+                    }
+                    Err(error) => {
+                        panel.notice = None;
+                        panel.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn add_source(&mut self, name: &str, uri: &str, cx: &mut Context<Self>) {
         match plugin_market::add_marketplace_source(&self.dirs, name, "github", uri) {
             Ok(_) => {
@@ -1650,7 +2237,7 @@ impl PluginsPanel {
 }
 
 impl Render for PluginsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = my_gpui_kit::palette(cx).clone();
         let weak = cx.weak_entity();
         let mut root = section_card("已安装插件", p)
@@ -1674,7 +2261,9 @@ impl Render for PluginsPanel {
             self.install_input = Some(input);
             self.install_subscription = Some(subscription);
         }
-        let install_input = self.install_input.clone().expect("插件安装输入框已创建");
+        let Some(install_input) = self.install_input.clone() else {
+            return div().into_any_element();
+        };
         root = root.child(
             div()
                 .flex()
@@ -2006,6 +2595,252 @@ impl Render for PluginsPanel {
             );
         }
         root = root.child(teams);
+        let mut relay = section_card("浏览器扩展（browser relay）", p)
+            .id("settings-browser-relay")
+            .test_support();
+        relay = relay.child(
+            div()
+                .text_xs()
+                .text_color(p.text_tertiary)
+                .child(
+                    "为 omp 的浏览器工具安装 Chrome 扩展与本地中继（会修改 Chrome 配置）；桌面端不内嵌网页预览。",
+                ),
+        );
+        if !self.relay_output.is_empty() {
+            relay = relay.child(
+                div()
+                    .id("browser-relay-output")
+                    .test_support()
+                    .w_full()
+                    .p_2()
+                    .rounded(px(6.0))
+                    .bg(p.bg_base)
+                    .font_family("Consolas")
+                    .text_xs()
+                    .text_color(p.text_primary)
+                    .whitespace_normal()
+                    .child(self.relay_output.clone()),
+            );
+        }
+        if self.relay_confirm {
+            relay = relay.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(p.warning_text)
+                            .child("将执行 omp browser-relay install：注册 Chrome 扩展与 native host，确认继续？"),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("browser-relay-confirm")
+                            .label("确认安装")
+                            .small()
+                            .primary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.confirm_browser_relay(cx)
+                                        });
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("browser-relay-cancel")
+                            .label("取消")
+                            .small()
+                            .ghost()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.cancel_browser_relay(cx)
+                                        });
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        } else {
+            relay = relay.child(
+                my_gpui_kit::MyButton::new("browser-relay-install")
+                    .label(if self.relay_busy {
+                        "正在安装…"
+                    } else {
+                        "安装浏览器扩展"
+                    })
+                    .small()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.request_browser_relay(cx)
+                                });
+                            }
+                        }
+                    }),
+            );
+        }
+        root = root.child(relay);
+        let mut doctor = section_card("插件诊断（doctor）", p)
+            .id("settings-plugin-doctor")
+            .test_support();
+        if self.doctor.is_empty() && self.doctor_output.is_empty() {
+            doctor = doctor.child(empty_hint(
+                "plugin-doctor-empty",
+                "运行 omp plugin doctor 检查插件目录、清单、node_modules 与各插件状态。",
+                p,
+            ));
+        } else {
+            for (index, item) in self.doctor.iter().enumerate() {
+                let ok = item.status == "ok";
+                doctor = doctor.child(
+                    div()
+                        .id(format!("plugin-doctor-row-{index}"))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_sm().truncate().child(item.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .whitespace_normal()
+                                        .child(item.message.clone()),
+                                ),
+                        )
+                        .child(
+                            my_gpui_kit::MyTag::new(if ok {
+                                "正常".to_string()
+                            } else {
+                                item.status.clone()
+                            })
+                            .tone(if ok {
+                                my_gpui_kit::MyTone::Success
+                            } else {
+                                my_gpui_kit::MyTone::Warning
+                            }),
+                        ),
+                );
+            }
+            if self.doctor.is_empty() && !self.doctor_output.is_empty() {
+                doctor = doctor.child(
+                    div()
+                        .id("plugin-doctor-output")
+                        .test_support()
+                        .w_full()
+                        .p_2()
+                        .rounded(px(6.0))
+                        .bg(p.bg_base)
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .whitespace_normal()
+                        .child(self.doctor_output.clone()),
+                );
+            }
+        }
+        let unhealthy =
+            !self.doctor.is_empty() && !plugin_market::plugin_doctor_healthy(&self.doctor);
+        if self.doctor_confirm_fix {
+            doctor = doctor.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(p.warning_text)
+                            .whitespace_normal()
+                            .child("将执行 omp plugin doctor --fix（不加载扩展代码），确认继续？"),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("plugin-doctor-fix-confirm")
+                            .label("确认修复")
+                            .small()
+                            .primary()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.confirm_doctor_fix(cx)
+                                        });
+                                    }
+                                }
+                            }),
+                    )
+                    .child(
+                        my_gpui_kit::MyButton::new("plugin-doctor-fix-cancel")
+                            .label("取消")
+                            .small()
+                            .ghost()
+                            .on_click({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.cancel_doctor_fix(cx)
+                                        });
+                                    }
+                                }
+                            }),
+                    ),
+            );
+        } else {
+            let mut row = div().flex().items_center().gap_2().child(
+                my_gpui_kit::MyButton::new("plugin-doctor-run")
+                    .label(if self.doctor_busy {
+                        "检查中…"
+                    } else {
+                        "运行 doctor"
+                    })
+                    .small()
+                    .on_click({
+                        let weak = weak.clone();
+                        move |_, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| panel.run_doctor(cx));
+                            }
+                        }
+                    }),
+            );
+            if unhealthy {
+                row = row.child(
+                    my_gpui_kit::MyButton::new("plugin-doctor-fix")
+                        .label("尝试修复")
+                        .small()
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                if let Some(panel) = weak.upgrade() {
+                                    panel.update(cx, |panel, cx| panel.request_doctor_fix(cx));
+                                }
+                            }
+                        }),
+                );
+            }
+            doctor = doctor.child(row);
+        }
+        root = root.child(doctor);
         root = root.child(
             div()
                 .id("settings-evolution-note")
@@ -2020,7 +2855,7 @@ impl Render for PluginsPanel {
         root = root.when_some(self.notice.clone(), |root, notice| {
             root.child(notice_tag(&notice))
         });
-        root
+        root.into_any_element()
     }
 }
 
@@ -2546,6 +3381,9 @@ mod tests {
                 .iter()
                 .any(|skill| skill.name == "beta" && skill.disabled));
 
+            assert!(window.try_find("skill-registry-search").is_some());
+            assert!(window.try_find("skill-publish-precheck").is_some());
+
             window.click("skill-new-toggle", cx);
             window.render_frame(cx);
             assert!(window.try_find("skill-form-save").is_some());
@@ -2557,6 +3395,33 @@ mod tests {
             window.click("skill-cancel-delete-alpha", cx);
             window.render_frame(cx);
             assert!(panel.read(cx).confirm_delete.is_none());
+        })
+        .unwrap();
+    }
+
+    #[my_gpui_kit::test]
+    fn plugins_panel_renders_relay_and_doctor_entries(
+        cx: &mut my_gpui_kit::TestAppContext,
+    ) {
+        use my_gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = dirs(temp.path());
+        cx.update(|app| my_gpui_kit::init(app));
+        let panel = cx.new(|_| PluginsPanel::new(&dirs));
+        let window = cx
+            .open_window(
+                my_gpui_kit::size(my_gpui_kit::px(900.0), my_gpui_kit::px(2400.0)),
+                |window, cx| my_gpui_kit::component::Root::new(panel.clone(), window, cx),
+            )
+            .into();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            panel.update(cx, |panel, cx| panel.refresh(cx));
+            window.render_frame(cx);
+            assert!(window.try_find("settings-browser-relay").is_some());
+            assert!(window.try_find("browser-relay-install").is_some());
+            assert!(window.try_find("settings-plugin-doctor").is_some());
+            assert!(window.try_find("plugin-doctor-run").is_some());
         })
         .unwrap();
     }

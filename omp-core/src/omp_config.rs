@@ -350,10 +350,10 @@ fn set_path(root: &mut Map<String, Value>, path: &[&str], value: Value) {
             if !node.get(*key).is_some_and(Value::is_object) {
                 node.insert((*key).to_string(), Value::Object(Map::new()));
             }
-            node = node
-                .get_mut(*key)
-                .and_then(Value::as_object_mut)
-                .expect("inserted object");
+            let Some(next) = node.get_mut(*key).and_then(Value::as_object_mut) else {
+                return;
+            };
+            node = next;
         }
         node.insert((*last).to_string(), value);
     }

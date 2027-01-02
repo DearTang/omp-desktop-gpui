@@ -74,6 +74,8 @@ struct DictationSlot {
     _subscription: Subscription,
     partial: Option<SharedString>,
     error: Option<String>,
+    /// 开启语音输入时的活动会话 id；切会话时据此自动停止。
+    session_id: String,
 }
 
 #[derive(Default)]
@@ -328,6 +330,7 @@ struct DictationSnapshot {
     partial: Option<SharedString>,
     disabled: bool,
     tip: String,
+    error: Option<String>,
 }
 
 fn dictation_snapshot(
@@ -340,6 +343,7 @@ fn dictation_snapshot(
             partial: None,
             disabled: true,
             tip: speech_unavailable_text().into(),
+            error: None,
         };
     };
     let platform_available = speech_platform_available(cx);
@@ -357,8 +361,9 @@ fn dictation_snapshot(
             return DictationSnapshot {
                 active: false,
                 partial: None,
-                disabled: true,
-                tip: error,
+                disabled: false,
+                tip: error.clone(),
+                error: Some(error),
             };
         }
         if !platform_available {
@@ -367,6 +372,7 @@ fn dictation_snapshot(
                 partial: None,
                 disabled: true,
                 tip: speech_unavailable_text().into(),
+                error: None,
             };
         }
         let active = status.is_active();
@@ -380,6 +386,7 @@ fn dictation_snapshot(
                 "语音输入"
             }
             .into(),
+            error: None,
         };
     }
     if platform_available {
@@ -388,6 +395,7 @@ fn dictation_snapshot(
             partial: None,
             disabled: false,
             tip: "语音输入".into(),
+            error: None,
         }
     } else {
         DictationSnapshot {
@@ -395,6 +403,7 @@ fn dictation_snapshot(
             partial: None,
             disabled: true,
             tip: speech_unavailable_text().into(),
+            error: None,
         }
     }
 }
@@ -486,11 +495,46 @@ fn toggle_dictation(weak: &Rc<WeakEntity<Workbench>>, cx: &mut App) {
                     _subscription: subscription,
                     partial: None,
                     error: None,
+                    session_id: String::new(),
                 },
             );
         speech
     };
+    let session_id = workbench.read(cx).active_id.clone().unwrap_or_default();
+    update_dictation_slot(cx, key, |slot| {
+        slot.session_id = session_id;
+        slot.error = None;
+    });
     speech.update(cx, |state, cx| state.toggle(cx));
+}
+
+/// 切换会话时停止仍运行的语音输入（槽记录开启时的会话 id）。
+fn stop_dictation_on_session_change(
+    wb: &Workbench,
+    weak: &Rc<WeakEntity<Workbench>>,
+    cx: &mut Context<Workbench>,
+) {
+    let Some(key) = workbench_key(weak) else {
+        return;
+    };
+    let current = wb.active_id.clone().unwrap_or_default();
+    let stale: Option<Entity<SpeechState>> = cx.try_global::<DictationSlots>().and_then(|globals| {
+        let slots = globals.slots.borrow();
+        let slot = slots.get(&key)?;
+        if slot.session_id != current && slot.speech.read(cx).status().is_active() {
+            Some(slot.speech.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(speech) = stale {
+        speech.update(cx, |state, cx| state.toggle(cx));
+        update_dictation_slot(cx, key, |slot| {
+            slot.partial = None;
+            slot.error = None;
+            slot.session_id = current;
+        });
+    }
 }
 
 fn dictation_tool(
@@ -530,12 +574,15 @@ fn dictation_preview(
     cx: &Context<Workbench>,
 ) -> Option<my_gpui_kit::AnyElement> {
     let snapshot = dictation_snapshot(weak, cx);
-    if !snapshot.active && snapshot.partial.is_none() {
+    if !snapshot.active && snapshot.partial.is_none() && snapshot.error.is_none() {
         return None;
     }
     let p = config(cx).theme.palette;
+    let is_error = snapshot.error.is_some();
     let text: SharedString = snapshot
-        .partial
+        .error
+        .map(SharedString::from)
+        .or(snapshot.partial)
         .unwrap_or_else(|| SharedString::from("正在聆听…"));
     Some(
         div()
@@ -547,7 +594,11 @@ fn dictation_preview(
             .rounded(px(8.0))
             .bg(p.bg_elevated)
             .text_xs()
-            .text_color(p.text_secondary)
+            .text_color(if is_error {
+                p.danger_text
+            } else {
+                p.text_secondary
+            })
             .child(div().min_w_0().truncate().child(text))
             .into_any_element(),
     )
@@ -1159,7 +1210,9 @@ fn composer(
     cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::palette(cx);
-    let input = wb.composer.as_ref().expect("composer initialized");
+    let Some(input) = wb.composer.as_ref() else {
+        return div().into_any_element();
+    };
     let card = with_completion_keys(
         div()
             .id("welcome-composer")
@@ -2085,6 +2138,7 @@ fn toolbar(
     window: &mut my_gpui_kit::Window,
     cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
+    stop_dictation_on_session_change(wb, weak, cx);
     let compact = compact_toolbar(wb);
     // 顺序对标 Tauri：附件(+) → 语音 → 模式 → 次要簇（优化 / 还原 / 记忆 / 目标）
     // → [窄屏时收进「更多」] → 弹性 → 模型 → 思考 → 发送。
@@ -2101,7 +2155,9 @@ fn toolbar(
             weak,
             crate::ui_metrics::icon::PLUS,
         ))
-        .child(dictation_tool(weak, cx));
+        .when(!wb.is_remote_active(), |bar| {
+            bar.child(dictation_tool(weak, cx))
+        });
     if !compact {
         toolbar = toolbar
             .child(mode_menu(wb, weak, cx))
@@ -2363,11 +2419,10 @@ fn model_menu(
     weak: &Rc<my_gpui_kit::WeakEntity<Workbench>>,
     cx: &Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
-    let search = wb
-        .model_search
-        .as_ref()
-        .expect("model search initialized")
-        .clone();
+    let Some(search) = wb.model_search.as_ref() else {
+        return div().into_any_element();
+    };
+    let search = search.clone();
     let query = wb.model_query.trim().to_string();
     let selected = wb.selected_model.clone();
     let active = wb.model_picker_active.clone();
@@ -2435,7 +2490,9 @@ pub fn render_session_composer(
     cx: &mut Context<Workbench>,
 ) -> my_gpui_kit::AnyElement {
     let p = my_gpui_kit::config(cx).theme.palette;
-    let input = wb.composer.as_ref().expect("composer initialized");
+    let Some(input) = wb.composer.as_ref() else {
+        return div().into_any_element();
+    };
     let root = div()
         .id("session-composer")
         .test_support()

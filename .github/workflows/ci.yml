@@ -97,6 +97,15 @@ jobs:
       - name: Rust warning budget gate
         run: node scripts/check-rust-warnings.mjs
 
+      - name: Rust structure budget gate
+        run: node scripts/check-rust-structure.mjs
+
+      - name: SBOM gate
+        run: node scripts/gen-sbom.mjs --check
+
+      - name: Offline build check
+        run: node scripts/verify-offline-build.mjs
+
   package-test:
     if: github.event_name == 'workflow_dispatch'
     needs: verify

@@ -1352,5 +1352,27 @@
       "scope": "user"
     },
     "execution": "sync"
+  },
+  {
+    "name": "apps.open_url",
+    "summary": "用系统默认浏览器打开 http/https 链接并回执结果",
+    "access": "write",
+    "confirmation": false,
+    "available": true,
+    "unavailableReason": null,
+    "params": [
+      {
+        "name": "url",
+        "kind": "string",
+        "required": true,
+        "description": "http/https 链接（允许 localhost 与私网地址）",
+        "sensitive": false
+      }
+    ],
+    "result": "{ok, url}；失败返回中文错误信息",
+    "example": {
+      "url": "https://example.com"
+    },
+    "execution": "sync"
   }
 ]

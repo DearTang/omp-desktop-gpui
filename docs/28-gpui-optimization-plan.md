@@ -7,6 +7,8 @@
 > 目标：在保持原生 GPUI 架构优势的前提下，把项目从“功能已大量实现、验收与工程治理未收口”推进到“可稳定替代 Tauri 版的交付状态”。
 >
 > 相关：[23 迁移工作法](./23-gpui-migration-method.md)、[24 RPC 兼容](./24-rpc-compat.md)、[25 应用控制契约](./25-app-control-contract.md)、[26 omp 功能集成](./26-omp-feature-integration.md)、[27 UI 浮层与滚动](./27-ui-overlay-scroll.md)。
+>
+> 执行状态（2027-01-02）：P1-1 上帝文件拆分、P1-2 生产段错误面清零、P1-4 平台策略、P2-4 文档/ADR/截图分类、P2-5 SBOM 与离线构建已收口（见 `docs/adr/`、`docs/31-error-surface-baseline.md`、`docs/sbom/`）。
 
 ## 0. 结论
 
@@ -15,7 +17,7 @@ GPUI 版本当前最大的矛盾不是“功能太少”，而是：
 1. **实现广度已经很高，但行为验收证据不足**：411 个 Tauri 源文件中只有 5 个达到 `migrated`，197 个为 `partial`，173 个为 `todo`，28 个为 `degraded`。
 2. **核心架构值得保留，但代码复杂度开始反噬维护效率**：`workbench.rs`、`sidebar_view.rs`、`transcript_view.rs`、`session_actor.rs` 均已达到 6000–13000 行量级。
 3. **测试数量可观，但测试结果与 CI 稳定性不足**：核心逻辑测试强，窗口测试和时序敏感测试仍存在失败与跳过。
-4. **发布与安全链尚未达到 Tauri 版水平**：更新包缺少 ed25519 验签，安装包更大，远程 relay/Hermes 仍未接通。
+4. **发布与安全链尚未达到 Tauri 版水平**：~~更新包缺少 ed25519 验签~~（2027-01-02 校准：ed25519 验签已实现，见 ADR-0004），安装包更大，远程 relay/Hermes 仍未接通。
 5. **平台策略模糊**：工具链和 CI 实质是 Windows-only，但代码中仍有大量非 Windows 空实现，容易形成“看起来支持、实际不可用”的假象。
 
 建议按 **P0 稳定交付 → P1 结构治理 → P2 功能收口** 三阶段推进，目标是在 8–12 周内把综合完成度从当前约 **7.1/10** 提升到 **8.5/10**。
@@ -33,7 +35,7 @@ GPUI 版本当前最大的矛盾不是“功能太少”，而是：
 | 全量测试 | `cargo test --workspace --locked --offline --no-fail-fast` 当前失败 | `desktop-gpui` lib test 有 9 个编译错误，集中在 `transcript_view.rs` 测试代码与 `SessionMeta`/`Workbench` 接口漂移 |
 | 编译警告 | `omp-core` 19 个，`desktop-gpui` 115 个 | 包含死代码、未使用导入、可见性不一致、未使用 `Result` 等 |
 | 设置中心 | 6 域 / 35 页 / 155 字段 | 页面覆盖完整，但多数仍为 `partial` |
-| 应用控制 | 75 项能力 | 权限、确认、审计、作业、回收站体系已建立 |
+| 应用控制 | 76 项能力 | 权限、确认、审计、作业、回收站体系已建立 |
 | 真机 QA | 35 项待测，其中 8 blocked | 窗口交互、安装包、真实模型链路仍需收口 |
 | 功能台账 | 5 migrated / 197 partial / 173 todo / 28 degraded / 8 N/A | `partial` 不等于未实现，但说明验收证据不足 |
 | 平台 | Windows MSVC 工具链、Windows CI | 非 Windows 分支多为空实现或降级 |
@@ -62,7 +64,7 @@ GPUI 版本当前最大的矛盾不是“功能太少”，而是：
 - [ ] `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。
 - [ ] 窗口测试不再依赖不稳定时序，CI 不再跳过 sidebar 核心交互。
 - [ ] 启动、内存、长会话、大工具输出、安装包体积有明确预算且持续达标。
-- [ ] 更新包具备 ed25519 验签，安装包具备可回滚的升级链路。
+- [x] 更新包具备 ed25519 验签（2027-01-02 已实现，见 ADR-0004）；[ ] 安装包具备可回滚的升级链路。
 - [ ] 核心会话、设置、Git、文件、终端、工作流完成至少一轮影子验收。
 - [ ] 真机 QA pending 从 35 降到 5 以内，blocked 有明确结论。
 - [ ] Windows-only 或跨平台路线形成书面决策，非 Windows 不再静默空实现。
@@ -146,7 +148,8 @@ GPUI 版本当前最大的矛盾不是“功能太少”，而是：
 
 **问题**
 
-- GPUI 更新只校验 `SHA256SUMS`，没有 Tauri 版的 ed25519 签名验证。
+- ~~GPUI 更新只校验 `SHA256SUMS`，没有 Tauri 版的 ed25519 签名验证。~~
+  （2027-01-02 校准：已实现，见 `docs/adr/ADR-0004-update-signing.md`；`app_update.rs` 的 `verify_manifest_signature` + `publish-gitee-release.mjs` 生成 `SHA256SUMS.sig`。剩余为公钥轮换流程与回滚测试。）
 - 安装包约 23.3 MB，缺少代码签名和升级失败回滚的完整验收。
 - 发布脚本刚建立，尚未经过真实 release 全链路验证。
 

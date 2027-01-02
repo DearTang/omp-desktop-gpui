@@ -74,7 +74,17 @@ pub struct Catalog {
 impl Catalog {
     fn load() -> Self {
         let text = include_str!(concat!(env!("OUT_DIR"), "/settings-fields.json"));
-        let table: Table = serde_json::from_str(text).expect("settings metadata must parse");
+        let table: Table = match serde_json::from_str(text) {
+            Ok(table) => table,
+            Err(error) => {
+                log::error!("解析设置字段元数据失败：{error}");
+                return Self {
+                    domains: Vec::new(),
+                    pages: Vec::new(),
+                    fields: Vec::new(),
+                };
+            }
+        };
         assert_eq!(table.domains.len(), 6);
         assert_eq!(table.pages.len(), 35);
         assert_eq!(table.fields.len(), 155);

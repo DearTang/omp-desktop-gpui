@@ -176,7 +176,7 @@ impl SessionUiRegistry {
         }
         self.touch_order(key);
         self.evict_overflow();
-        self.entries.get_mut(key).unwrap()
+        self.entries.entry(key.to_string()).or_default()
     }
 
     pub fn touch(&mut self, key: &str) {

@@ -1357,7 +1357,9 @@ fn run_quiet_streams(
         // `"node" "--version"` 连成一个不存在的可执行名，退出码 1 报
         // 「不是内部或外部命令」（实测）。argv[0] 由渠道白名单固定，不含空格，
         // 因此裸写即可；参数仍逐个加引号防元字符注入。
-        let (program, args) = argv.split_first().expect("argv 已在函数入口判空");
+        let Some((program, args)) = argv.split_first() else {
+            return Err(format!("{label}命令为空"));
+        };
         cmd.raw_arg(*program);
         for arg in args {
             crate::omp_bin::push_cmd_arg(&mut cmd, arg);

@@ -401,27 +401,49 @@ pub fn set_plugin_enabled(
     if !root.is_object() {
         root = JsonValue::Object(Map::new());
     }
-    let plugins = root
-        .as_object_mut()
-        .expect("锁文件根节点为对象")
+    let Some(root_object) = root.as_object_mut() else {
+        return Err("插件锁文件根节点必须是对象".to_string());
+    };
+    let plugins = root_object
         .entry("plugins")
         .or_insert_with(|| JsonValue::Object(Map::new()));
     if !plugins.is_object() {
         *plugins = JsonValue::Object(Map::new());
     }
-    let entry = plugins
-        .as_object_mut()
-        .expect("plugins 为对象")
+    let Some(plugins_map) = plugins.as_object_mut() else {
+        return Err("插件锁文件 plugins 必须是对象".to_string());
+    };
+    let entry = plugins_map
         .entry(key)
         .or_insert_with(|| JsonValue::Object(Map::new()));
     if !entry.is_object() {
         *entry = JsonValue::Object(Map::new());
     }
-    entry
-        .as_object_mut()
-        .expect("插件锁记录为对象")
-        .insert("enabled".into(), JsonValue::Bool(enabled));
+    let Some(entry_map) = entry.as_object_mut() else {
+        return Err("插件锁记录必须是对象".to_string());
+    };
+    entry_map.insert("enabled".into(), JsonValue::Bool(enabled));
     write_json(&path, &root)
+}
+
+/// `omp plugin doctor --json` 的一条诊断。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginDoctorItem {
+    pub name: String,
+    pub status: String,
+    pub message: String,
+}
+
+/// 解析 `omp plugin doctor --json`：JSON 数组 `[{name, status, message}]`。
+pub fn parse_plugin_doctor(output: &str) -> Result<Vec<PluginDoctorItem>, String> {
+    let items: Vec<PluginDoctorItem> = serde_json::from_str(output.trim())
+        .map_err(|error| format!("解析插件 doctor 输出失败：{error}"))?;
+    Ok(items)
+}
+
+/// doctor 结果是否全部正常（`status == "ok"`）。
+pub fn plugin_doctor_healthy(items: &[PluginDoctorItem]) -> bool {
+    items.iter().all(|item| item.status == "ok")
 }
 
 #[cfg(test)]
@@ -516,5 +538,19 @@ mod tests {
         let root = read_json(&plugins.join("omp-plugins.lock.json"));
         assert_eq!(root["plugins"]["@scope/ponytail"]["enabled"], JsonValue::Bool(false));
         assert!(set_plugin_enabled(&dirs, "missing", None, true).is_err());
+    }
+
+    #[test]
+    fn parse_plugin_doctor_reads_items_and_health() {
+        let items = parse_plugin_doctor(
+            r#"[{"name":"plugins_directory","status":"ok","message":"Found"},{"name":"node_modules","status":"error","message":"Missing"}]"#,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].name, "node_modules");
+        assert_eq!(items[1].status, "error");
+        assert!(!plugin_doctor_healthy(&items));
+        assert!(plugin_doctor_healthy(&items[..1]));
+        assert!(parse_plugin_doctor("not json").is_err());
     }
 }

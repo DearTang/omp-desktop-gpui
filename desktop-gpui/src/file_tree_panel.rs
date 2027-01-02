@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use my_gpui_kit::{
-    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, DialogSize, Entity,
-    Image, ImageFormat, ObjectFit, ScrollableElement as _, StyledImage as _, TestSupportExt as _,
-    InteractiveElement as _, IntoElement, MyButton, MyDialog, MyIconButton, MyInput, MyMenuItem,
-    MyPopover, MyTree, MyTreeNode, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, App, AppContext as _, Context, DialogSize, Editor,
+    EditorState, Entity, Image, ImageFormat, InputEvent, ObjectFit, ScrollableElement as _,
+    StyledImage as _, TestSupportExt as _, InteractiveElement as _, IntoElement, MyButton,
+    MyDialog, MyIconButton, MyInput, MyMenuItem, MyPopover, MyTree, MyTreeNode,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window,
 };
 use omp_core::git_ops::{self, GitStatus};
 
@@ -401,14 +402,7 @@ impl FileTreePanel {
     }
 
     fn open_in_explorer(path: &Path) {
-        #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.to_string_lossy()))
-                .spawn();
-        }
-        #[cfg(not(windows))]
-        let _ = path;
+        let _ = omp_core::external_open::reveal_in_file_manager(path);
     }
 
     fn open_file_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -1289,15 +1283,7 @@ pub fn preview_kind(path: &str, binary: bool) -> PreviewKind {
 
 /// 用系统默认程序打开（html 用浏览器、视频用播放器、图片用看图程序）。
 pub fn open_with_default_app(path: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    let result = std::process::Command::new("explorer").arg(path).spawn();
-    #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(path).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let result = std::process::Command::new("xdg-open").arg(path).spawn();
-    result
-        .map(|_| ())
-        .map_err(|error| format!("用默认程序打开失败：{error}"))
+    omp_core::external_open::open_path(std::path::Path::new(path))
 }
 
 fn image_format(path: &str) -> Option<ImageFormat> {
@@ -1383,11 +1369,91 @@ fn external_file_body(
         .into_any_element()
 }
 
-/// 文件预览：Markdown 渲染 / 图片直显 / HTML 与视频走系统程序 / 文本行号只读。
+/// 预览编辑器高亮语言名（与 kit `Language` 的别名一致）；未知返回 None（纯文本）。
+fn preview_language(path: &str) -> Option<&'static str> {
+    match file_extension(path).as_str() {
+        "rs" => Some("rust"),
+        "ts" | "tsx" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" => Some("python"),
+        "toml" => Some("toml"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "md" | "markdown" => Some("markdown"),
+        "json" | "jsonc" => Some("json"),
+        _ => None,
+    }
+}
+
+/// 去掉检查点 diff 头部的 `(检查点)` / `(当前)` 后缀，使 `DiffFile::parse` 解析出真实路径。
+fn normalize_diff_headers(diff: &str) -> String {
+    let mut out = diff
+        .lines()
+        .map(|line| {
+            line.strip_suffix(" (检查点)")
+                .or_else(|| line.strip_suffix(" (当前)"))
+                .unwrap_or(line)
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if diff.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// 检查点 diff 预览文件（`checkpoints/diffs/turn-<id>.diff`）对应的检查点 id。
+fn checkpoint_diff_id(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let parts: Vec<&str> = normalized.split('/').collect();
+    let file_name = parts.last()?;
+    let id = file_name.strip_prefix("turn-")?.strip_suffix(".diff")?;
+    let parent = parts.get(parts.len().checked_sub(2)?)?;
+    let grand = parts.get(parts.len().checked_sub(3)?)?;
+    if *parent == "diffs" && *grand == "checkpoints" && !id.is_empty() {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// 解析检查点 diff 文本：每个文件的相对路径与 hunk 头（`@@ ... @@`）列表。
+fn parse_diff_hunks(diff: &str) -> Vec<(String, Vec<String>)> {
+    let mut files: Vec<(String, Vec<String>)> = Vec::new();
+    for line in diff.lines() {
+        let line = line
+            .strip_suffix(" (检查点)")
+            .or_else(|| line.strip_suffix(" (当前)"))
+            .unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            files.push((rest.trim().to_string(), Vec::new()));
+        } else if line.starts_with("@@") {
+            if let Some(last) = files.last_mut() {
+                last.1.push(line.to_string());
+            }
+        }
+    }
+    files
+}
+
+/// 文件预览：Markdown 渲染 / 图片直显 / HTML 与视频走系统程序 / 文本用 Editor 高亮，可进入编辑模式。
 pub struct FilePreviewPanel {
     workbench: Entity<Workbench>,
     cached: Option<(String, String, bool, u64)>,
     image: Option<(String, Option<std::sync::Arc<Image>>)>,
+    /// 编辑器状态：按文件路径缓存，切换文件时重建。
+    editor: Option<(String, Entity<EditorState>)>,
+    editor_subscription: Option<my_gpui_kit::Subscription>,
+    edit_mode: bool,
+    dirty: bool,
+    saved_fingerprint: Option<omp_core::file_edit::FileFingerprint>,
+    edit_error: Option<String>,
+    edit_notice: Option<String>,
+    /// `.diff` 文件的组件状态：按路径缓存。
+    diff_state: Option<(String, Entity<my_gpui_kit::diff::DiffState>)>,
+    /// 检查点 diff 的逐 hunk 拒绝集合与待确认操作：(kind, target)。
+    diff_rejected: HashSet<(String, usize)>,
+    diff_pending: Option<(String, String)>,
 }
 
 impl FilePreviewPanel {
@@ -1396,16 +1462,336 @@ impl FilePreviewPanel {
             workbench,
             cached: None,
             image: None,
+            editor: None,
+            editor_subscription: None,
+            edit_mode: false,
+            dirty: false,
+            saved_fingerprint: None,
+            edit_error: None,
+            edit_notice: None,
+            diff_state: None,
+            diff_rejected: HashSet::new(),
+            diff_pending: None,
         }
+    }
+
+    fn ensure_editor(
+        &mut self,
+        path: &str,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
+        let stale = self
+            .editor
+            .as_ref()
+            .map(|(known, _)| known.as_str() != path)
+            .unwrap_or(true);
+        if stale {
+            let initial = omp_core::file_edit::read_editable_text(Path::new(path))
+                .unwrap_or_else(|_| content.to_string());
+            let language = preview_language(path);
+            let state = cx.new(|cx| {
+                let editor = EditorState::new(window, cx).default_value(initial);
+                match language {
+                    Some(language) => editor.language(language),
+                    None => editor,
+                }
+            });
+            let subscription = cx.subscribe(
+                &state,
+                |this: &mut Self, _state, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.dirty = true;
+                        cx.notify();
+                    }
+                },
+            );
+            self.editor = Some((path.to_string(), state.clone()));
+            self.editor_subscription = Some(subscription);
+            self.edit_mode = false;
+            self.dirty = false;
+            self.edit_error = None;
+            self.edit_notice = None;
+            self.saved_fingerprint = omp_core::file_edit::fingerprint(Path::new(path)).ok();
+        }
+        if let Some((_, state)) = self.editor.as_ref() {
+            return state.clone();
+        }
+        let state = cx.new(|cx| EditorState::new(window, cx));
+        self.editor = Some((path.to_string(), state.clone()));
+        state
+    }
+
+    fn toggle_edit(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.edit_mode {
+            self.exit_edit(cx);
+            return;
+        }
+        if omp_core::file_edit::read_editable_text(Path::new(path)).is_err() {
+            self.edit_error = Some("该文件不是 UTF-8 文本，仅支持只读预览".into());
+            self.edit_notice = None;
+            cx.notify();
+            return;
+        }
+        self.edit_mode = true;
+        self.edit_error = None;
+        self.edit_notice = None;
+        cx.notify();
+    }
+
+    fn exit_edit(&mut self, cx: &mut Context<Self>) {
+        self.edit_mode = false;
+        self.edit_error = None;
+        self.edit_notice = None;
+        cx.notify();
+    }
+
+    /// 保存编辑器内容：先拍检查点，再校验指纹（防覆盖外部修改），写回后刷新只读缓存。
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let Some((path, state)) = self.editor.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        let Some(expected) = self.saved_fingerprint.clone() else {
+            self.edit_error = Some("缺少文件指纹，无法校验外部修改".into());
+            self.edit_notice = None;
+            cx.notify();
+            return;
+        };
+        let cwd = self.workbench.read(cx).active_cwd.clone();
+        let dirs = self.workbench.read(cx).dirs.clone();
+        if let Some(cwd) = cwd {
+            let store = omp_core::checkpoint_store::CheckpointStore::new(&dirs);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = store.snapshot(Path::new(&cwd), now);
+        }
+        match omp_core::file_edit::save_text(Path::new(&path), &expected, &text) {
+            Ok(next) => {
+                self.saved_fingerprint = Some(next);
+                self.dirty = false;
+                self.edit_error = None;
+                self.edit_notice = Some("已保存".into());
+                self.cached = None;
+            }
+            Err(error) => {
+                self.edit_error = Some(error);
+                self.edit_notice = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_diff(
+        &mut self,
+        path: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> Entity<my_gpui_kit::diff::DiffState> {
+        let stale = self
+            .diff_state
+            .as_ref()
+            .map(|(known, _)| known.as_str() != path)
+            .unwrap_or(true);
+        if stale {
+            self.diff_rejected.clear();
+            self.diff_pending = None;
+            let normalized = normalize_diff_headers(content);
+            let files = my_gpui_kit::diff::DiffFile::parse(&normalized).unwrap_or_default();
+            let state = cx.new(|cx| {
+                my_gpui_kit::diff::DiffState::new(files, cx)
+                    .with_mode(my_gpui_kit::diff::DiffMode::Unified)
+            });
+            self.diff_state = Some((path.to_string(), state.clone()));
+            return state;
+        }
+        if let Some((_, state)) = self.diff_state.as_ref() {
+            return state.clone();
+        }
+        let files = my_gpui_kit::diff::DiffFile::parse("").unwrap_or_default();
+        let state = cx.new(|cx| {
+            my_gpui_kit::diff::DiffState::new(files, cx).with_mode(my_gpui_kit::diff::DiffMode::Unified)
+        });
+        self.diff_state = Some((path.to_string(), state.clone()));
+        state
+    }
+
+    fn toggle_diff_hunk(&mut self, rel: &str, index: usize, cx: &mut Context<Self>) {
+        let key = (rel.to_string(), index);
+        if !self.diff_rejected.remove(&key) {
+            self.diff_rejected.insert(key);
+        }
+        cx.notify();
+    }
+
+    fn request_diff_action(&mut self, kind: &str, target: &str, cx: &mut Context<Self>) {
+        self.diff_pending = Some((kind.to_string(), target.to_string()));
+        cx.notify();
+    }
+
+    fn cancel_diff_action(&mut self, cx: &mut Context<Self>) {
+        self.diff_pending = None;
+        cx.notify();
+    }
+
+    fn rewrite_checkpoint_diff(
+        &mut self,
+        workspace: &str,
+        checkpoint_id: &str,
+        paths: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, _)) = self.workbench.read(cx).preview_file.clone() else {
+            return;
+        };
+        let dirs = self.workbench.read(cx).dirs.clone();
+        let store = omp_core::checkpoint_store::CheckpointStore::new(&dirs);
+        let diff = store.diff_files(std::path::Path::new(workspace), checkpoint_id, paths, 60_000);
+        let text = if diff.trim().is_empty() {
+            format!("检查点 {checkpoint_id} 与当前工作区没有差异。\n")
+        } else {
+            diff
+        };
+        let _ = std::fs::write(&path, text);
+        self.cached = None;
+        self.diff_state = None;
+        self.diff_rejected.clear();
+        self.diff_pending = None;
+    }
+
+    /// 确认后执行文件级拒绝（恢复单文件到检查点）或应用逐 hunk 拒绝集合（写回工作区）。
+    fn confirm_diff_action(&mut self, cx: &mut Context<Self>) {
+        let Some((kind, target)) = self.diff_pending.take() else {
+            return;
+        };
+        let Some((path, _)) = self.workbench.read(cx).preview_file.clone() else {
+            return;
+        };
+        let Some(checkpoint_id) = checkpoint_diff_id(&path) else {
+            return;
+        };
+        let workspace = self.workbench.read(cx).active_cwd.clone().unwrap_or_default();
+        if workspace.is_empty() {
+            return;
+        }
+        let content = self
+            .cached
+            .as_ref()
+            .map(|(_, content, ..)| content.clone())
+            .unwrap_or_default();
+        let parsed = parse_diff_hunks(&content);
+        let dirs = self.workbench.read(cx).dirs.clone();
+        let store = omp_core::checkpoint_store::CheckpointStore::new(&dirs);
+        match kind.as_str() {
+            "file" => {
+                match store.restore_file(std::path::Path::new(&workspace), &checkpoint_id, &target)
+                {
+                    Ok(()) => {
+                        self.edit_notice = Some(format!("已拒绝 {target}：恢复为检查点内容"));
+                        self.edit_error = None;
+                    }
+                    Err(error) => {
+                        self.edit_error = Some(error);
+                        self.edit_notice = None;
+                    }
+                }
+            }
+            "apply" => {
+                let mut errors = Vec::new();
+                let mut changed = 0usize;
+                for (rel, headers) in &parsed {
+                    let accepted: Vec<usize> = (0..headers.len())
+                        .filter(|index| !self.diff_rejected.contains(&(rel.clone(), *index)))
+                        .collect();
+                    if accepted.len() == headers.len() {
+                        continue;
+                    }
+                    changed += 1;
+                    if let Err(error) = store.apply_hunks_to_file(
+                        std::path::Path::new(&workspace),
+                        &checkpoint_id,
+                        rel,
+                        &accepted,
+                    ) {
+                        errors.push(format!("{rel}: {error}"));
+                    }
+                }
+                if errors.is_empty() {
+                    self.edit_notice = Some(format!("已应用 {changed} 个文件的 hunk 选择"));
+                    self.edit_error = None;
+                } else {
+                    self.edit_error = Some(errors.join("；"));
+                    self.edit_notice = None;
+                }
+            }
+            _ => {}
+        }
+        let paths: Vec<String> = parsed.iter().map(|(rel, _)| rel.clone()).collect();
+        self.rewrite_checkpoint_diff(&workspace, &checkpoint_id, &paths, cx);
+        cx.notify();
+    }
+
+    fn comment_on_diff_range(
+        &mut self,
+        range: &my_gpui_kit::diff::DiffLineRange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = range.path().to_string();
+        let start = range.start();
+        let end = range.end();
+        let prompt = omp_core::diff_comment::build_diff_comment_prompt(
+            &omp_core::diff_comment::DiffCommentInput {
+                path: &path,
+                start_line: start as f64,
+                end_line: end as f64,
+                text: "",
+                comment: "（请填写修改意见）",
+            },
+        );
+        self.workbench.update(cx, |wb, cx| wb.focus_draft(&prompt, window, cx));
+        self.edit_notice = Some(format!("已把 {path} 第 {start}-{end} 行评论模板放入输入框"));
+        cx.notify();
+    }
+
+    /// 选中代码对话：把文件、行范围与选中代码填入会话草稿并聚焦输入框。
+    fn ask_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, state)) = self.editor.clone() else {
+            return;
+        };
+        let selected = state.read(cx).selected_text().to_string();
+        if selected.trim().is_empty() {
+            self.edit_error = Some("请先在编辑器中选中代码".into());
+            self.edit_notice = None;
+            cx.notify();
+            return;
+        }
+        let range = state.read(cx).selected_range();
+        let full = state.read(cx).value().to_string();
+        let bytes = full.as_bytes();
+        let line_at = |end: usize| bytes[..end.min(bytes.len())].iter().filter(|b| **b == b'\n').count() + 1;
+        let prompt = omp_core::file_edit::selection_prompt(
+            &path,
+            line_at(range.start),
+            line_at(range.end),
+            &selected,
+        );
+        self.workbench.update(cx, |wb, cx| wb.focus_draft(&prompt, window, cx));
+        self.edit_error = None;
+        self.edit_notice = Some("已把选中代码放入输入框".into());
+        cx.notify();
     }
 }
 
 impl Render for FilePreviewPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = my_gpui_kit::palette(cx);
         let target = self.workbench.read(cx).preview_file.clone();
         let workbench = self.workbench.clone();
-        let Some((path, line)) = target else {
+        let Some((path, _line)) = target else {
             return div()
                 .id("file-preview")
                 .p_2()
@@ -1542,43 +1928,336 @@ impl Render for FilePreviewPanel {
             PreviewKind::Binary => {
                 external_file_body(&path, p, "二进制文件，暂不支持预览", "用默认程序打开", size)
             }
-            PreviewKind::Text => {
-                let mut body = div()
-                    .id("file-preview-body")
+            PreviewKind::Text if file_extension(&path) == "diff" => {
+                let state = self.ensure_diff(&path, &content, cx);
+                let weak = cx.weak_entity();
+                let checkpoint_id = checkpoint_diff_id(&path);
+                let workspace = self.workbench.read(cx).active_cwd.clone().unwrap_or_default();
+                let mut wrap = div()
+                    .id("file-preview-diff")
+                    .test_support()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .w_full()
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .font_family("Consolas")
-                    .whitespace_normal();
-                for (index, text) in content.lines().enumerate() {
-                    let number = index + 1;
-                    let highlighted = line == Some(number);
-                    body = body.child(
-                        div()
-                            .id(SharedString::from(format!("file-preview-line-{number}")))
-                            .flex()
-                            .flex_shrink_0()
-                            .gap_2()
-                            .when(highlighted, |this| this.bg(p.accent_subtle))
-                            .test_support()
-                            .child(
+                    .w_full();
+                if let Some(checkpoint_id) = checkpoint_id.filter(|_| !workspace.is_empty()) {
+                    let parsed = parse_diff_hunks(&content);
+                    let mut panel = div()
+                        .id("checkpoint-diff-actions")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_tertiary)
+                                .whitespace_normal()
+                                .child(format!(
+                                    "检查点 {checkpoint_id}：逐 hunk 切换接受/拒绝后点「应用选择」，或整文件拒绝（恢复检查点内容）。"
+                                )),
+                        );
+                    for (rel, headers) in &parsed {
+                        let reject_weak = weak.clone();
+                        let reject_target = rel.clone();
+                        panel = panel.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .font_family("Consolas")
+                                        .child(rel.clone()),
+                                )
+                                .child(
+                                    MyButton::new(format!("checkpoint-diff-reject-file-{rel}"))
+                                        .label("拒绝文件")
+                                        .small()
+                                        .on_click(move |_, cx| {
+                                            if let Some(panel) = reject_weak.upgrade() {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.request_diff_action(
+                                                        "file",
+                                                        &reject_target,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                        }),
+                                ),
+                        );
+                        for (index, header) in headers.iter().enumerate() {
+                            let rejected = self.diff_rejected.contains(&(rel.clone(), index));
+                            let hunk_weak = weak.clone();
+                            let hunk_rel = rel.clone();
+                            let key = format!("{rel}#{index}");
+                            panel = panel.child(
                                 div()
-                                    .w(px(40.0))
-                                    .flex_shrink_0()
-                                    .text_color(p.text_tertiary)
-                                    .child(number.to_string()),
-                            )
-                            .child(div().min_w_0().child(text.to_string())),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .pl_2()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .font_family("Consolas")
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("#{index} {header}")),
+                                    )
+                                    .child(
+                                        MyButton::new(format!("checkpoint-diff-hunk-{key}"))
+                                            .label(if rejected { "已拒绝" } else { "接受中" })
+                                            .small()
+                                            .on_click(move |_, cx| {
+                                                if let Some(panel) = hunk_weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.toggle_diff_hunk(
+                                                            &hunk_rel, index, cx,
+                                                        )
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            );
+                        }
+                    }
+                    let apply_weak = weak.clone();
+                    panel = panel.child(
+                        div().flex().items_center().gap_2().child(
+                            MyButton::new("checkpoint-diff-apply")
+                                .label("应用选择")
+                                .small()
+                                .primary()
+                                .on_click(move |_, cx| {
+                                    if let Some(panel) = apply_weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.request_diff_action("apply", "", cx)
+                                        });
+                                    }
+                                }),
+                        ),
                     );
+                    if let Some((kind, target)) = &self.diff_pending {
+                        let text = if kind == "file" {
+                            format!("确认拒绝 {target}：把该文件恢复为检查点内容？")
+                        } else {
+                            "确认应用当前 hunk 选择并写回工作区？".to_string()
+                        };
+                        let ok_weak = weak.clone();
+                        let cancel_weak = weak.clone();
+                        panel = panel.child(
+                            div()
+                                .id("checkpoint-diff-confirm")
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_xs()
+                                        .text_color(p.warning_text)
+                                        .whitespace_normal()
+                                        .child(text),
+                                )
+                                .child(
+                                    MyButton::new("checkpoint-diff-confirm-ok")
+                                        .label("确认")
+                                        .small()
+                                        .primary()
+                                        .on_click(move |_, cx| {
+                                            if let Some(panel) = ok_weak.upgrade() {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.confirm_diff_action(cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    MyButton::new("checkpoint-diff-confirm-cancel")
+                                        .label("取消")
+                                        .small()
+                                        .ghost()
+                                        .on_click(move |_, cx| {
+                                            if let Some(panel) = cancel_weak.upgrade() {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.cancel_diff_action(cx)
+                                                });
+                                            }
+                                        }),
+                                ),
+                        );
+                    }
+                    wrap = wrap.child(panel);
                 }
-                body.into_any_element()
+                wrap = wrap.child(
+                    my_gpui_kit::diff::Diff::new(&state)
+                        .on_add_annotation(move |range, window, cx| {
+                            if let Some(panel) = weak.upgrade() {
+                                panel.update(cx, |panel, cx| {
+                                    panel.comment_on_diff_range(range, window, cx)
+                                });
+                            }
+                        }),
+                );
+                wrap.into_any_element()
+            }
+            PreviewKind::Text => {
+                let editable = omp_core::file_edit::read_editable_text(Path::new(&path)).is_ok();
+                let state = self.ensure_editor(&path, &content, window, cx);
+                if self.edit_mode && editable {
+                    let weak = cx.weak_entity();
+                    let editor_surface = div()
+                        .id("file-preview-edit-surface")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .child(
+                                    MyButton::new("file-preview-save")
+                                        .label("保存")
+                                        .small()
+                                        .primary()
+                                        .on_click({
+                                            let weak = weak.clone();
+                                            move |_, cx| {
+                                                if let Some(panel) = weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.save_editor(cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    MyButton::new("file-preview-ask-selection")
+                                        .label("选中代码对话")
+                                        .small()
+                                        .on_click({
+                                            let weak = weak.clone();
+                                            move |window, cx| {
+                                                if let Some(panel) = weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.ask_selection(window, cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    MyButton::new("file-preview-exit-edit")
+                                        .label("退出编辑")
+                                        .small()
+                                        .ghost()
+                                        .on_click({
+                                            let weak = weak.clone();
+                                            move |_, cx| {
+                                                if let Some(panel) = weak.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.exit_edit(cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                )
+                                .when(self.dirty, |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.warning_text)
+                                            .child("未保存"),
+                                    )
+                                }),
+                        )
+                        .when_some(self.edit_error.clone(), |body, error| {
+                            body.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(p.danger_text)
+                                    .child(error),
+                            )
+                        })
+                        .when_some(self.edit_notice.clone(), |body, notice| {
+                            body.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(p.success_text)
+                                    .child(notice),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(
+                                    Editor::new(&state)
+                                        .readonly(false)
+                                        .bordered(false)
+                                        .h(my_gpui_kit::relative(1.0)),
+                                ),
+                        )
+                        .on_key_down({
+                            let weak = cx.weak_entity();
+                            move |event: &my_gpui_kit::KeyDownEvent, _, cx| {
+                                if event.keystroke.modifiers.control
+                                    && event.keystroke.key.eq_ignore_ascii_case("s")
+                                {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| panel.save_editor(cx));
+                                    }
+                                    cx.stop_propagation();
+                                }
+                            }
+                        });
+                    editor_surface.into_any_element()
+                } else {
+                    div()
+                        .id("file-preview-editor")
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .child(
+                            Editor::new(&state)
+                                .readonly(true)
+                                .bordered(false)
+                                .h(my_gpui_kit::relative(1.0)),
+                        )
+                        .into_any_element()
+                }
             }
         };
         div()
@@ -1607,6 +2286,23 @@ impl Render for FilePreviewPanel {
                             .text_xs()
                             .child(path.clone()),
                     )
+                    .when(kind == PreviewKind::Text, |bar| {
+                        let weak = cx.weak_entity();
+                        let toggle_path = path.clone();
+                        bar.child(
+                            my_gpui_kit::MyButton::new("file-preview-edit-toggle")
+                                .label(if self.edit_mode { "退出编辑" } else { "编辑" })
+                                .ghost()
+                                .small()
+                                .on_click(move |_, cx| {
+                                    if let Some(panel) = weak.upgrade() {
+                                        panel.update(cx, |panel, cx| {
+                                            panel.toggle_edit(&toggle_path, cx)
+                                        });
+                                    }
+                                }),
+                        )
+                    })
                     .child(
                         my_gpui_kit::MyButton::new("file-preview-open-default")
                             .label("用默认程序打开")
@@ -1643,14 +2339,9 @@ impl Render for FilePreviewPanel {
                             .on_click({
                                 let path = path.clone();
                                 move |_, _| {
-                                    #[cfg(windows)]
-                                    {
-                                        let _ = std::process::Command::new("explorer")
-                                            .arg(format!("/select,{path}"))
-                                            .spawn();
-                                    }
-                                    #[cfg(not(windows))]
-                                    let _ = &path;
+                                    let _ = omp_core::external_open::reveal_in_file_manager(
+                                        std::path::Path::new(&path),
+                                    );
                                 }
                             }),
                     )
@@ -1754,6 +2445,50 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_diff_id_and_hunks_parse() {
+        assert_eq!(
+            checkpoint_diff_id("C:/data/checkpoints/diffs/turn-cp-1.diff").as_deref(),
+            Some("cp-1")
+        );
+        assert!(checkpoint_diff_id("C:/data/other/turn-cp-1.diff").is_none());
+        assert!(checkpoint_diff_id("C:/data/checkpoints/diffs/a.diff").is_none());
+        let patch = omp_core::checkpoint_store::unified_diff(
+            "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n",
+            "a\nB\nc\nd\ne\nf\ng\nh\ni\nj\nk\nL\n",
+            "src/a.rs",
+        );
+        let files = parse_diff_hunks(&patch);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "src/a.rs");
+        assert_eq!(files[0].1.len(), 2);
+        assert!(files[0].1[0].starts_with("@@"));
+    }
+
+    #[test]
+    fn preview_language_maps_common_extensions() {
+        assert_eq!(preview_language("src/main.rs"), Some("rust"));
+        assert_eq!(preview_language("app/UI.tsx"), Some("typescript"));
+        assert_eq!(preview_language("a/b.js"), Some("javascript"));
+        assert_eq!(preview_language("x.py"), Some("python"));
+        assert_eq!(preview_language("Cargo.toml"), Some("toml"));
+        assert_eq!(preview_language("run.sh"), Some("bash"));
+        assert_eq!(preview_language("README.md"), Some("markdown"));
+        assert_eq!(preview_language("data.json"), Some("json"));
+        assert_eq!(preview_language("notes.txt"), None);
+    }
+
+    #[test]
+    fn checkpoint_diff_parses_into_diff_component_files() {
+        let patch = omp_core::checkpoint_store::unified_diff("a\nb\nc\n", "a\nB\nc\n", "src/a.rs");
+        let normalized = normalize_diff_headers(&patch);
+        assert!(!normalized.contains("(检查点)"));
+        assert!(!normalized.contains("(当前)"));
+        let files = my_gpui_kit::diff::DiffFile::parse(&normalized).unwrap_or_default();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "src/a.rs");
+    }
+
+    #[test]
     fn preview_kind_dispatches_by_extension() {
         assert_eq!(preview_kind("docs/README.md", false), PreviewKind::Markdown);
         assert_eq!(preview_kind("out/INDEX.HTML", false), PreviewKind::Html);
@@ -1776,7 +2511,7 @@ mod tests {
     ) {
         use base64::Engine as _;
         use my_gpui_kit::test::TestWindowExt as _;
-        use my_gpui_kit::{point, size, AnyWindowHandle, AppContext as _, ScrollDelta};
+        use my_gpui_kit::{size, AnyWindowHandle, AppContext as _};
 
         let temp = tempfile::tempdir().unwrap();
         let dirs = omp_core::host::AppDirs::new(
@@ -1849,37 +2584,20 @@ mod tests {
             assert!(window.try_find("file-preview-open-default").is_some());
             assert!(window.try_find("file-preview-open-code").is_some());
             assert!(window.try_find("file-preview-reveal").is_some());
+            assert!(window.try_find("file-preview-editor").is_some());
+            assert!(window.try_find("file-preview-edit-toggle").is_some());
         })
         .unwrap();
-        let line5_before = cx
-            .update_window(window, |_, window, _| {
-                assert!(window.try_find("file-preview-line-5").is_some());
-                window.find("file-preview-line-5").bounds().origin.y
-            })
-            .unwrap();
         cx.update_window(window, |_, window, cx| {
-            window.scroll(
-                "file-preview-line-5",
-                ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
-                cx,
-            );
+            window.click("file-preview-edit-toggle", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-preview-edit-surface").is_some());
+            assert!(window.try_find("file-preview-save").is_some());
+            window.click("file-preview-exit-edit", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("file-preview-editor").is_some());
         })
         .unwrap();
-        for _ in 0..10 {
-            cx.executor().advance_clock(std::time::Duration::from_millis(16));
-            cx.run_until_parked();
-            cx.update_window(window, |_, window, cx| window.render_frame(cx))
-                .unwrap();
-        }
-        let line5_after = cx
-            .update_window(window, |_, window, _| {
-                window.find("file-preview-line-5").bounds().origin.y
-            })
-            .unwrap();
-        assert!(
-            line5_after < line5_before,
-            "文件预览应可滚动：{line5_before:?} -> {line5_after:?}"
-        );
 
         // Markdown：走 Markdown 渲染容器，不是行号文本。
         let md_file = temp.path().join("note.md");

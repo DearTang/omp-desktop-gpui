@@ -201,13 +201,15 @@ impl GitPanel {
         let branch_filter = window.use_keyed_state("git-panel-branch-filter", cx, |window, cx| InputState::new(window, cx));
         let new_branch_input = window.use_keyed_state("git-panel-new-branch", cx, |window, cx| InputState::new(window, cx));
         let subscriptions = vec![cx.subscribe(&branch_filter, |_, _, _: &InputEvent, cx| cx.notify()), cx.subscribe(&new_branch_input, |_, _, _: &InputEvent, cx| cx.notify())];
+        let (loaded_dirs, loaded_session) = { let wb = workbench.read(cx); (wb.dirs.clone(), wb.active_id.clone().unwrap_or_default()) };
+        let comments: Vec<DiffComment> = omp_core::diff_comment::load_comments(&loaded_dirs, &loaded_session).into_iter().map(|item| DiffComment { path: item.path, start_line: item.start_line, end_line: item.end_line, body: item.comment }).collect();
         Self { workbench, status: GitStatus::default(), remote: None, tab: GitTab::Changes,
             message: window.use_keyed_state("git-panel-message", cx, |window, cx| TextareaState::new(window, cx)), branch_filter, new_branch_input,
             comment_input: window.use_keyed_state("git-panel-comment", cx, |window, cx| TextareaState::new(window, cx)),
             branches: vec![], commits: vec![], history_has_more: false, history_loading: false, branch_changes: vec![], branch_changes_loaded: false, branch_changes_error: String::new(),
             expanded: HashSet::new(), diffs: HashMap::new(), diff_errors: HashMap::new(), diff_loading: None, commit_files: HashMap::new(), commit_file_errors: HashMap::new(), commit_files_loading: None,
             include_unstaged: false, push_after_commit: false, busy: false, loading: false, ai_loading: false, error: None, new_branch_open: false, new_branch_error: None, pending_force_delete: None,
-            confirmation: None, operation_loading: false, comment_open: false, comment_line: None, comment_key: None, comments: vec![], focus: cx.focus_handle(), selected_range: None, selected_anchor: None,
+            confirmation: None, operation_loading: false, comment_open: false, comment_line: None, comment_key: None, comments, focus: cx.focus_handle(), selected_range: None, selected_anchor: None,
             pending_ai_message: None, pending_ai_confirm: None, loaded_cwd: None, loaded_remote: false, generation: 0, pending_clear_message: false, _subscriptions: subscriptions }
     }
     fn cwd(&self, cx: &App) -> String { self.workbench.read(cx).active_cwd.clone().unwrap_or_default() }
@@ -640,6 +642,11 @@ impl Render for GitPanel {
                                                     path: &comment.path, start_line: start as f64, end_line: end as f64, text: &excerpt, comment: &comment.body,
                                                 });
                                                 this.comments.push(comment); this.comment_open = false;
+                                                let dirs = this.workbench.read(cx).dirs.clone();
+                                                let session = this.workbench.read(cx).active_id.clone().unwrap_or_default();
+                                                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                                                let stored: Vec<omp_core::diff_comment::StoredDiffComment> = this.comments.iter().map(|item| omp_core::diff_comment::StoredDiffComment { path: item.path.clone(), start_line: item.start_line, end_line: item.end_line, text: String::new(), comment: item.body.clone(), created_at: now }).collect();
+                                                if let Err(error) = omp_core::diff_comment::save_comments(&dirs, &session, &stored) { this.fail(error, cx); }
                                                 this.workbench.update(cx, |wb, cx| wb.focus_draft(&prompt, window, cx));
                                                 cx.notify();
                                             }

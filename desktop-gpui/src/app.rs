@@ -15,19 +15,7 @@ struct SidebarResize;
 struct SidebarResizeGhost;
 
 pub(crate) fn open_path(path: &std::path::Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("explorer")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("打开目录失败：{error}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-        Ok(())
-    }
+    omp_core::external_open::open_path(path)
 }
 
 #[cfg(windows)]
@@ -57,7 +45,7 @@ fn open_in_vs_code(cwd: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = cwd;
-        Ok(())
+        Err("当前平台不支持：用 VS Code 打开（仅支持 Windows）".into())
     }
 }
 
@@ -70,7 +58,7 @@ pub(crate) fn open_in_vs_code_path(path: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = path;
-        Ok(())
+        Err("当前平台不支持：用 VS Code 打开（仅支持 Windows）".into())
     }
 }
 
@@ -86,7 +74,7 @@ fn open_terminal(cwd: &str) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = cwd;
-        Ok(())
+        Err("当前平台不支持：打开终端（仅支持 Windows）".into())
     }
 }
 
@@ -551,7 +539,7 @@ impl OmpDesktopApp {
             cx,
             TrayOptions {
                 tooltip: format!("{} {}", crate::APP_TITLE, APP_VERSION),
-                icon: Some(tray_icon()),
+                icon: tray_icon(),
                 menu: Vec::new(),
             },
             move |event, cx| match event {
@@ -578,12 +566,14 @@ impl OmpDesktopApp {
     }
 }
 
-fn tray_icon() -> TrayIcon {
+fn tray_icon() -> Option<TrayIcon> {
     // 托盘图标复用打包进二进制的 32x32 应用图标（与 exe 图标同源）。
     // shortcut: my-gpui-shell v0.12.0 的 create_icon 会翻转行序，这里先翻转抵消，升级修复后删除。
-    let decoded = image::load_from_memory(include_bytes!("../icons/32x32.png"))
-        .expect("托盘图标解码失败")
-        .to_rgba8();
+    let Ok(decoded) = image::load_from_memory(include_bytes!("../icons/32x32.png")) else {
+        log::error!("托盘图标解码失败：内置 32x32 图标无效");
+        return None;
+    };
+    let decoded = decoded.to_rgba8();
     let (width, height) = decoded.dimensions();
     let mut rgba = decoded.into_raw();
     let stride = width as usize * 4;
@@ -593,7 +583,7 @@ fn tray_icon() -> TrayIcon {
             rgba.swap(top + i, bottom + i);
         }
     }
-    TrayIcon::from_rgba(width, height, rgba)
+    Some(TrayIcon::from_rgba(width, height, rgba))
 }
 
 fn open_tray_menu(
@@ -660,7 +650,10 @@ impl Render for TrayMenuView {
 }
 
 impl Render for OmpDesktopApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> my_gpui_kit::AnyElement {
+        let Some(settings_entity) = self.settings.clone() else {
+            return div().size_full().into_any_element();
+        };
         if self.workbench.is_none() {
             let status = self.status.clone();
             let settings_for_workbench = self.settings.clone();
@@ -676,10 +669,7 @@ impl Render for OmpDesktopApp {
                 window.use_keyed_state("omp-sidebar", cx, |_, cx| {
                     crate::sidebar_view::SidebarView::new(
                         workbench.clone(),
-                        self.settings
-                            .as_ref()
-                            .expect("settings initialized")
-                            .clone(),
+                        settings_entity.clone(),
                         cx,
                     )
                 });
@@ -715,10 +705,7 @@ impl Render for OmpDesktopApp {
             let app_control_dialog = cx.new(|cx| {
                 crate::app_control_dialog::AppControlDialog::new(
                     workbench.clone(),
-                    self.settings
-                        .as_ref()
-                        .expect("settings initialized")
-                        .clone(),
+                    settings_entity.clone(),
                     window,
                     cx,
                 )
@@ -740,11 +727,7 @@ impl Render for OmpDesktopApp {
                 },
             ));
             self.git_dialog = Some(git_dialog);
-            let settings = self
-                .settings
-                .as_ref()
-                .expect("settings initialized")
-                .clone();
+            let settings = settings_entity.clone();
             self._settings_subscription = Some(cx.observe(
                 &settings,
                 |app: &mut Self,
@@ -820,6 +803,11 @@ impl Render for OmpDesktopApp {
                 },
             ));
         }
+        let (Some(workbench), Some(sidebar)) = (self.workbench.clone(), self.sidebar.clone())
+        else {
+            return div().size_full().into_any_element();
+        };
+        let settings = settings_entity;
         // 设置里开着「显示悬浮球」时，首次渲染后补开悬浮球窗口（幂等）。
         self.sync_float_ball(cx);
         if self._keystroke_subscription.is_none() {
@@ -850,11 +838,7 @@ impl Render for OmpDesktopApp {
             }
         }
         if let Some(branch) = self.pending_ai_branch.take() {
-            let weak = self
-                .workbench
-                .as_ref()
-                .expect("workbench initialized")
-                .downgrade();
+            let weak = workbench.downgrade();
             my_gpui_kit::prompt_dialog(
                 window,
                 cx,
@@ -884,17 +868,6 @@ impl Render for OmpDesktopApp {
             );
         }
         self.sidebar_drawer = window.viewport_size().width.as_f32() < 820.0;
-        let workbench = self
-            .workbench
-            .as_ref()
-            .expect("workbench initialized")
-            .clone();
-        let sidebar = self.sidebar.as_ref().expect("sidebar initialized").clone();
-        let settings = self
-            .settings
-            .as_ref()
-            .expect("settings initialized")
-            .clone();
         let sidebar_width = settings.read(cx).values.sidebar_width.clamp(220.0, 420.0);
         // 桌面宽度下收起侧栏 = 真的折叠（宽度归零），窄窗仍走抽屉。
         let sidebar_collapsed = !self.sidebar_drawer && settings.read(cx).values.sidebar_collapsed;
@@ -947,24 +920,17 @@ impl Render for OmpDesktopApp {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |app, cx| {
                             if app.sidebar_resize.take().is_some() {
-                                let width = app
-                                    .settings
-                                    .as_ref()
-                                    .expect("settings initialized")
-                                    .read(cx)
-                                    .values
-                                    .sidebar_width;
-                                app.settings.as_ref().expect("settings initialized").update(
-                                    cx,
-                                    |settings, cx| {
+                                if let Some(settings) = app.settings.as_ref() {
+                                    let width = settings.read(cx).values.sidebar_width;
+                                    settings.update(cx, |settings, cx| {
                                         settings.on_event(
                                             crate::settings::state::SettingsEvent::SidebarWidth(
                                                 width,
                                             ),
                                             cx,
                                         );
-                                    },
-                                );
+                                    });
+                                }
                                 cx.notify();
                             }
                         });
@@ -1032,11 +998,9 @@ impl Render for OmpDesktopApp {
                                 move |event: &my_gpui_kit::MouseDownEvent, _, cx| {
                                     if let Some(entity) = resize_weak.upgrade() {
                                         let width = entity.update(cx, |app, cx| {
-                                            let settings = app
-                                                .settings
-                                                .as_ref()
-                                                .expect("settings initialized")
-                                                .clone();
+                                            let Some(settings) = app.settings.clone() else {
+                                                return 0.0;
+                                            };
                                             let width = settings.read(cx).values.sidebar_width;
                                             app.sidebar_resize =
                                                 Some((event.position.x.as_f32(), width));
@@ -1060,11 +1024,9 @@ impl Render for OmpDesktopApp {
                                                 + event.event.position.x.as_f32()
                                                 - start_x)
                                                 .clamp(220.0, 420.0);
-                                            let settings = app
-                                                .settings
-                                                .as_ref()
-                                                .expect("settings initialized")
-                                                .clone();
+                                            let Some(settings) = app.settings.clone() else {
+                                                return;
+                                            };
                                             settings.update(cx, |settings, cx| {
                                                 settings.values.sidebar_width = width;
                                                 cx.notify();
@@ -1082,6 +1044,7 @@ impl Render for OmpDesktopApp {
                 this.child(crate::capslock_banner::render_banner(cx, kind))
             })
             .children(settings_page)
+            .into_any_element()
     }
 }
 
@@ -1305,13 +1268,10 @@ impl OmpDesktopApp {
     ) {
         use crate::workbench::UiEvent as E;
         if let E::TurnFinished(task_id) = &event {
-            let enabled = self
-                .settings
-                .as_ref()
-                .expect("settings initialized")
-                .read(cx)
-                .values
-                .done_notice_enabled;
+            let Some(settings) = self.settings.as_ref() else {
+                return;
+            };
+            let enabled = settings.read(cx).values.done_notice_enabled;
             let (failed, context) = self
                 .workbench
                 .as_ref()
@@ -2375,7 +2335,7 @@ mod tests {
 
     #[test]
     fn tray_icon_has_the_required_rgba_shape() {
-        let icon = tray_icon();
+        let icon = tray_icon().expect("托盘图标解码");
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
         assert_eq!(icon.width, 32);
         assert_eq!(icon.height, 32);

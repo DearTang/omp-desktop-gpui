@@ -59,7 +59,7 @@ impl SessionStats {
                 crate::workbench::blocking_task(cx, move || project_summary(&dirs, &project)).await;
             if let Some(entity) = weak.upgrade() {
                 let _ = entity.update(cx, |this, cx| {
-                    this.summary = Some(result);
+                    this.summary = result;
                     this.loading = false;
                     cx.notify();
                 });

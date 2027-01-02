@@ -33,10 +33,14 @@ impl WelcomeDrafts {
         if !value.is_object() {
             *value = serde_json::json!({});
         }
-        value.as_object_mut().unwrap().insert(
-            "gpuiWelcomeDrafts".into(),
-            serde_json::to_value(self).expect("欢迎草稿必须可序列化"),
-        );
+        let Some(object) = value.as_object_mut() else {
+            return;
+        };
+        let drafts = serde_json::to_value(self).unwrap_or_else(|error| {
+            log::error!("序列化欢迎草稿失败：{error}");
+            serde_json::Value::Null
+        });
+        object.insert("gpuiWelcomeDrafts".into(), drafts);
     }
 
     pub fn project(&self, cwd: &str) -> WelcomeDraft {

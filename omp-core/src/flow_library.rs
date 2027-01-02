@@ -255,7 +255,9 @@ pub fn topological_order(steps: &[WorkflowStep]) -> Result<Vec<String>, String> 
                 return Err(format!("步骤 {} 依赖了不存在的步骤：{dep}", step.id));
             }
             edges.entry(dep.as_str()).or_default().push(step.id.as_str());
-            *indegree.get_mut(step.id.as_str()).unwrap() += 1;
+            if let Some(entry) = indegree.get_mut(step.id.as_str()) {
+                *entry += 1;
+            }
         }
     }
     let mut queue: VecDeque<&str> = ids
@@ -268,10 +270,11 @@ pub fn topological_order(steps: &[WorkflowStep]) -> Result<Vec<String>, String> 
         order.push(id.to_string());
         if let Some(nexts) = edges.get(id) {
             for next in nexts {
-                let entry = indegree.get_mut(next).unwrap();
-                *entry -= 1;
-                if *entry == 0 {
-                    queue.push_back(next);
+                if let Some(entry) = indegree.get_mut(next) {
+                    *entry -= 1;
+                    if *entry == 0 {
+                        queue.push_back(next);
+                    }
                 }
             }
         }
@@ -544,6 +547,146 @@ pub fn list_workflows(dirs: &AppDirs, cwd: &str) -> Result<Vec<WorkflowFile>, St
     Ok(files)
 }
 
+/// 内置工作流模板（不落盘；用户/项目 `workflows/templates/*.json` 可覆盖同名模板）。
+pub fn builtin_workflow_templates() -> Vec<(String, Value)> {
+    vec![
+        (
+            "research".to_string(),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "name": "research",
+                "title": "研究汇总",
+                "description": "单步研究并输出结构化摘要。",
+                "steps": [{
+                    "id": "research",
+                    "name": "Research",
+                    "kind": "agent",
+                    "prompt": "Research the requested topic and return a concise evidence-backed result.",
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {"summary": {"type": "string"}},
+                        "required": ["summary"],
+                        "additionalProperties": false
+                    }
+                }]
+            }),
+        ),
+        (
+            "research-summary".to_string(),
+            serde_json::json!({
+                "schemaVersion": 1,
+                "name": "research-summary",
+                "title": "并行研究 → 汇总",
+                "description": "两个并行研究步骤汇总为报告（带 topic 参数）。",
+                "parameters": {
+                    "topic": {"type": "string", "description": "研究主题", "default": ""}
+                },
+                "steps": [
+                    {
+                        "id": "angle-a",
+                        "name": "角度 A",
+                        "kind": "agent",
+                        "prompt": "从正反两面调研 {{topic}}，给出证据与要点。",
+                        "outputSchema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+                    },
+                    {
+                        "id": "angle-b",
+                        "name": "角度 B",
+                        "kind": "agent",
+                        "prompt": "调研 {{topic}} 的替代方案与风险。",
+                        "outputSchema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+                    },
+                    {
+                        "id": "merge",
+                        "name": "汇总",
+                        "kind": "report",
+                        "dependsOn": ["angle-a", "angle-b"],
+                        "prompt": "汇总两个研究步骤的结果。"
+                    }
+                ]
+            }),
+        ),
+    ]
+}
+
+fn list_template_files(dir: &Path) -> Result<Vec<(String, String, Value)>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("读取模板目录失败：{error}")),
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if validate_workflow_definition(&value).is_err() {
+            continue;
+        }
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push((name, title, value));
+    }
+    Ok(out)
+}
+
+/// 列出模板：内置模板 + 用户/项目 `workflows/templates/*.json`；目录模板同名时覆盖内置。
+/// 返回 `(名称, 标题, 定义)`，按名称排序。
+pub fn list_workflow_templates(
+    dirs: &AppDirs,
+    cwd: &str,
+) -> Result<Vec<(String, String, Value)>, String> {
+    let mut map: BTreeMap<String, (String, String, Value)> = BTreeMap::new();
+    for (name, value) in builtin_workflow_templates() {
+        let title = value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        map.insert(name.clone(), (name, title, value));
+    }
+    let mut dirs_to_scan = Vec::new();
+    if let Ok(dir) = user_workflow_dir(dirs) {
+        dirs_to_scan.push(dir.join("templates"));
+    }
+    if !cwd.trim().is_empty() {
+        if let Ok(dir) = project_workflow_dir(cwd) {
+            dirs_to_scan.push(dir.join("templates"));
+        }
+    }
+    for dir in dirs_to_scan {
+        for (name, title, value) in list_template_files(&dir)? {
+            map.insert(name.clone(), (name, title, value));
+        }
+    }
+    Ok(map.into_values().collect())
+}
+
 pub fn save_workflow(
     dirs: &AppDirs,
     scope: FlowScope,
@@ -631,6 +774,29 @@ mod tests {
             Some(home),
         );
         (temp, dirs)
+    }
+
+    #[test]
+    fn templates_include_builtin_and_override_from_dirs() {
+        let (_temp, dirs) = temp_dirs();
+        let templates = list_workflow_templates(&dirs, "").unwrap();
+        assert!(templates.iter().any(|(name, _, _)| name == "research"));
+        assert!(templates.iter().any(|(name, _, _)| name == "research-summary"));
+
+        let template_dir = dirs.omp_dir().unwrap().join("workflows").join("templates");
+        std::fs::create_dir_all(&template_dir).unwrap();
+        std::fs::write(
+            template_dir.join("custom.json"),
+            r#"{"name":"custom","title":"自定义模板","steps":[{"id":"s1","kind":"agent","prompt":"do it"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(template_dir.join("broken.json"), "not json").unwrap();
+        let templates = list_workflow_templates(&dirs, "").unwrap();
+        let custom = templates.iter().find(|(name, _, _)| name == "custom").unwrap();
+        assert_eq!(custom.1, "自定义模板");
+        // 模板目录不是流程文件：list_workflows 不会把模板当流程列出。
+        let workflows = list_workflows(&dirs, "").unwrap();
+        assert!(workflows.iter().all(|file| file.name != "custom"));
     }
 
     fn definition() -> Value {

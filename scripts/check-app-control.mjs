@@ -44,6 +44,7 @@ const EXPECTED_NEW = [
   'flows.list',
   'flows.save',
   'flows.delete',
+  'apps.open_url',
 ]
 const UI_FILES_EXEMPT = new Set(['control.rs', 'management.rs', 'app_ui_actions.rs'])
 const BANNED_UI_WRITES = [
@@ -178,6 +179,8 @@ export function scanUiDirectWrites(root) {
         continue
       }
       if (!entry.name.endsWith('.rs') || UI_FILES_EXEMPT.has(entry.name)) continue
+      // 独立测试文件（#[cfg(test)] #[path] mod tests*;）不是生产 UI 代码。
+      if (/_tests(_[a-z]+)?\.rs$/.test(entry.name)) continue
       const source = stripTests(readFileSync(path, 'utf8'))
       for (const pattern of BANNED_UI_WRITES) {
         pattern.lastIndex = 0

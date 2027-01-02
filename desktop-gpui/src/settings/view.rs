@@ -1553,22 +1553,25 @@ pub(super) fn unavailable(id: &str) -> impl IntoElement {
 }
 
 pub(super) fn field_label(state: &SettingsState, id: &str) -> String {
-    state.language.text(&field(state, id).label).to_string()
+    field(state, id)
+        .map(|field| state.language.text(&field.label).to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 pub(super) fn field_description(state: &SettingsState, id: &str) -> Option<String> {
-    field(state, id)
-        .desc
-        .as_ref()
-        .map(|label| state.language.text(label).to_string())
+    field(state, id).and_then(|field| {
+        field
+            .desc
+            .as_ref()
+            .map(|label| state.language.text(label).to_string())
+    })
 }
 
-pub(super) fn field<'a>(_state: &'a SettingsState, id: &'a str) -> &'a super::model::Field {
-    Catalog::get()
-        .fields
-        .iter()
-        .find(|field| field.id == id)
-        .expect("字段必须存在于元数据表")
+pub(super) fn field<'a>(
+    _state: &'a SettingsState,
+    id: &'a str,
+) -> Option<&'a super::model::Field> {
+    Catalog::get().fields.iter().find(|field| field.id == id)
 }
 
 #[cfg(test)]

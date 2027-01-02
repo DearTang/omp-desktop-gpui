@@ -443,6 +443,21 @@ pub struct FlowPanel {
     pending_editor: Option<Option<WorkflowFile>>,
     pending_delete: Option<WorkflowFile>,
     pending_close_after_delete: bool,
+    /// 模板列表：(名称, 标题, 定义)；新建时选中的模板定义。
+    templates: Vec<(String, String, Value)>,
+    pending_template: Option<Value>,
+    /// 运行参数弹窗：待运行的流程索引。
+    pending_run: Option<usize>,
+    /// 生成草稿：说明输入、等待记录与错误。
+    compose_input: Entity<InputState>,
+    compose_instruction: String,
+    _compose_subscription: Option<my_gpui_kit::Subscription>,
+    compose_busy: bool,
+    compose_known_ids: Vec<String>,
+    compose_error: Option<String>,
+    /// 侧问记录（订阅工作台 Frame 维护，用于生成草稿）。
+    compose_records: Vec<crate::btw_dialog::BtwRecord>,
+    _compose_events: Option<my_gpui_kit::Subscription>,
 }
 
 impl FlowPanel {
@@ -450,6 +465,34 @@ impl FlowPanel {
         let query_input = window.use_keyed_state("flow-query-input", cx, |window, cx| {
             InputState::new(window, cx)
         });
+        let compose_input = window.use_keyed_state("flow-compose-input", cx, |window, cx| {
+            InputState::new(window, cx)
+        });
+        let compose_subscription = cx.subscribe(
+            &compose_input,
+            |this: &mut FlowPanel,
+             input: Entity<InputState>,
+             event: &InputEvent,
+             cx: &mut Context<FlowPanel>| {
+                if matches!(event, InputEvent::Change) {
+                    this.compose_instruction = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
+        let compose_events = cx.subscribe(
+            &workbench,
+            |this: &mut FlowPanel,
+             _: Entity<Workbench>,
+             event: &crate::workbench::UiEvent,
+             cx: &mut Context<FlowPanel>| {
+                if let crate::workbench::UiEvent::Frame { frame, .. } = event {
+                    if crate::btw_dialog::merge_frame(&mut this.compose_records, frame) {
+                        cx.notify();
+                    }
+                }
+            },
+        );
         let subscription = cx.subscribe(
             &query_input,
             |_: &mut FlowPanel,
@@ -692,6 +735,17 @@ impl FlowPanel {
             pending_editor: None,
             pending_delete: None,
             pending_close_after_delete: false,
+            templates: Vec::new(),
+            pending_template: None,
+            pending_run: None,
+            compose_input,
+            compose_instruction: String::new(),
+            _compose_subscription: Some(compose_subscription),
+            compose_busy: false,
+            compose_known_ids: Vec::new(),
+            compose_error: None,
+            compose_records: Vec::new(),
+            _compose_events: Some(compose_events),
         }
     }
 
@@ -730,6 +784,7 @@ impl FlowPanel {
             }
             Err(error) => self.show_error(error, cx),
         }
+        self.templates = flow_library::list_workflow_templates(&dirs, &cwd).unwrap_or_default();
         cx.notify();
     }
 
@@ -980,7 +1035,11 @@ impl FlowPanel {
                     FlowScope::User
                 },
             ),
-            None => (String::new(), default_definition(), FlowScope::User),
+            None => (
+                String::new(),
+                self.pending_template.take().unwrap_or_else(default_definition),
+                FlowScope::User,
+            ),
         };
         self.editing_scope = scope;
         self.editing_original = choice
@@ -1282,6 +1341,34 @@ impl FlowPanel {
                 .join("；");
             return self.show_error(format!("工作流定义不合法：{detail}"), cx);
         }
+        let has_params = definition
+            .get("parameters")
+            .and_then(Value::as_object)
+            .is_some_and(|map| !map.is_empty());
+        if has_params {
+            self.pending_run = Some(index);
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        self.start_run_with_inputs(index, None, cx);
+    }
+
+    fn start_run_with_inputs(
+        &mut self,
+        index: usize,
+        inputs: Option<&std::collections::BTreeMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file) = self.files.get(index).cloned() else {
+            return;
+        };
+        if let Some(error) = file.error.clone() {
+            return self.show_error(error, cx);
+        }
+        let Some(definition) = file.definition.clone() else {
+            return self.show_error("工作流定义缺失".into(), cx);
+        };
         let (has_session, cwd) = {
             let workbench = self.workbench.read(cx);
             (
@@ -1295,12 +1382,17 @@ impl FlowPanel {
         if cwd.trim().is_empty() {
             return self.show_error("当前没有可用项目目录".into(), cx);
         }
-        let plan = match workflow_dag::plan_workflow_run(
-            &definition,
-            &file.name,
-            &cwd,
-            now_millis(),
-        ) {
+        let plan = match inputs {
+            Some(inputs) => workflow_dag::plan_workflow_run_with_inputs(
+                &definition,
+                &file.name,
+                &cwd,
+                now_millis(),
+                inputs,
+            ),
+            None => workflow_dag::plan_workflow_run(&definition, &file.name, &cwd, now_millis()),
+        };
+        let plan = match plan {
             Ok(plan) => plan,
             Err(error) => return self.show_error(error, cx),
         };
@@ -1314,6 +1406,194 @@ impl FlowPanel {
         });
         self.error = None;
         my_gpui_kit::services::toast_success(cx, "工作流已启动");
+    }
+
+    fn confirm_run_params(
+        &mut self,
+        inputs: std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.pending_run.take() else {
+            return;
+        };
+        self.start_run_with_inputs(index, Some(&inputs), cx);
+        cx.notify();
+    }
+
+    fn params_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<my_gpui_kit::AnyElement> {
+        let index = self.pending_run?;
+        let file = self.files.get(index)?.clone();
+        let definition = file.definition.clone()?;
+        let defaults = workflow_dag::default_parameter_inputs(&definition);
+        let parameters = definition
+            .get("parameters")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let names: Vec<String> = defaults.keys().cloned().collect();
+        let mut rows: Vec<Entity<InputState>> = Vec::new();
+        let mut body = div().flex().flex_col().gap_2().p_2();
+        for name in &names {
+            let default = defaults.get(name).cloned().unwrap_or_default();
+            let description = parameters
+                .get(name)
+                .and_then(|parameter| parameter.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let input = window.use_keyed_state(
+                format!("flow-param-{}-{name}", file.name),
+                cx,
+                |window, cx| InputState::new(window, cx).default_value(default),
+            );
+            rows.push(input.clone());
+            body = body.child(MyInput::new(&input).label(if description.is_empty() {
+                name.clone()
+            } else {
+                format!("{name}（{description}）")
+            }));
+        }
+        let weak = cx.weak_entity();
+        let cancel_weak = cx.weak_entity();
+        let names_for_ok = names.clone();
+        Some(
+            MyDialog::new("flow-params-dialog", format!("运行参数 · {}", file.name))
+                .open(true)
+                .confirm_text("运行")
+                .cancel_text("取消")
+                .on_confirm(move |_, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        let values: Vec<String> = rows
+                            .iter()
+                            .map(|input| input.read(cx).value().to_string())
+                            .collect();
+                        let inputs: std::collections::BTreeMap<String, String> =
+                            names_for_ok.iter().cloned().zip(values).collect();
+                        entity.update(cx, |this, cx| this.confirm_run_params(inputs, cx));
+                    }
+                })
+                .on_cancel(move |_, cx| {
+                    if let Some(entity) = cancel_weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.pending_run = None;
+                            cx.notify();
+                        });
+                    }
+                })
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    /// 发起流程草稿生成：把会话摘要 + 用途说明作为侧问发给当前会话。
+    fn start_compose(&mut self, cx: &mut Context<Self>) {
+        if self.compose_busy {
+            return;
+        }
+        let instruction = self.compose_instruction.trim().to_string();
+        if instruction.is_empty() {
+            return self.show_error("请填写流程用途说明".into(), cx);
+        }
+        let (task_id, digest, known_ids) = {
+            let wb = self.workbench.read(cx);
+            let Some(task_id) = wb.active_id.clone() else {
+                return self.show_error("请先打开一个会话".into(), cx);
+            };
+            if wb.is_remote_active() {
+                return self.show_error("远程会话不支持侧问生成草稿".into(), cx);
+            }
+            let messages: Vec<omp_core::flow_compose::ComposeMessage> = wb
+                .transcripts
+                .get(&task_id)
+                .map(|transcript| {
+                    transcript
+                        .messages
+                        .iter()
+                        .map(|message| omp_core::flow_compose::ComposeMessage {
+                            role: message.role.clone(),
+                            text: message.text.clone(),
+                            tools: Vec::new(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let digest = omp_core::flow_compose::build_session_digest(
+                &messages,
+                omp_core::flow_compose::DIGEST_LIMIT,
+            );
+            let known_ids: Vec<String> = self
+                .compose_records
+                .iter()
+                .map(|record| record.id.clone())
+                .collect();
+            (task_id, digest, known_ids)
+        };
+        let prompt = omp_core::flow_compose::build_flow_compose_prompt(&digest, &instruction);
+        self.compose_busy = true;
+        self.compose_error = None;
+        self.compose_known_ids = known_ids;
+        self.workbench
+            .read(cx)
+            .actor
+            .send(crate::session_actor::Command::Rpc {
+                task_id,
+                command: "btw".into(),
+                params: serde_json::json!({ "question": prompt }),
+                tag: "flow-compose".into(),
+            });
+        cx.notify();
+    }
+
+    /// 轮询侧问记录：完成时解析草稿（workflow 预填编辑器，skill 提示去技能页）。
+    fn poll_compose(&mut self, cx: &mut Context<Self>) {
+        if !self.compose_busy {
+            return;
+        }
+        let record = self
+            .compose_records
+            .iter()
+            .rev()
+            .find(|record| !self.compose_known_ids.contains(&record.id))
+            .cloned();
+        let Some(record) = record else {
+            return;
+        };
+        let status = record.latest_status().to_string();
+        match status.as_str() {
+            "complete" => {
+                let answer = record.latest_answer().to_string();
+                self.compose_busy = false;
+                match omp_core::flow_compose::parse_flow_compose_answer(&answer) {
+                    Ok(draft) => {
+                        if draft.kind == "workflow" {
+                            if let Some(definition) = draft.definition.clone() {
+                                self.pending_template = Some(definition);
+                                self.pending_editor = Some(None);
+                                self.compose_error = None;
+                            }
+                        } else {
+                            self.compose_error = Some(format!(
+                                "模型建议做成技能「{}」：请到扩展-技能页新建（正文：{}）",
+                                draft.title,
+                                draft.content.clone().unwrap_or_default()
+                            ));
+                        }
+                    }
+                    Err(error) => self.compose_error = Some(error.message),
+                }
+                cx.notify();
+            }
+            "error" | "interrupted" | "cancelled" => {
+                self.compose_busy = false;
+                self.compose_error = Some(format!("生成失败：{status}"));
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     fn open_schedules(&mut self, cx: &mut Context<Self>) {
@@ -1766,6 +2046,64 @@ impl FlowPanel {
             );
         }
         list = list.children(card_rows);
+        let mut template_row = div().flex().flex_wrap().gap_1().items_center();
+        if !self.templates.is_empty() {
+            template_row = template_row.child(
+                div().text_xs().text_color(p.text_tertiary).child("从模板新建："),
+            );
+        }
+        for (name, title, definition) in self.templates.clone() {
+            let weak_template = weak.clone();
+            template_row = template_row.child(
+                MyButton::new(format!("flow-template-{name}"))
+                    .label(if title.is_empty() { name.clone() } else { title.clone() })
+                    .small()
+                    .on_click(move |_, cx| {
+                        if let Some(entity) = weak_template.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.pending_template = Some(definition.clone());
+                                this.pending_editor = Some(None);
+                                cx.notify();
+                            });
+                        }
+                    }),
+            );
+        }
+        let compose_input = self.compose_input.clone();
+        let weak_compose = weak.clone();
+        let compose_row = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child("从当前会话生成流程草稿（侧问，不进入主转录）"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(MyInput::new(&compose_input).placeholder("这个流程的用途说明…")),
+                    )
+                    .child(
+                        MyButton::new("flow-compose-run")
+                            .label(if self.compose_busy { "生成中…" } else { "生成草稿" })
+                            .on_click(move |_, cx| {
+                                if let Some(entity) = weak_compose.upgrade() {
+                                    entity.update(cx, |this, cx| this.start_compose(cx));
+                                }
+                            }),
+                    ),
+            )
+            .when_some(self.compose_error.clone(), |row, error| {
+                row.child(div().text_xs().text_color(p.danger_text).child(error))
+            });
         let error = self.error.clone();
         MyDialog::new("workflow-panel-dialog", "流程库")
             .open(true)
@@ -1819,6 +2157,8 @@ impl FlowPanel {
                                     }),
                             ),
                     )
+                    .child(template_row)
+                    .child(compose_row)
                     .child(list),
             )
     }
@@ -2719,8 +3059,14 @@ impl Render for FlowPanel {
         crate::control::set_editor_busy("flow", self.editor_open || self.pending_delete.is_some());
         self.ensure_loaded(cx);
         self.apply_pending(window, cx);
+        self.poll_compose(cx);
         let open = self.workbench.read(cx).flow_open;
-        if !open && !self.editor_open && self.pending_delete.is_none() && self.compile_preview.is_none() {
+        if !open
+            && !self.editor_open
+            && self.pending_delete.is_none()
+            && self.compile_preview.is_none()
+            && self.pending_run.is_none()
+        {
             return div().into_any_element();
         }
         let mut root = div().id("flow-panel");
@@ -2734,6 +3080,9 @@ impl Render for FlowPanel {
             root = root.child(self.compile_preview_dialog(cx));
         }
         if let Some(dialog) = self.delete_confirm_dialog(cx) {
+            root = root.child(dialog);
+        }
+        if let Some(dialog) = self.params_dialog(window, cx) {
             root = root.child(dialog);
         }
         root.into_any_element()

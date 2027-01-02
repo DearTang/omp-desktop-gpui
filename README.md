@@ -5,7 +5,7 @@ omp 编码代理桌面客户端的原生 GPUI 实现，独立于 Tauri 版 `ompD
 ## 支持平台
 
 当前版本**只支持 Windows（x86_64-pc-windows-msvc）**，其他平台不在支持范围内。
-决策与理由见 `docs/29-platform-policy.md`。
+决策与理由见 `docs/adr/ADR-0003-platform-windows-only.md`（`docs/29-platform-policy.md` 只留指针）。
 
 ## 当前状态
 

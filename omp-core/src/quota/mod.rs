@@ -414,16 +414,19 @@ pub(crate) fn http_client() -> reqwest::Client {
     CLIENT.clone()
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
-    // 复用一个多线程运行时：每次刷新/试查询都新建 runtime 既浪费，构建失败还会 panic。
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+fn block_on<F: Future>(future: F) -> Result<F::Output, String> {
+    // 复用一个多线程运行时：每次刷新/试查询都新建 runtime 既浪费，构建失败返回错误。
+    static RUNTIME: LazyLock<Result<tokio::runtime::Runtime, String>> = LazyLock::new(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("配额查询运行时")
+            .map_err(|error| format!("创建配额查询运行时失败：{error}"))
     });
-    RUNTIME.block_on(future)
+    RUNTIME
+        .as_ref()
+        .map_err(|error| error.clone())
+        .map(|runtime| runtime.block_on(future))
 }
 
 /* ---------- 模板渲染与声明式查询 ---------- */
@@ -1109,6 +1112,10 @@ pub fn refresh_all(dirs: &AppDirs) -> Vec<QuotaSnapshot> {
         });
         futures_util::future::join_all(handles).await
     })
+    .unwrap_or_else(|error| {
+        log::error!("{error}");
+        Vec::new()
+    })
 }
 
 /// 该 preset 的默认提取脚本（Rust 侧生成，供编辑器重置与变量弹窗使用）。
@@ -1188,7 +1195,7 @@ pub fn query_test(
     if source.provider_id.trim().is_empty() {
         return Err("供应商 ID 不能为空".into());
     }
-    let mut trace = block_on(query_traced_inner(source, dirs, include_trace))?;
+    let mut trace = block_on(query_traced_inner(source, dirs, include_trace))??;
     if !include_trace {
         trace.response = None;
         trace.requests.clear();
